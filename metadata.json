@@ -1,0 +1,6 @@
+{
+  "name": "Ponte FatturaPA — Workspace e-Bridge",
+  "description": "Strumento di verifica, correzione automatica ed esportazione compatibile e-Bridge per fatture elettroniche XML e P7M dall'Agenzia delle Entrate.",
+  "requestFramePermissions": ["microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

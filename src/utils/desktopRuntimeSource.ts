@@ -1,0 +1,1304 @@
+// Pure zero-import module shared safely by Vite frontend and Node.js server.ts (Cloud Run)
+
+export function buildLauncherBootPy(): string {
+  return `"""
+Ponte e-Bridge — Native Windows Executable Bootstrapper (Auto-Updating)
+Compilato in Ponte_eBridge.exe con icona ufficiale incorporata; esegue
+dinamicamente %LOCALAPPDATA%\\PonteEBridgeAI\\app_desktop.py cosi anche gli
+aggiornamenti OTA 1-clic possono aggiornare finestra, icona e scorciatoie!
+"""
+import ctypes
+import os
+import runpy
+import shutil
+import sys
+
+# 1. DPI Awareness + AppUserModelID dedicato PRIMA di qualunque finestra Win32/WinForms
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+try:
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PonteEBridge.Desktop.v3")
+except Exception:
+    pass
+
+# Import espliciti cosi PyInstaller include tutte le librerie runtime nel bundle .exe
+import base64  # noqa: F401
+import http.server  # noqa: F401
+import io  # noqa: F401
+import json  # noqa: F401
+import mimetypes  # noqa: F401
+import secrets  # noqa: F401
+import socket  # noqa: F401
+import subprocess  # noqa: F401
+import threading  # noqa: F401
+import time  # noqa: F401
+import tkinter  # noqa: F401
+import urllib.error  # noqa: F401
+import urllib.parse  # noqa: F401
+import urllib.request  # noqa: F401
+import webbrowser  # noqa: F401
+import zipfile  # noqa: F401
+import mss  # noqa: F401
+import pyautogui  # noqa: F401
+import pyperclip  # noqa: F401
+import webview  # noqa: F401
+from PIL import Image  # noqa: F401
+
+RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+APP_DATA_DIR = os.path.join(
+    os.environ.get("LOCALAPPDATA", os.path.dirname(os.path.abspath(__file__))),
+    "PonteEBridgeAI",
+)
+os.makedirs(APP_DATA_DIR, exist_ok=True)
+
+LIVE_SCRIPT = os.path.join(APP_DATA_DIR, "app_desktop.py")
+BUNDLED_SCRIPT = os.path.join(RESOURCE_DIR, "app_desktop.py")
+
+if not os.path.isfile(LIVE_SCRIPT) and os.path.isfile(BUNDLED_SCRIPT):
+    try:
+        shutil.copy2(BUNDLED_SCRIPT, LIVE_SCRIPT)
+    except Exception:
+        pass
+
+target = LIVE_SCRIPT if os.path.isfile(LIVE_SCRIPT) else BUNDLED_SCRIPT
+runpy.run_path(target, run_name="__main__")
+`;
+}
+
+export function buildAppDesktopPy(appVersion: string): string {
+  return `"""
+Ponte e-Bridge — App Desktop Windows (.exe) Standalone + Auto-Updater + Controllo Reale PC
+==========================================================================================
+- 100% INDIPENDENTE: contiene tutti i file reali dell'app Ponte e-Bridge in locale (cartella webapp/)
+  e li apre su http://localhost:47821/ dentro Edge WebView2 (finestra moderna senza barra nera).
+- ZERO accesso Google/AI Studio richiesto: funziona su QUALSIASI PC Windows e per qualsiasi utente!
+- Profilo persistente in %LOCALAPPDATA%\\PonteEBridgeAI\\webview_profile (login Firebase sempre ricordato).
+- Auto-Updater completo (1 clic da Impostazioni -> Verifica aggiornamenti -> Scarica e Aggiorna Ora):
+    GET  /desktop/config        -> versione installata + frameless + URL server AI + URL aggiornamenti
+    POST /desktop/config        -> salva nuovi URL server AI / canale aggiornamenti
+    GET  /desktop/check-update  -> controlla nuova versione (server pubblicato o GitHub Releases)
+    POST /desktop/apply-update  -> scarica ZIP, aggiorna webapp/ + app_desktop.py + app_icon.ico in sicurezza
+    POST /desktop/restart       -> riavvia in automatico l'app per applicare aggiornamenti del motore Windows
+- Ponte Controllo Reale Windows (Per-Monitor DPI Aware 1:1):
+    GET  /status                -> stato ponte + rilevamento globale Ctrl+Space / F9 / ESC
+    GET  /screenshot            -> cattura schermo nativo Windows 1:1 senza popup browser
+    POST /action/click          -> clic sinistro / doppio / destro ad alta precisione
+    POST /action/keys           -> Tab, scorciatoie Windows / Remote Desktop
+    POST /action/type           -> Ctrl+A + Ctrl+V (preserva accenti italiani) + Tab opzionale
+    POST /action/scroll         -> scorrimento rotella mouse su/giù
+    POST /overlay               -> attiva/disattiva bordo blu Win32 click-through su tutto il monitor
+"""
+import base64
+import ctypes
+import io
+import json
+import mimetypes
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# 1. Abilita Per-Monitor DPI Awareness PRIMA di importare pyautogui / tkinter / mss
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+# 1b. Identità app dedicata per la barra delle applicazioni Windows 10/11 (nuovo ID per azzerare cache icona Python!)
+try:
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PonteEBridge.Desktop.v3")
+except Exception:
+    pass
+
+# Registra MIME types espliciti (su Windows il registro a volte associa .js a text/plain!)
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("application/javascript", ".mjs")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("application/json", ".json")
+mimetypes.add_type("application/wasm", ".wasm")
+mimetypes.add_type("font/woff2", ".woff2")
+mimetypes.add_type("image/png", ".png")
+mimetypes.add_type("image/jpeg", ".jpg")
+mimetypes.add_type("image/webp", ".webp")
+mimetypes.add_type("image/x-icon", ".ico")
+
+
+def run_border_overlay(status_text: str) -> None:
+    """Processo figlio (--overlay): illumina di blu tutto il monitor Windows senza bloccare i clic."""
+    import tkinter as tk
+
+    GWL_EXSTYLE = -20
+    WS_EX_LAYERED = 0x00080000
+    WS_EX_TRANSPARENT = 0x00000020
+    WS_EX_TOPMOST = 0x00000008
+    WS_EX_TOOLWINDOW = 0x00000080
+
+    CHROMA_KEY = "#00ff00"
+    BORDER_COLOR = "#0ea5e9"
+    BORDER_PX = 6
+
+    root = tk.Tk()
+    root.overrideredirect(True)
+    root.attributes("-topmost", True)
+    root.configure(bg=CHROMA_KEY)
+    root.wm_attributes("-transparentcolor", CHROMA_KEY)
+
+    w = root.winfo_screenwidth()
+    h = root.winfo_screenheight()
+    root.geometry(f"{w}x{h}+0+0")
+
+    canvas = tk.Canvas(root, width=w, height=h, bg=CHROMA_KEY, highlightthickness=0)
+    canvas.pack(fill="both", expand=True)
+
+    canvas.create_rectangle(0, 0, w, BORDER_PX, fill=BORDER_COLOR, outline="")
+    canvas.create_rectangle(0, h - BORDER_PX, w, h, fill=BORDER_COLOR, outline="")
+    canvas.create_rectangle(0, 0, BORDER_PX, h, fill=BORDER_COLOR, outline="")
+    canvas.create_rectangle(w - BORDER_PX, 0, w, h, fill=BORDER_COLOR, outline="")
+
+    pill_w = 410
+    pill_h = 28
+    px1 = w - pill_w - 18
+    py1 = h - pill_h - 54
+    canvas.create_rectangle(
+        px1, py1, px1 + pill_w, py1 + pill_h, fill="#020617", outline=BORDER_COLOR, width=2
+    )
+    canvas.create_text(
+        px1 + pill_w // 2,
+        py1 + pill_h // 2,
+        text=status_text,
+        fill="#e0f2fe",
+        font=("Segoe UI", 9, "bold"),
+    )
+
+    root.update_idletasks()
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetParent(root.winfo_id())
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(
+            hwnd,
+            GWL_EXSTYLE,
+            style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        )
+    except Exception:
+        pass
+
+    root.mainloop()
+
+
+# Entrypoint rapido per il processo figlio del bordo blu (funziona sia in .exe --onefile sia in Python)
+if "--overlay" in sys.argv:
+    idx = sys.argv.index("--overlay")
+    lbl = sys.argv[idx + 1] if len(sys.argv) > idx + 1 else "AI ATTIVA SU WINDOWS · ESC PER FERMARE"
+    run_border_overlay(lbl)
+    sys.exit(0)
+
+
+import mss
+import pyautogui
+import pyperclip
+import webview
+from PIL import Image
+
+pyautogui.FAILSAFE = True
+pyautogui.PAUSE = 0.015
+
+APP_VERSION_DEFAULT = "${appVersion}"
+FROZEN = getattr(sys, "frozen", False)
+RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+APP_DATA_DIR = os.path.join(
+    os.environ.get("LOCALAPPDATA", os.path.dirname(os.path.abspath(__file__))),
+    "PonteEBridgeAI",
+)
+WEBVIEW_PROFILE_DIR = os.path.join(APP_DATA_DIR, "webview_profile")
+LIVE_WEBAPP_DIR = os.path.join(APP_DATA_DIR, "webapp")
+BUNDLED_WEBAPP_DIR = os.path.join(RESOURCE_DIR, "webapp")
+BUNDLED_CONFIG_PATH = os.path.join(RESOURCE_DIR, "config_studio.json")
+CONFIG_PATH = os.path.join(APP_DATA_DIR, "config_studio.json")
+
+os.makedirs(APP_DATA_DIR, exist_ok=True)
+os.makedirs(WEBVIEW_PROFILE_DIR, exist_ok=True)
+
+BRIDGE_HOST = "127.0.0.1"
+BRIDGE_PORT = 47821
+MAX_UPDATE_BYTES = 60 * 1024 * 1024  # 60 MB
+
+SPEED_DELAYS = {
+    "safe": 0.30,
+    "normal": 0.14,
+    "fast": 0.06,
+}
+
+KEY_ALIASES = {
+    "control": "ctrl",
+    "return": "enter",
+    "escape": "esc",
+    "windows": "win",
+    "super": "win",
+    "delete": "del",
+    "arrowdown": "down",
+    "arrowup": "up",
+    "arrowleft": "left",
+    "arrowright": "right",
+}
+
+
+def parse_semver(raw: str) -> tuple:
+    clean = str(raw or "0.0.0").strip().lstrip("vV").split("-")[0]
+    parts = []
+    for seg in clean.split(".")[:3]:
+        try:
+            parts.append(int(seg))
+        except ValueError:
+            parts.append(0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def compare_semver(a: str, b: str) -> int:
+    pa, pb = parse_semver(a), parse_semver(b)
+    if pa > pb:
+        return 1
+    if pa < pb:
+        return -1
+    return 0
+
+
+def read_json_safe(path: str) -> dict:
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_config(cfg: dict) -> None:
+    tmp_path = f"{CONFIG_PATH}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, CONFIG_PATH)
+
+
+def sync_webapp_from_bundle() -> None:
+    """Copia i file locali dell'app (webapp/) alla prima apertura o quando viene installato un .exe più nuovo.
+    Non sovrascrive mai una versione più recente scaricata tramite Auto-Updater!"""
+    bundled_cfg = read_json_safe(BUNDLED_CONFIG_PATH)
+    current_cfg = read_json_safe(CONFIG_PATH)
+
+    bundled_ver = str(bundled_cfg.get("installed_version") or APP_VERSION_DEFAULT)
+    current_ver = str(current_cfg.get("installed_version") or "0.0.0")
+
+    live_index = os.path.join(LIVE_WEBAPP_DIR, "index.html")
+    bundled_index = os.path.join(BUNDLED_WEBAPP_DIR, "index.html")
+
+    need_copy_webapp = (not os.path.exists(live_index)) or (
+        os.path.exists(bundled_index) and compare_semver(bundled_ver, current_ver) > 0
+    )
+
+    if need_copy_webapp and os.path.exists(bundled_index):
+        staging = os.path.join(APP_DATA_DIR, "webapp_seed_tmp")
+        if os.path.exists(staging):
+            shutil.rmtree(staging, ignore_errors=True)
+        shutil.copytree(BUNDLED_WEBAPP_DIR, staging)
+        if os.path.exists(LIVE_WEBAPP_DIR):
+            shutil.rmtree(LIVE_WEBAPP_DIR, ignore_errors=True)
+        os.replace(staging, LIVE_WEBAPP_DIR)
+
+    if not current_cfg and bundled_cfg:
+        save_config(bundled_cfg)
+    elif bundled_cfg and compare_semver(bundled_ver, current_ver) > 0:
+        merged = dict(current_cfg)
+        merged["installed_version"] = bundled_ver
+        if not merged.get("api_server_url") and bundled_cfg.get("api_server_url"):
+            merged["api_server_url"] = bundled_cfg["api_server_url"]
+        if not merged.get("update_manifest_url") and bundled_cfg.get("update_manifest_url"):
+            merged["update_manifest_url"] = bundled_cfg["update_manifest_url"]
+        save_config(merged)
+
+
+def load_config() -> dict:
+    cfg = read_json_safe(CONFIG_PATH)
+    if not cfg:
+        cfg = read_json_safe(BUNDLED_CONFIG_PATH)
+    if "installed_version" not in cfg:
+        cfg["installed_version"] = APP_VERSION_DEFAULT
+    if "api_server_url" not in cfg and cfg.get("backend_url"):
+        cfg["api_server_url"] = cfg["backend_url"]
+    if "update_manifest_url" not in cfg and cfg.get("api_server_url"):
+        cfg["update_manifest_url"] = f"{str(cfg['api_server_url']).rstrip('/')}/api/releases/latest"
+    return cfg
+
+
+def _is_vk_down(vk: int) -> bool:
+    try:
+        fn = ctypes.windll.user32.GetAsyncKeyState
+        fn.restype = ctypes.c_short
+        return bool(fn(vk) & 0x8000)
+    except Exception:
+        return False
+
+
+def get_global_hotkey_state(shortcut: str) -> dict:
+    """Rileva la combinazione Push-to-Talk ed ESC in tutto Windows, anche da Remote Desktop / e-Bridge."""
+    esc_down = _is_vk_down(0x1B)
+    sc = str(shortcut or "Ctrl+Space").strip()
+    if sc == "F9":
+        ptt_down = _is_vk_down(0x78)
+    elif sc == "Alt+V":
+        alt_down = _is_vk_down(0x12) or _is_vk_down(0xA4) or _is_vk_down(0xA5)
+        ptt_down = (alt_down and _is_vk_down(0x56)) or _is_vk_down(0x78)
+    else:
+        ctrl_down = _is_vk_down(0x11) or _is_vk_down(0xA2) or _is_vk_down(0xA3)
+        space_down = _is_vk_down(0x20)
+        ptt_down = (ctrl_down and space_down) or _is_vk_down(0x78)
+    return {"pttHeld": ptt_down, "escPressed": esc_down}
+
+
+class DesktopBridgeApi:
+    def __init__(self) -> None:
+        self.cfg = load_config()
+        self.overlay_proc = None
+        self.stop_event = threading.Event()
+        self.action_lock = threading.Lock()
+        self.update_lock = threading.Lock()
+        self.auth_lock = threading.Lock()
+        self.pending_auth = None
+        self.bridge_ready = False
+
+    def start_desktop_google_auth(self) -> dict:
+        with self.auth_lock:
+            state = secrets.token_urlsafe(24)
+            self.pending_auth = {
+                "state": state,
+                "created_at": time.time(),
+                "status": "pending",
+                "idToken": None,
+                "accessToken": None,
+                "error": None,
+            }
+        auth_url = f"http://localhost:{BRIDGE_PORT}/?desktop_google_auth=1&state={urllib.parse.quote(state)}"
+        try:
+            webbrowser.open(auth_url)
+        except Exception as exc:
+            return {"ok": False, "error": f"Impossibile aprire il browser per l'accesso Google: {exc}"}
+        return {"ok": True, "state": state, "authUrl": auth_url}
+
+    def complete_desktop_google_auth(self, state: str, id_token: str = "", access_token: str = "", error: str = "") -> dict:
+        with self.auth_lock:
+            if not self.pending_auth or self.pending_auth.get("state") != state:
+                return {"ok": False, "error": "Sessione di accesso scaduta o non valida. Riprova dall'app."}
+            if time.time() - float(self.pending_auth.get("created_at", 0)) > 300:
+                self.pending_auth = None
+                return {"ok": False, "error": "Sessione di accesso scaduta (oltre 5 minuti)."}
+            if error:
+                self.pending_auth["status"] = "error"
+                self.pending_auth["error"] = str(error)[:300]
+                return {"ok": True}
+            if not id_token and not access_token:
+                return {"ok": False, "error": "Token Google mancanti."}
+            self.pending_auth["status"] = "done"
+            self.pending_auth["idToken"] = str(id_token or "")
+            self.pending_auth["accessToken"] = str(access_token or "")
+            return {"ok": True}
+
+    def poll_desktop_google_auth(self, state: str) -> dict:
+        with self.auth_lock:
+            if not self.pending_auth or self.pending_auth.get("state") != state:
+                return {"ok": True, "status": "expired"}
+            if time.time() - float(self.pending_auth.get("created_at", 0)) > 300:
+                self.pending_auth = None
+                return {"ok": True, "status": "expired"}
+            status = self.pending_auth.get("status", "pending")
+            if status == "done":
+                payload = {
+                    "ok": True,
+                    "status": "done",
+                    "idToken": self.pending_auth.get("idToken") or "",
+                    "accessToken": self.pending_auth.get("accessToken") or "",
+                }
+                self.pending_auth = None
+                return payload
+            if status == "error":
+                err = self.pending_auth.get("error") or "Accesso Google annullato."
+                self.pending_auth = None
+                return {"ok": True, "status": "error", "error": err}
+            return {"ok": True, "status": "pending"}
+
+    def get_config(self) -> dict:
+        return self.cfg
+
+    def get_runtime_info(self) -> dict:
+        return {
+            "ok": True,
+            "frameless": True,
+            "supportsFullOta": True,
+            "installedVersion": str(self.cfg.get("installed_version") or APP_VERSION_DEFAULT),
+            "apiServerUrl": str(self.cfg.get("api_server_url") or self.cfg.get("backend_url") or ""),
+            "updateManifestUrl": str(self.cfg.get("update_manifest_url") or ""),
+        }
+
+    def restart_application(self) -> dict:
+        """Riavvia in sicurezza l'app desktop per applicare subito eventuali aggiornamenti a app_desktop.py / icona."""
+        def _relaunch() -> None:
+            time.sleep(0.35)
+            try:
+                self.stop_blue_border()
+            except Exception:
+                pass
+            for srv in getattr(self, "servers", []):
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                except Exception:
+                    pass
+            try:
+                if FROZEN:
+                    cmd = [sys.executable]
+                else:
+                    live_py = os.path.join(APP_DATA_DIR, "app_desktop.py")
+                    cmd = [sys.executable, live_py if os.path.isfile(live_py) else os.path.abspath(__file__)]
+                subprocess.Popen(cmd, cwd=APP_DATA_DIR, close_fds=True)
+            except Exception:
+                pass
+            time.sleep(0.25)
+            os._exit(0)
+
+        threading.Thread(target=_relaunch, daemon=True).start()
+        return {"ok": True}
+
+    def control_window(self, action: str) -> dict:
+        win = getattr(self, "window", None)
+        act = str(action or "").strip().lower()
+        try:
+            if act == "minimize":
+                if win:
+                    win.minimize()
+                return {"ok": True}
+            if act == "close":
+                if win:
+                    win.destroy()
+                return {"ok": True}
+            if act == "toggle_maximize":
+                hwnd = getattr(self, "main_hwnd", None)
+                if hwnd:
+                    user32 = ctypes.windll.user32
+                    if user32.IsZoomed(hwnd):
+                        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    else:
+                        user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+                    return {"ok": True}
+                if win:
+                    win.toggle_fullscreen()
+                return {"ok": True}
+            return {"ok": False, "error": "Azione finestra non valida"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def update_remote_urls(self, api_server_url=None, update_manifest_url=None) -> dict:
+        if api_server_url is not None:
+            clean_api = str(api_server_url).strip().rstrip("/")
+            self.cfg["api_server_url"] = clean_api
+            self.cfg["backend_url"] = clean_api
+        if update_manifest_url is not None:
+            self.cfg["update_manifest_url"] = str(update_manifest_url).strip()
+        save_config(self.cfg)
+        return self.get_runtime_info()
+
+    def fetch_remote_manifest(self, manifest_url: str) -> dict:
+        url = str(manifest_url or "").strip()
+        if not (url.startswith("http://") or url.startswith("https://")):
+            return {"ok": False, "error": "URL di aggiornamento non valido (deve iniziare con https://)."}
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": f"Ponte-eBridge-AI/{self.cfg.get('installed_version', APP_VERSION_DEFAULT)}",
+                    "Accept": "application/json",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                raw_bytes = resp.read(2 * 1024 * 1024)
+                text = raw_bytes.decode("utf-8", errors="replace").strip()
+                if text.startswith("<!") or text.lower().startswith("<html"):
+                    return {
+                        "ok": False,
+                        "error": (
+                            "L'URL configurato richiede l'accesso privato (es. anteprima AI Studio). "
+                            "Pubblica l'app su un URL pubblico oppure inserisci un URL GitHub Releases in Impostazioni."
+                        ),
+                    }
+                data = json.loads(text)
+                if not isinstance(data, dict):
+                    return {"ok": False, "error": "Manifest aggiornamenti non valido."}
+                return data
+        except urllib.error.HTTPError as exc:
+            return {"ok": False, "error": f"Errore HTTP {exc.code} dal server aggiornamenti."}
+        except Exception as exc:
+            return {"ok": False, "error": f"Server aggiornamenti non raggiungibile: {exc}"}
+
+    def apply_ota_update(self, bundle_url: str, target_version: str = "") -> dict:
+        with self.update_lock:
+            url = str(bundle_url or "").strip()
+            if not (url.startswith("http://") or url.startswith("https://")):
+                return {"ok": False, "error": "URL del pacchetto di aggiornamento non valido."}
+
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "User-Agent": f"Ponte-eBridge-AI/{self.cfg.get('installed_version', APP_VERSION_DEFAULT)}",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    chunks = []
+                    total = 0
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_UPDATE_BYTES:
+                            return {"ok": False, "error": "Pacchetto di aggiornamento troppo grande (oltre 60 MB)."}
+                        chunks.append(chunk)
+                    zip_bytes = b"".join(chunks)
+            except Exception as exc:
+                return {"ok": False, "error": f"Impossibile scaricare l'aggiornamento: {exc}"}
+
+            staging_dir = os.path.join(APP_DATA_DIR, "webapp_staging")
+            backup_dir = os.path.join(APP_DATA_DIR, "webapp_prev")
+
+            try:
+                if os.path.exists(staging_dir):
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                os.makedirs(staging_dir, exist_ok=True)
+                staging_real = os.path.realpath(staging_dir)
+
+                new_version = str(target_version or "").strip()
+
+                with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                    names = zf.namelist()
+                    # Supporta sia ZIP con cartella "webapp/" sia ZIP con index.html in radice
+                    has_webapp_prefix = any(n.startswith("webapp/index.html") or n == "webapp/index.html" for n in names)
+                    has_root_index = "index.html" in names
+                    if not has_webapp_prefix and not has_root_index:
+                        return {
+                            "ok": False,
+                            "error": "Il file ZIP scaricato non contiene una build valida di Ponte e-Bridge AI (index.html mancante).",
+                        }
+
+                    if "version.json" in names:
+                        try:
+                            vdata = json.loads(zf.read("version.json").decode("utf-8"))
+                            if isinstance(vdata, dict) and vdata.get("version"):
+                                new_version = str(vdata["version"]).strip()
+                        except Exception:
+                            pass
+
+                    updated_desktop_runtime = False
+                    if "app_desktop.py" in names:
+                        try:
+                            py_bytes = zf.read("app_desktop.py")
+                            if len(py_bytes) > 2000 and b"def main()" in py_bytes:
+                                tmp_py = os.path.join(APP_DATA_DIR, "app_desktop.py.tmp")
+                                with open(tmp_py, "wb") as dst_py:
+                                    dst_py.write(py_bytes)
+                                os.replace(tmp_py, os.path.join(APP_DATA_DIR, "app_desktop.py"))
+                                updated_desktop_runtime = True
+                        except Exception:
+                            pass
+
+                    if "app_icon.ico" in names:
+                        try:
+                            ico_bytes = zf.read("app_icon.ico")
+                            if len(ico_bytes) > 512:
+                                tmp_ico = os.path.join(APP_DATA_DIR, "app_icon.ico.tmp")
+                                with open(tmp_ico, "wb") as dst_ico:
+                                    dst_ico.write(ico_bytes)
+                                os.replace(tmp_ico, os.path.join(APP_DATA_DIR, "app_icon.ico"))
+                                updated_desktop_runtime = True
+                        except Exception:
+                            pass
+
+                    for member in zf.infolist():
+                        raw_name = member.filename.replace("\\\\", "/")
+                        if member.is_dir() or raw_name.endswith("/"):
+                            continue
+
+                        if has_webapp_prefix:
+                            if not raw_name.startswith("webapp/"):
+                                continue
+                            rel_path = raw_name[len("webapp/"):]
+                        else:
+                            if raw_name in ("version.json", "app_desktop.py", "app_icon.ico"):
+                                continue
+                            rel_path = raw_name
+
+                        rel_path = rel_path.lstrip("/")
+                        if not rel_path or ".." in rel_path.split("/"):
+                            continue
+
+                        dest_path = os.path.realpath(os.path.join(staging_dir, rel_path))
+                        if not dest_path.startswith(staging_real + os.sep):
+                            continue
+
+                        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                        with zf.open(member, "r") as src, open(dest_path, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+
+                if not os.path.exists(os.path.join(staging_dir, "index.html")):
+                    return {"ok": False, "error": "Estrazione aggiornamento incompleta (index.html non trovato)."}
+
+                # Swap atomico con rollback automatico in caso di errore
+                if os.path.exists(backup_dir):
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                if os.path.exists(LIVE_WEBAPP_DIR):
+                    os.replace(LIVE_WEBAPP_DIR, backup_dir)
+                try:
+                    os.replace(staging_dir, LIVE_WEBAPP_DIR)
+                except Exception as swap_err:
+                    if os.path.exists(backup_dir) and not os.path.exists(LIVE_WEBAPP_DIR):
+                        os.replace(backup_dir, LIVE_WEBAPP_DIR)
+                    raise swap_err
+
+                shutil.rmtree(backup_dir, ignore_errors=True)
+
+                if new_version:
+                    self.cfg["installed_version"] = new_version
+                    save_config(self.cfg)
+
+                return {
+                    "ok": True,
+                    "needsRestart": updated_desktop_runtime,
+                    "installedVersion": str(self.cfg.get("installed_version") or new_version or APP_VERSION_DEFAULT),
+                }
+            except zipfile.BadZipFile:
+                return {"ok": False, "error": "Il pacchetto scaricato non è un archivio ZIP valido."}
+            except Exception as exc:
+                return {"ok": False, "error": f"Errore durante l'installazione dell'aggiornamento: {exc}"}
+
+    def open_ade_portal(self) -> dict:
+        webbrowser.open("https://ivaservizi.agenziaentrate.gov.it/portale/")
+        return {"ok": True}
+
+    def start_blue_border(self, label: str = "AI ATTIVA SU WINDOWS · ESC PER FERMARE") -> dict:
+        if not self.cfg.get("blue_border_enabled", True):
+            return {"ok": True}
+        self.stop_blue_border()
+        try:
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            clean_label = label or "AI ATTIVA SU WINDOWS · ESC PER FERMARE"
+            cmd = (
+                [sys.executable, "--overlay", clean_label]
+                if FROZEN
+                else [sys.executable, os.path.abspath(__file__), "--overlay", clean_label]
+            )
+            self.overlay_proc = subprocess.Popen(cmd, creationflags=creation_flags)
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def stop_blue_border(self) -> dict:
+        self.stop_event.set()
+        if self.overlay_proc is not None:
+            try:
+                self.overlay_proc.terminate()
+            except Exception:
+                pass
+            self.overlay_proc = None
+        return {"ok": True}
+
+    def capture_screen_jpeg(self, hd: bool = False) -> dict:
+        try:
+            with mss.mss() as sct:
+                monitor = sct.monitors[1]
+                shot = sct.grab(monitor)
+                img = Image.frombytes("RGB", shot.size, shot.rgb)
+
+            orig_w, orig_h = img.size
+            max_side = 1440 if hd else 960
+            quality = 82 if hd else 66
+            img.thumbnail((max_side, max_side))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=quality)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            return {
+                "ok": True,
+                "dataUrl": f"data:image/jpeg;base64,{b64}",
+                "width": orig_w,
+                "height": orig_h,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def execute_click(
+        self, x_norm: float, y_norm: float, double_click: bool = False, right_click: bool = False
+    ) -> dict:
+        with self.action_lock:
+            try:
+                screen_w, screen_h = pyautogui.size()
+                px = max(2, min(screen_w - 2, int((float(x_norm) / 1000.0) * screen_w)))
+                py = max(2, min(screen_h - 2, int((float(y_norm) / 1000.0) * screen_h)))
+                pyautogui.moveTo(px, py, duration=0.03)
+                if right_click:
+                    pyautogui.rightClick(px, py)
+                elif double_click:
+                    pyautogui.doubleClick(px, py)
+                else:
+                    pyautogui.click(px, py)
+                return {"ok": True, "px": px, "py": py}
+            except pyautogui.FailSafeException:
+                self.stop_blue_border()
+                return {"ok": False, "error": "Arresto d'emergenza (mouse in alto a sinistra)."}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+    def execute_keys(self, keys: list, repeat: int = 1) -> dict:
+        with self.action_lock:
+            try:
+                normalized = [
+                    KEY_ALIASES.get(str(k).strip().lower(), str(k).strip().lower())
+                    for k in keys
+                    if str(k).strip()
+                ]
+                if not normalized:
+                    return {"ok": False, "error": "Nessun tasto specificato."}
+                reps = max(1, min(10, int(repeat or 1)))
+                delay = SPEED_DELAYS.get(self.cfg.get("rdp_speed", "normal"), 0.14)
+                for _ in range(reps):
+                    if len(normalized) == 1:
+                        pyautogui.press(normalized[0])
+                    else:
+                        pyautogui.hotkey(*normalized)
+                    if reps > 1:
+                        time.sleep(min(0.10, delay))
+                return {"ok": True, "keys": normalized, "repeat": reps}
+            except pyautogui.FailSafeException:
+                self.stop_blue_border()
+                return {"ok": False, "error": "Arresto d'emergenza attivo."}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+    def execute_type(
+        self, text: str, replace_existing: bool = True, press_tab_after: bool = False
+    ) -> dict:
+        with self.action_lock:
+            try:
+                delay = SPEED_DELAYS.get(self.cfg.get("rdp_speed", "normal"), 0.14)
+                pyperclip.copy(str(text))
+                if replace_existing:
+                    pyautogui.hotkey("ctrl", "a")
+                    time.sleep(min(0.05, delay * 0.4))
+                pyautogui.hotkey("ctrl", "v")
+                time.sleep(min(0.06, delay * 0.5))
+                if press_tab_after:
+                    pyautogui.press("tab")
+                return {"ok": True}
+            except pyautogui.FailSafeException:
+                self.stop_blue_border()
+                return {"ok": False, "error": "Arresto d'emergenza attivo."}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+    def execute_scroll(self, direction: str = "down", amount: int = 4) -> dict:
+        with self.action_lock:
+            try:
+                steps = max(1, min(10, int(amount or 4))) * 140
+                delta = steps if str(direction).lower() == "up" else -steps
+                pyautogui.scroll(delta)
+                return {"ok": True, "delta": delta}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+
+class ThreadingHTTPServerV6(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        try:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        except Exception:
+            pass
+        super().server_bind()
+
+
+def start_local_http_servers(api: DesktopBridgeApi) -> list:
+    class LocalStandaloneHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _send_cors_headers(self):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Cache-Control", "no-store")
+
+        def _send_json(self, code: int, payload: dict):
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _serve_static_spa(self, req_path: str):
+            webapp_root = os.path.realpath(LIVE_WEBAPP_DIR)
+            clean_rel = urllib.parse.unquote(req_path or "/").lstrip("/")
+            if not clean_rel:
+                clean_rel = "index.html"
+
+            candidate = os.path.realpath(os.path.join(webapp_root, clean_rel))
+            if not (candidate == webapp_root or candidate.startswith(webapp_root + os.sep)):
+                self._send_json(403, {"ok": False, "error": "Accesso negato"})
+                return
+
+            target_file = candidate
+            if not os.path.isfile(target_file):
+                # Fallback SPA su index.html per rotte frontend
+                target_file = os.path.join(webapp_root, "index.html")
+                if not os.path.isfile(target_file):
+                    html = (
+                        "<!doctype html><html lang='it'><body style='font-family:Segoe UI,sans-serif;padding:32px'>"
+                        "<h2>Ponte e-Bridge AI</h2><p>File locali dell'applicazione non trovati. "
+                        "Reinstalla il pacchetto completo Ponte e-Bridge AI.</p></body></html>"
+                    ).encode("utf-8")
+                    self.send_response(503)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.end_headers()
+                    self.wfile.write(html)
+                    return
+
+            mime, _ = mimetypes.guess_type(target_file)
+            if not mime:
+                mime = "application/octet-stream"
+            if mime.startswith("text/") or mime in ("application/javascript", "application/json", "image/svg+xml"):
+                content_type = f"{mime}; charset=utf-8"
+            else:
+                content_type = mime
+
+            with open(target_file, "rb") as f:
+                data = f.read()
+
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            if target_file.endswith("index.html"):
+                self.send_header("Cache-Control", "no-store")
+            else:
+                self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self._send_cors_headers()
+            self.end_headers()
+
+        def do_GET(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            route = parsed.path
+
+            if route == "/status":
+                w, h = pyautogui.size()
+                qs = urllib.parse.parse_qs(parsed.query)
+                shortcut = (qs.get("shortcut") or [api.cfg.get("ptt_shortcut", "Ctrl+Space")])[0]
+                hk = get_global_hotkey_state(shortcut)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "connected": True,
+                        "standalone": True,
+                        "version": str(api.cfg.get("installed_version") or APP_VERSION_DEFAULT),
+                        "nativeCapture": True,
+                        "screenWidth": w,
+                        "screenHeight": h,
+                        "pttShortcut": shortcut,
+                        "pttHeld": hk["pttHeld"],
+                        "escPressed": hk["escPressed"],
+                    },
+                )
+                return
+
+            if route == "/screenshot":
+                hd = "hd=1" in (parsed.query or "")
+                res = api.capture_screen_jpeg(hd=hd)
+                self._send_json(200 if res.get("ok") else 500, res)
+                return
+
+            if route == "/desktop/config":
+                self._send_json(200, api.get_runtime_info())
+                return
+
+            if route == "/desktop/check-update":
+                qs = urllib.parse.parse_qs(parsed.query)
+                target_url = (qs.get("url") or [api.cfg.get("update_manifest_url") or ""])[0]
+                res = api.fetch_remote_manifest(target_url)
+                self._send_json(200, res)
+                return
+
+            if route == "/desktop/auth-poll":
+                qs = urllib.parse.parse_qs(parsed.query)
+                state = (qs.get("state") or [""])[0]
+                res = api.poll_desktop_google_auth(state)
+                self._send_json(200, res)
+                return
+
+            # Tutto il resto serve la vera app Ponte e-Bridge AI in locale!
+            self._serve_static_spa(route)
+
+        def do_POST(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            route = parsed.path
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "JSON non valido"})
+                return
+
+            if route == "/desktop/config":
+                res = api.update_remote_urls(
+                    api_server_url=body.get("apiServerUrl"),
+                    update_manifest_url=body.get("updateManifestUrl"),
+                )
+                self._send_json(200, res)
+            elif route == "/desktop/auth-start":
+                res = api.start_desktop_google_auth()
+                self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/desktop/auth-complete":
+                res = api.complete_desktop_google_auth(
+                    state=str(body.get("state") or ""),
+                    id_token=str(body.get("idToken") or ""),
+                    access_token=str(body.get("accessToken") or ""),
+                    error=str(body.get("error") or ""),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif route == "/desktop/apply-update":
+                res = api.apply_ota_update(
+                    bundle_url=str(body.get("bundleUrl") or ""),
+                    target_version=str(body.get("targetVersion") or ""),
+                )
+                self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/desktop/restart":
+                res = api.restart_application()
+                self._send_json(200, res)
+            elif route == "/desktop/window":
+                res = api.control_window(str(body.get("action") or ""))
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif route == "/action/click":
+                res = api.execute_click(
+                    body.get("x", 0),
+                    body.get("y", 0),
+                    bool(body.get("doubleClick", False)),
+                    bool(body.get("rightClick", False)),
+                )
+                self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/action/keys":
+                res = api.execute_keys(
+                    body.get("keys", []),
+                    int(body.get("repeat", 1)),
+                )
+                self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/action/type":
+                res = api.execute_type(
+                    body.get("text", ""),
+                    bool(body.get("replaceExisting", True)),
+                    bool(body.get("pressTabAfter", False)),
+                )
+                self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/action/scroll":
+                res = api.execute_scroll(
+                    str(body.get("direction", "down")),
+                    int(body.get("amount", 4)),
+                )
+                self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/overlay":
+                if body.get("active"):
+                    res = api.start_blue_border(
+                        str(body.get("label") or "AI LIVE ATTIVA · ESC PER FERMARE")
+                    )
+                else:
+                    res = api.stop_blue_border()
+                self._send_json(200, res)
+            else:
+                self._send_json(404, {"ok": False, "error": "Endpoint sconosciuto"})
+
+    servers = []
+    ThreadingHTTPServer.allow_reuse_address = True
+    try:
+        httpd_v4 = ThreadingHTTPServer((BRIDGE_HOST, BRIDGE_PORT), LocalStandaloneHandler)
+        threading.Thread(target=httpd_v4.serve_forever, daemon=True).start()
+        servers.append(httpd_v4)
+    except OSError:
+        pass
+
+    # Ascolta anche su ::1 così http://localhost:47821 risponde istantaneamente sia su IPv4 che IPv6!
+    try:
+        ThreadingHTTPServerV6.allow_reuse_address = True
+        httpd_v6 = ThreadingHTTPServerV6(("::1", BRIDGE_PORT), LocalStandaloneHandler)
+        threading.Thread(target=httpd_v6.serve_forever, daemon=True).start()
+        servers.append(httpd_v6)
+    except Exception:
+        pass
+
+    api.bridge_ready = True
+    return servers
+
+
+def resolve_app_icon_path() -> str:
+    """Trova l'icona ufficiale .ico dell'app (anche dopo aggiornamenti OTA)."""
+    candidates = [
+        os.path.join(LIVE_WEBAPP_DIR, "app-icon.ico"),
+        os.path.join(APP_DATA_DIR, "app_icon.ico"),
+        os.path.join(RESOURCE_DIR, "app_icon.ico"),
+        os.path.join(RESOURCE_DIR, "webapp", "app-icon.ico"),
+        os.path.join(LIVE_WEBAPP_DIR, "favicon.ico"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return ""
+
+
+_KEEP_HICONS = []
+
+
+def apply_winforms_icon(icon_path: str) -> None:
+    """Applica l'icona direttamente al Form .NET WinForms di pywebview (garantisce icona taskbar su Windows 10/11)."""
+    if not icon_path or not os.path.isfile(icon_path):
+        return
+    try:
+        import clr  # type: ignore
+        clr.AddReference("System.Drawing")
+        clr.AddReference("System.Windows.Forms")
+        import System.Drawing  # type: ignore
+        import System.Windows.Forms as WinForms  # type: ignore
+
+        ico = System.Drawing.Icon(icon_path)
+        _KEEP_HICONS.append(ico)
+        for form in WinForms.Application.OpenForms:
+            try:
+                form.Icon = ico
+                form.ShowIcon = True
+                form.Text = "Ponte e-Bridge"
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def apply_win32_window_icon_async(icon_path: str, api_ref=None) -> None:
+    """Tripla blindatura 64-bit safe: WinForms Form.Icon + Win32 WM_SETICON + SetClassLongPtrW + angoli arrotondati Win11."""
+    def _worker() -> None:
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            user32.LoadImageW.argtypes = [
+                wintypes.HINSTANCE,
+                wintypes.LPCWSTR,
+                wintypes.UINT,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.LoadImageW.restype = wintypes.HANDLE
+            user32.SendMessageW.argtypes = [
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+            ]
+            user32.SendMessageW.restype = ctypes.c_ssize_t
+            user32.GetWindowThreadProcessId.argtypes = [
+                wintypes.HWND,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+
+            set_class_long = getattr(user32, "SetClassLongPtrW", None) or getattr(user32, "SetClassLongW", None)
+            if set_class_long is not None:
+                set_class_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+                set_class_long.restype = ctypes.c_ssize_t
+
+            IMAGE_ICON = 1
+            LR_LOADFROMFILE = 0x0010
+            WM_SETICON = 0x0080
+            ICON_SMALL = 0
+            ICON_BIG = 1
+            GCLP_HICON = -14
+            GCLP_HICONSM = -34
+
+            hicon_big = None
+            hicon_small = None
+            if icon_path and os.path.isfile(icon_path):
+                hicon_big = user32.LoadImageW(None, icon_path, IMAGE_ICON, 256, 256, LR_LOADFROMFILE)
+                hicon_small = user32.LoadImageW(None, icon_path, IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+                if hicon_big:
+                    _KEEP_HICONS.append(hicon_big)
+                if hicon_small:
+                    _KEEP_HICONS.append(hicon_small)
+
+            my_pid = os.getpid()
+            ENUM_CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+            for _ in range(50):
+                found_hwnds = []
+
+                def _cb(hwnd, _lparam):
+                    pid = wintypes.DWORD(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    if pid.value == my_pid and user32.IsWindowVisible(hwnd):
+                        found_hwnds.append(hwnd)
+                    return True
+
+                user32.EnumWindows(ENUM_CB(_cb), 0)
+                if found_hwnds:
+                    if api_ref is not None:
+                        api_ref.main_hwnd = found_hwnds[0]
+                    apply_winforms_icon(icon_path)
+                    for hwnd in found_hwnds:
+                        if hicon_small:
+                            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
+                            if set_class_long is not None:
+                                try:
+                                    set_class_long(hwnd, GCLP_HICONSM, hicon_small)
+                                except Exception:
+                                    pass
+                        if hicon_big:
+                            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
+                            if set_class_long is not None:
+                                try:
+                                    set_class_long(hwnd, GCLP_HICON, hicon_big)
+                                except Exception:
+                                    pass
+                        # Angoli arrotondati nativi Windows 11 anche su finestra frameless!
+                        try:
+                            dwmapi = ctypes.windll.dwmapi
+                            DWMWA_WINDOW_CORNER_PREFERENCE = 33
+                            DWMWCP_ROUND = ctypes.c_int(2)
+                            dwmapi.DwmSetWindowAttribute(
+                                wintypes.HWND(hwnd),
+                                ctypes.c_uint(DWMWA_WINDOW_CORNER_PREFERENCE),
+                                ctypes.byref(DWMWCP_ROUND),
+                                ctypes.sizeof(DWMWCP_ROUND),
+                            )
+                        except Exception:
+                            pass
+                    time.sleep(0.7)
+                    apply_winforms_icon(icon_path)
+                    for hwnd in found_hwnds:
+                        if hicon_small:
+                            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
+                        if hicon_big:
+                            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
+                    break
+                time.sleep(0.2)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def main() -> None:
+    sync_webapp_from_bundle()
+    api = DesktopBridgeApi()
+    servers = start_local_http_servers(api)
+    api.servers = servers
+    icon_path = resolve_app_icon_path()
+
+    # Apre i file LOCALI dell'app Ponte e-Bridge su http://localhost:47821/
+    # ZERO barra nera Windows (frameless), ZERO AI Studio, ZERO login Google dev!
+    local_app_url = f"http://localhost:{BRIDGE_PORT}/"
+
+    try:
+        webview.settings["ALLOW_DOWNLOADS"] = True
+    except Exception:
+        pass
+
+    window = webview.create_window(
+        "Ponte e-Bridge",
+        url=local_app_url,
+        js_api=api,
+        width=1360,
+        height=860,
+        min_size=(960, 640),
+        frameless=True,
+        easy_drag=False,
+        resizable=True,
+    )
+    api.window = window
+
+    def on_shown() -> None:
+        apply_winforms_icon(icon_path)
+
+    def on_closed() -> None:
+        api.stop_blue_border()
+        for srv in servers:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+
+    try:
+        window.events.shown += on_shown
+    except Exception:
+        pass
+    window.events.closed += on_closed
+    apply_win32_window_icon_async(icon_path, api)
+
+    start_kwargs = {
+        "gui": "edgechromium",
+        "private_mode": False,
+        "storage_path": WEBVIEW_PROFILE_DIR,
+    }
+    if icon_path:
+        start_kwargs["icon"] = icon_path
+
+    try:
+        webview.start(**start_kwargs)
+    except TypeError:
+        start_kwargs.pop("icon", None)
+        try:
+            webview.start(**start_kwargs)
+        except Exception:
+            webview.start()
+    except Exception:
+        webview.start()
+
+
+if __name__ == "__main__":
+    main()
+`;
+}
+

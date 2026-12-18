@@ -1,0 +1,248 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Security Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function hasValidParentUser(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId))
+        && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    // Entity Validators (Anti-Update-Gap Blueprints)
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'email', 'displayName', 'hasPasswordProvider', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'email', 'displayName', 'hasPasswordProvider', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId && isValidId(data.ownerId)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.hasPasswordProvider is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserSettings(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'theme', 'layoutMode', 'requireSaveConfirm', 'controlMode',
+          'rdpSpeed', 'voiceEnabled', 'voiceName', 'pttShortcut',
+          'blueBorderEnabled', 'activeDittaId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'theme', 'layoutMode', 'requireSaveConfirm', 'controlMode',
+          'rdpSpeed', 'voiceEnabled', 'voiceName', 'pttShortcut',
+          'blueBorderEnabled', 'activeDittaId', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId && isValidId(data.ownerId)
+        && data.theme is string && data.theme in ['light', 'dark']
+        && data.layoutMode is string && data.layoutMode in ['studio', 'sidebar_compact', 'doc_verify']
+        && data.requireSaveConfirm is bool
+        && data.controlMode is string && data.controlMode in ['hybrid_tab', 'keyboard_tab', 'mouse_vision']
+        && data.rdpSpeed is string && data.rdpSpeed in ['safe', 'normal', 'fast']
+        && data.voiceEnabled is bool
+        && data.voiceName is string && data.voiceName in ['Kore', 'Aoede', 'Zephyr', 'Puck']
+        && data.pttShortcut is string && data.pttShortcut in ['Ctrl+Space', 'Alt+V', 'F9']
+        && data.blueBorderEnabled is bool
+        && data.activeDittaId is string && data.activeDittaId.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdeVault(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'authMethod', 'codiceFiscaleHint', 'encryptedPayload',
+          'iv', 'salt', 'configured', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'authMethod', 'codiceFiscaleHint', 'encryptedPayload',
+          'iv', 'salt', 'configured', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId && isValidId(data.ownerId)
+        && data.authMethod is string && data.authMethod in ['fisconline', 'entratel']
+        && data.codiceFiscaleHint is string && data.codiceFiscaleHint.size() <= 32
+        && data.encryptedPayload is string && data.encryptedPayload.size() <= 4096
+        && data.iv is string && data.iv.size() <= 64
+        && data.salt is string && data.salt.size() <= 64
+        && data.configured is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDittaProfile(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'ragioneSociale', 'partitaIva', 'codiceFiscale',
+          'codiceDittaEBridge', 'regimeFiscale', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'ragioneSociale', 'partitaIva', 'codiceFiscale',
+          'codiceDittaEBridge', 'regimeFiscale', 'pec', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId && isValidId(data.ownerId)
+        && data.ragioneSociale is string && data.ragioneSociale.size() >= 1 && data.ragioneSociale.size() <= 160
+        && data.partitaIva is string && data.partitaIva.size() <= 20
+        && data.codiceFiscale is string && data.codiceFiscale.size() <= 20
+        && data.codiceDittaEBridge is string && data.codiceDittaEBridge.size() <= 40
+        && data.regimeFiscale is string && data.regimeFiscale.size() <= 10
+        && (!('pec' in data) || (data.pec is string && data.pec.size() <= 160))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScreenAudit(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'dittaName', 'invoiceNumber', 'supplierName', 'status',
+          'summary', 'diffCount', 'savedInEBridge', 'saveModeUsed', 'controlModeUsed', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'dittaName', 'invoiceNumber', 'supplierName', 'status',
+          'summary', 'diffCount', 'savedInEBridge', 'saveModeUsed', 'controlModeUsed', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId && isValidId(data.ownerId)
+        && data.dittaName is string && data.dittaName.size() <= 160
+        && data.invoiceNumber is string && data.invoiceNumber.size() <= 64
+        && data.supplierName is string && data.supplierName.size() <= 160
+        && data.status is string && data.status in ['match', 'discrepancies_found', 'unreadable']
+        && data.summary is string && data.summary.size() <= 600
+        && data.diffCount is int && data.diffCount >= 0 && data.diffCount <= 100
+        && data.savedInEBridge is bool
+        && data.saveModeUsed is string && data.saveModeUsed in ['confirm_first', 'auto_save']
+        && data.controlModeUsed is string && data.controlModeUsed in ['hybrid_tab', 'keyboard_tab', 'mouse_vision']
+        && data.createdAt is timestamp;
+    }
+
+    // Collection: /users/{userId}
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'hasPasswordProvider', 'updatedAt']);
+      allow delete: if false;
+
+      // Subcollection: /users/{userId}/settings/{settingId}
+      match /settings/{settingId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(settingId) && hasValidParentUser(userId);
+        allow list: if false;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && settingId == 'main'
+          && isValidUserSettings(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasValidParentUser(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && settingId == 'main'
+          && isValidUserSettings(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'theme', 'layoutMode', 'requireSaveConfirm', 'controlMode',
+            'rdpSpeed', 'voiceEnabled', 'voiceName', 'pttShortcut',
+            'blueBorderEnabled', 'activeDittaId', 'updatedAt'
+          ])
+          && hasValidParentUser(userId);
+        allow delete: if false;
+      }
+
+      // Subcollection: /users/{userId}/vault/{vaultId}
+      match /vault/{vaultId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(vaultId) && hasValidParentUser(userId);
+        allow list: if false;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && vaultId == 'ade'
+          && isValidAdeVault(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasValidParentUser(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && vaultId == 'ade'
+          && isValidAdeVault(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'authMethod', 'codiceFiscaleHint', 'encryptedPayload',
+            'iv', 'salt', 'configured', 'updatedAt'
+          ])
+          && hasValidParentUser(userId);
+        allow delete: if isOwner(userId) && isValidId(userId) && vaultId == 'ade' && hasValidParentUser(userId);
+      }
+
+      // Subcollection: /users/{userId}/ditte/{dittaId}
+      match /ditte/{dittaId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(dittaId) && hasValidParentUser(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(dittaId)
+          && isValidDittaProfile(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasValidParentUser(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(dittaId)
+          && isValidDittaProfile(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'ragioneSociale', 'partitaIva', 'codiceFiscale',
+            'codiceDittaEBridge', 'regimeFiscale', 'pec', 'updatedAt'
+          ])
+          && hasValidParentUser(userId);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(dittaId) && hasValidParentUser(userId);
+      }
+
+      // Subcollection: /users/{userId}/audits/{auditId}
+      match /audits/{auditId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(auditId) && hasValidParentUser(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(auditId)
+          && isValidScreenAudit(incoming(), userId)
+          && incoming().createdAt == request.time
+          && hasValidParentUser(userId);
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(auditId) && hasValidParentUser(userId);
+      }
+    }
+  }
+}

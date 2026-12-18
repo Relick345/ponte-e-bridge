@@ -1,0 +1,302 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated user profile root document isolated per Firebase UID.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "hasPasswordProvider": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "email", "displayName", "hasPasswordProvider", "createdAt", "updatedAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Account-scoped workspace, Remote Desktop, voice Push-to-Talk, and save confirmation preferences.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["light", "dark"]
+        },
+        "layoutMode": {
+          "type": "string",
+          "enum": ["studio", "sidebar_compact", "doc_verify"]
+        },
+        "requireSaveConfirm": {
+          "type": "boolean"
+        },
+        "controlMode": {
+          "type": "string",
+          "enum": ["hybrid_tab", "keyboard_tab", "mouse_vision"]
+        },
+        "rdpSpeed": {
+          "type": "string",
+          "enum": ["safe", "normal", "fast"]
+        },
+        "voiceEnabled": {
+          "type": "boolean"
+        },
+        "voiceName": {
+          "type": "string",
+          "enum": ["Kore", "Aoede", "Zephyr", "Puck"]
+        },
+        "pttShortcut": {
+          "type": "string",
+          "enum": ["Ctrl+Space", "Alt+V", "F9"]
+        },
+        "blueBorderEnabled": {
+          "type": "boolean"
+        },
+        "activeDittaId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "theme",
+        "layoutMode",
+        "requireSaveConfirm",
+        "controlMode",
+        "rdpSpeed",
+        "voiceEnabled",
+        "voiceName",
+        "pttShortcut",
+        "blueBorderEnabled",
+        "activeDittaId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdeVault": {
+      "title": "AdeVault",
+      "description": "Client-side AES-GCM 256-bit encrypted Fisconline/Entratel credentials vault scoped strictly to the owning account.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "authMethod": {
+          "type": "string",
+          "enum": ["fisconline", "entratel"]
+        },
+        "codiceFiscaleHint": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "encryptedPayload": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "iv": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "salt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "configured": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "authMethod",
+        "codiceFiscaleHint",
+        "encryptedPayload",
+        "iv",
+        "salt",
+        "configured",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DittaProfileDoc": {
+      "title": "DittaProfileDoc",
+      "description": "Accounting client company profile associated with the user account.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ragioneSociale": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "partitaIva": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "codiceFiscale": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "codiceDittaEBridge": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "regimeFiscale": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "pec": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "ragioneSociale",
+        "partitaIva",
+        "codiceFiscale",
+        "codiceDittaEBridge",
+        "regimeFiscale",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScreenAuditDoc": {
+      "title": "ScreenAuditDoc",
+      "description": "Verified AI screen comparison and e-Bridge correction audit record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dittaName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "invoiceNumber": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "supplierName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "status": {
+          "type": "string",
+          "enum": ["match", "discrepancies_found", "unreadable"]
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "diffCount": {
+          "type": "integer"
+        },
+        "savedInEBridge": {
+          "type": "boolean"
+        },
+        "saveModeUsed": {
+          "type": "string",
+          "enum": ["confirm_first", "auto_save"]
+        },
+        "controlModeUsed": {
+          "type": "string",
+          "enum": ["hybrid_tab", "keyboard_tab", "mouse_vision"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "dittaName",
+        "invoiceNumber",
+        "supplierName",
+        "status",
+        "summary",
+        "diffCount",
+        "savedInEBridge",
+        "saveModeUsed",
+        "controlModeUsed",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profile document."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "User workspace, voice Push-to-Talk, Remote Desktop, and save confirmation settings."
+    },
+    "/users/{userId}/vault/{vaultId}": {
+      "schema": { "$ref": "#/entities/AdeVault" },
+      "description": "AES-GCM encrypted Fisconline/Entratel credentials vault per user."
+    },
+    "/users/{userId}/ditte/{dittaId}": {
+      "schema": { "$ref": "#/entities/DittaProfileDoc" },
+      "description": "Studio client companies owned by the user."
+    },
+    "/users/{userId}/audits/{auditId}": {
+      "schema": { "$ref": "#/entities/ScreenAuditDoc" },
+      "description": "History of verified e-Bridge AI comparisons and corrections."
+    }
+  }
+}
