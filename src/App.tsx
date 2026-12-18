@@ -68,7 +68,12 @@ import { RegistryView } from './components/RegistryView';
 import { ExportBridgeView } from './components/ExportBridgeView';
 import { DittaModal } from './components/DittaModal';
 import { APP_VERSION } from './version';
-import { controlDesktopWindow, loadDesktopRuntimeConfig } from './services/apiConfig';
+import {
+  controlDesktopWindow,
+  isInitialFramelessDesktop,
+  isRunningInsideStandaloneExe,
+  loadDesktopRuntimeConfig,
+} from './services/apiConfig';
 
 type ActiveSection = 'live_ai' | 'test_lab' | 'archive' | 'windows_exe' | 'settings';
 type ArchiveSubTab = 'cloud_audits' | 'xml_invoices' | 'continuity' | 'registry' | 'export';
@@ -115,8 +120,12 @@ function PonteAppShell() {
     loadJson(STORAGE_KEYS.skippedPwdPrompt, '')
   );
   const [installedVersion, setInstalledVersion] = useState<string>(APP_VERSION);
-  const [isStandaloneExe, setIsStandaloneExe] = useState<boolean>(false);
-  const [isFramelessDesktop, setIsFramelessDesktop] = useState<boolean>(false);
+  const [isStandaloneExe, setIsStandaloneExe] = useState<boolean>(() =>
+    isRunningInsideStandaloneExe()
+  );
+  const [isFramelessDesktop, setIsFramelessDesktop] = useState<boolean>(() =>
+    isInitialFramelessDesktop()
+  );
 
   const [settings, setSettings] = useState<UserSettingsState>(() => ({
     ...DEFAULT_USER_SETTINGS,
@@ -240,7 +249,16 @@ function PonteAppShell() {
   }, []);
 
   useEffect(() => {
+    let resolved = false;
+    const safetyTimer = window.setTimeout(() => {
+      if (!resolved) {
+        setAuthReady(true);
+      }
+    }, 5000);
+
     const unsub = onAuthStateChanged(auth, (currentUser) => {
+      resolved = true;
+      window.clearTimeout(safetyTimer);
       setUser(currentUser);
       setAuthReady(true);
       if (currentUser) {
@@ -252,7 +270,10 @@ function PonteAppShell() {
         setCloudAudits([]);
       }
     });
-    return () => unsub();
+    return () => {
+      window.clearTimeout(safetyTimer);
+      unsub();
+    };
   }, [hydrateFromFirebase]);
 
   const handleUpdateSettings = useCallback(
@@ -542,10 +563,57 @@ function PonteAppShell() {
   // Loading splash while Firebase resolves persistent local session
   if (!authReady) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950">
-        <div className="flex items-center gap-2.5 text-sm font-medium text-slate-600 dark:text-slate-400">
-          <Loader2 className="h-5 w-5 animate-spin text-sky-600" />
-          Ripristino sessione account...
+      <div className="h-screen flex flex-col bg-slate-50 dark:bg-slate-950 overflow-hidden">
+        {isFramelessDesktop && (
+          <div
+            onDoubleClick={() => controlDesktopWindow('toggle_maximize')}
+            className="h-11 shrink-0 px-4 flex items-center justify-between border-b border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 select-none pywebview-drag-region"
+          >
+            <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-100">
+              <img
+                src="/app-icon.png"
+                alt="Logo Ponte e-Bridge"
+                referrerPolicy="no-referrer"
+                className="h-5 w-5 rounded-md shrink-0"
+              />
+              <span>Ponte e-Bridge</span>
+            </div>
+            <div className="flex items-center gap-0.5 no-drag">
+              <button
+                type="button"
+                title="Riduci a icona"
+                aria-label="Riduci a icona"
+                onClick={() => controlDesktopWindow('minimize')}
+                className="flex h-7 w-7 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                title="Ingrandisci / Ripristina"
+                aria-label="Ingrandisci o ripristina finestra"
+                onClick={() => controlDesktopWindow('toggle_maximize')}
+                className="flex h-7 w-7 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <Square className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                title="Chiudi"
+                aria-label="Chiudi Ponte e-Bridge"
+                onClick={() => controlDesktopWindow('close')}
+                className="flex h-7 w-7 items-center justify-center rounded-md text-slate-500 hover:bg-red-500 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+        <div className="flex-1 flex items-center justify-center">
+          <div className="flex items-center gap-2.5 text-sm font-medium text-slate-600 dark:text-slate-400">
+            <Loader2 className="h-5 w-5 animate-spin text-sky-600" />
+            Ripristino sessione account...
+          </div>
         </div>
       </div>
     );
@@ -556,6 +624,7 @@ function PonteAppShell() {
     return (
       <AuthGateView
         theme={settings.theme}
+        isFramelessDesktop={isFramelessDesktop}
         onToggleTheme={() =>
           handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
         }
@@ -571,6 +640,7 @@ function PonteAppShell() {
     return (
       <AuthGateView
         theme={settings.theme}
+        isFramelessDesktop={isFramelessDesktop}
         onToggleTheme={() =>
           handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
         }

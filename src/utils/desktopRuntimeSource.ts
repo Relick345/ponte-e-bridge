@@ -12,6 +12,7 @@ import os
 import runpy
 import shutil
 import sys
+import traceback
 
 # 1. DPI Awareness + AppUserModelID dedicato PRIMA di qualunque finestra Win32/WinForms
 try:
@@ -23,7 +24,7 @@ except Exception:
         pass
 
 try:
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PonteEBridge.Desktop.v3")
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PonteEBridge.Desktop.v4")
 except Exception:
     pass
 
@@ -59,15 +60,42 @@ os.makedirs(APP_DATA_DIR, exist_ok=True)
 
 LIVE_SCRIPT = os.path.join(APP_DATA_DIR, "app_desktop.py")
 BUNDLED_SCRIPT = os.path.join(RESOURCE_DIR, "app_desktop.py")
+LOG_PATH = os.path.join(APP_DATA_DIR, "startup.log")
+
+
+def _write_boot_log(msg: str) -> None:
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [BOOT] {msg}\\n")
+    except Exception:
+        pass
+
 
 if not os.path.isfile(LIVE_SCRIPT) and os.path.isfile(BUNDLED_SCRIPT):
     try:
         shutil.copy2(BUNDLED_SCRIPT, LIVE_SCRIPT)
-    except Exception:
-        pass
+    except Exception as exc:
+        _write_boot_log(f"Impossibile copiare app_desktop.py iniziale: {exc}")
 
 target = LIVE_SCRIPT if os.path.isfile(LIVE_SCRIPT) else BUNDLED_SCRIPT
-runpy.run_path(target, run_name="__main__")
+
+try:
+    runpy.run_path(target, run_name="__main__")
+except SystemExit:
+    raise
+except Exception as exc:
+    tb = traceback.format_exc()
+    _write_boot_log(f"Errore avvio ({target}):\\n{tb}")
+    try:
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            f"Errore durante l'avvio di Ponte e-Bridge:\\n\\n{exc}\\n\\nDettagli salvati in:\\n{LOG_PATH}",
+            "Ponte e-Bridge — Errore di avvio",
+            0x10,
+        )
+    except Exception:
+        pass
+    raise
 `;
 }
 
@@ -78,6 +106,7 @@ Ponte e-Bridge — App Desktop Windows (.exe) Standalone + Auto-Updater + Contro
 - 100% INDIPENDENTE: contiene tutti i file reali dell'app Ponte e-Bridge in locale (cartella webapp/)
   e li apre su http://localhost:47821/ dentro Edge WebView2 (finestra moderna senza barra nera).
 - ZERO accesso Google/AI Studio richiesto: funziona su QUALSIASI PC Windows e per qualsiasi utente!
+- Icona ufficiale applicata nel costruttore WinForms PRIMA della comparsa della finestra (zero flash icona generica).
 - Profilo persistente in %LOCALAPPDATA%\\PonteEBridgeAI\\webview_profile (login Firebase sempre ricordato).
 - Auto-Updater completo (1 clic da Impostazioni -> Verifica aggiornamenti -> Scarica e Aggiorna Ora):
     GET  /desktop/config        -> versione installata + frameless + URL server AI + URL aggiornamenti
@@ -85,13 +114,14 @@ Ponte e-Bridge — App Desktop Windows (.exe) Standalone + Auto-Updater + Contro
     GET  /desktop/check-update  -> controlla nuova versione (server pubblicato o GitHub Releases)
     POST /desktop/apply-update  -> scarica ZIP, aggiorna webapp/ + app_desktop.py + app_icon.ico in sicurezza
     POST /desktop/restart       -> riavvia in automatico l'app per applicare aggiornamenti del motore Windows
+    POST /desktop/shutdown      -> chiusura ordinata dell'istanza precedente prima di aprirne una nuova
 - Ponte Controllo Reale Windows (Per-Monitor DPI Aware 1:1):
     GET  /status                -> stato ponte + rilevamento globale Ctrl+Space / F9 / ESC
     GET  /screenshot            -> cattura schermo nativo Windows 1:1 senza popup browser
     POST /action/click          -> clic sinistro / doppio / destro ad alta precisione
     POST /action/keys           -> Tab, scorciatoie Windows / Remote Desktop
     POST /action/type           -> Ctrl+A + Ctrl+V (preserva accenti italiani) + Tab opzionale
-    POST /action/scroll         -> scorrimento rotella mouse su/giù
+    POST /action/scroll         -> scorrimento rotella mouse su/giu
     POST /overlay               -> attiva/disattiva bordo blu Win32 click-through su tutto il monitor
 """
 import base64
@@ -107,6 +137,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -123,13 +154,14 @@ except Exception:
     except Exception:
         pass
 
-# 1b. Identità app dedicata per la barra delle applicazioni Windows 10/11 (nuovo ID per azzerare cache icona Python!)
+# 1b. Identita app dedicata per la barra delle applicazioni Windows 10/11
 try:
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PonteEBridge.Desktop.v3")
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PonteEBridge.Desktop.v4")
 except Exception:
     pass
 
 # Registra MIME types espliciti (su Windows il registro a volte associa .js a text/plain!)
+mimetypes.init()
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/javascript", ".mjs")
 mimetypes.add_type("text/css", ".css")
@@ -206,7 +238,7 @@ def run_border_overlay(status_text: str) -> None:
     root.mainloop()
 
 
-# Entrypoint rapido per il processo figlio del bordo blu (funziona sia in .exe --onefile sia in Python)
+# Entrypoint rapido per il processo figlio del bordo blu (funziona sia in .exe --onedir sia in Python)
 if "--overlay" in sys.argv:
     idx = sys.argv.index("--overlay")
     lbl = sys.argv[idx + 1] if len(sys.argv) > idx + 1 else "AI ATTIVA SU WINDOWS · ESC PER FERMARE"
@@ -235,6 +267,7 @@ LIVE_WEBAPP_DIR = os.path.join(APP_DATA_DIR, "webapp")
 BUNDLED_WEBAPP_DIR = os.path.join(RESOURCE_DIR, "webapp")
 BUNDLED_CONFIG_PATH = os.path.join(RESOURCE_DIR, "config_studio.json")
 CONFIG_PATH = os.path.join(APP_DATA_DIR, "config_studio.json")
+STARTUP_LOG_PATH = os.path.join(APP_DATA_DIR, "startup.log")
 
 os.makedirs(APP_DATA_DIR, exist_ok=True)
 os.makedirs(WEBVIEW_PROFILE_DIR, exist_ok=True)
@@ -261,6 +294,14 @@ KEY_ALIASES = {
     "arrowleft": "left",
     "arrowright": "right",
 }
+
+
+def log_diag(msg: str) -> None:
+    try:
+        with open(STARTUP_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\\n")
+    except Exception:
+        pass
 
 
 def parse_semver(raw: str) -> tuple:
@@ -305,8 +346,8 @@ def save_config(cfg: dict) -> None:
 
 
 def sync_webapp_from_bundle() -> None:
-    """Copia i file locali dell'app (webapp/) alla prima apertura o quando viene installato un .exe più nuovo.
-    Non sovrascrive mai una versione più recente scaricata tramite Auto-Updater!"""
+    """Copia i file locali dell'app (webapp/) alla prima apertura o quando viene installato un .exe piu nuovo.
+    Non sovrascrive mai una versione piu recente scaricata tramite Auto-Updater e gestisce in sicurezza eventuali lock Windows."""
     bundled_cfg = read_json_safe(BUNDLED_CONFIG_PATH)
     current_cfg = read_json_safe(CONFIG_PATH)
 
@@ -316,29 +357,43 @@ def sync_webapp_from_bundle() -> None:
     live_index = os.path.join(LIVE_WEBAPP_DIR, "index.html")
     bundled_index = os.path.join(BUNDLED_WEBAPP_DIR, "index.html")
 
-    need_copy_webapp = (not os.path.exists(live_index)) or (
-        os.path.exists(bundled_index) and compare_semver(bundled_ver, current_ver) > 0
+    need_copy_webapp = (not os.path.isfile(live_index)) or (
+        os.path.isfile(bundled_index) and compare_semver(bundled_ver, current_ver) > 0
     )
 
-    if need_copy_webapp and os.path.exists(bundled_index):
-        staging = os.path.join(APP_DATA_DIR, "webapp_seed_tmp")
-        if os.path.exists(staging):
-            shutil.rmtree(staging, ignore_errors=True)
-        shutil.copytree(BUNDLED_WEBAPP_DIR, staging)
-        if os.path.exists(LIVE_WEBAPP_DIR):
-            shutil.rmtree(LIVE_WEBAPP_DIR, ignore_errors=True)
-        os.replace(staging, LIVE_WEBAPP_DIR)
+    if need_copy_webapp and os.path.isfile(bundled_index):
+        try:
+            staging = os.path.join(APP_DATA_DIR, "webapp_seed_tmp")
+            if os.path.exists(staging):
+                shutil.rmtree(staging, ignore_errors=True)
+            shutil.copytree(BUNDLED_WEBAPP_DIR, staging, dirs_exist_ok=True)
+            if os.path.exists(LIVE_WEBAPP_DIR):
+                shutil.rmtree(LIVE_WEBAPP_DIR, ignore_errors=True)
+            try:
+                os.replace(staging, LIVE_WEBAPP_DIR)
+            except OSError:
+                # Su Windows se una cartella e temporaneamente bloccata dall'antivirus, copia file in-place
+                shutil.copytree(staging, LIVE_WEBAPP_DIR, dirs_exist_ok=True)
+                shutil.rmtree(staging, ignore_errors=True)
+        except Exception as exc:
+            log_diag(f"sync_webapp_from_bundle warning: {exc}")
 
     if not current_cfg and bundled_cfg:
-        save_config(bundled_cfg)
+        try:
+            save_config(bundled_cfg)
+        except Exception:
+            pass
     elif bundled_cfg and compare_semver(bundled_ver, current_ver) > 0:
-        merged = dict(current_cfg)
-        merged["installed_version"] = bundled_ver
-        if not merged.get("api_server_url") and bundled_cfg.get("api_server_url"):
-            merged["api_server_url"] = bundled_cfg["api_server_url"]
-        if not merged.get("update_manifest_url") and bundled_cfg.get("update_manifest_url"):
-            merged["update_manifest_url"] = bundled_cfg["update_manifest_url"]
-        save_config(merged)
+        try:
+            merged = dict(current_cfg)
+            merged["installed_version"] = bundled_ver
+            if not merged.get("api_server_url") and bundled_cfg.get("api_server_url"):
+                merged["api_server_url"] = bundled_cfg["api_server_url"]
+            if not merged.get("update_manifest_url") and bundled_cfg.get("update_manifest_url"):
+                merged["update_manifest_url"] = bundled_cfg["update_manifest_url"]
+            save_config(merged)
+        except Exception:
+            pass
 
 
 def load_config() -> dict:
@@ -379,6 +434,19 @@ def get_global_hotkey_state(shortcut: str) -> dict:
     return {"pttHeld": ptt_down, "escPressed": esc_down}
 
 
+class DesktopJsBridge:
+    """Oggetto minimale esposto a window.pywebview.api senza riferimenti circolari o lock/socket."""
+
+    def __init__(self, api) -> None:
+        self._api = api
+
+    def ping(self) -> dict:
+        return {"ok": True, "frameless": bool(self._api.frameless)}
+
+    def control_window(self, action: str) -> dict:
+        return self._api.control_window(action)
+
+
 class DesktopBridgeApi:
     def __init__(self) -> None:
         self.cfg = load_config()
@@ -389,6 +457,11 @@ class DesktopBridgeApi:
         self.auth_lock = threading.Lock()
         self.pending_auth = None
         self.bridge_ready = False
+        self.active_port = BRIDGE_PORT
+        self.frameless = True
+        self.window = None
+        self.main_hwnd = None
+        self.servers = []
 
     def start_desktop_google_auth(self) -> dict:
         with self.auth_lock:
@@ -401,7 +474,7 @@ class DesktopBridgeApi:
                 "accessToken": None,
                 "error": None,
             }
-        auth_url = f"http://localhost:{BRIDGE_PORT}/?desktop_google_auth=1&state={urllib.parse.quote(state)}"
+        auth_url = f"http://localhost:{self.active_port}/?desktop_google_auth=1&state={urllib.parse.quote(state)}"
         try:
             webbrowser.open(auth_url)
         except Exception as exc:
@@ -455,12 +528,38 @@ class DesktopBridgeApi:
     def get_runtime_info(self) -> dict:
         return {
             "ok": True,
-            "frameless": True,
+            "frameless": bool(self.frameless),
             "supportsFullOta": True,
+            "port": int(self.active_port),
             "installedVersion": str(self.cfg.get("installed_version") or APP_VERSION_DEFAULT),
             "apiServerUrl": str(self.cfg.get("api_server_url") or self.cfg.get("backend_url") or ""),
             "updateManifestUrl": str(self.cfg.get("update_manifest_url") or ""),
         }
+
+    def shutdown_application(self) -> dict:
+        """Chiude in modo ordinato questa istanza (usato quando viene avviata una nuova istanza)."""
+        def _exit_soon() -> None:
+            time.sleep(0.12)
+            try:
+                self.stop_blue_border()
+            except Exception:
+                pass
+            for srv in getattr(self, "servers", []):
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                except Exception:
+                    pass
+            try:
+                if self.window:
+                    self.window.destroy()
+            except Exception:
+                pass
+            time.sleep(0.12)
+            os._exit(0)
+
+        threading.Thread(target=_exit_soon, daemon=True).start()
+        return {"ok": True}
 
     def restart_application(self) -> dict:
         """Riavvia in sicurezza l'app desktop per applicare subito eventuali aggiornamenti a app_desktop.py / icona."""
@@ -498,10 +597,14 @@ class DesktopBridgeApi:
             if act == "minimize":
                 if win:
                     win.minimize()
+                elif self.main_hwnd:
+                    ctypes.windll.user32.ShowWindow(self.main_hwnd, 6)  # SW_MINIMIZE
                 return {"ok": True}
             if act == "close":
                 if win:
                     win.destroy()
+                else:
+                    self.shutdown_application()
                 return {"ok": True}
             if act == "toggle_maximize":
                 hwnd = getattr(self, "main_hwnd", None)
@@ -602,7 +705,6 @@ class DesktopBridgeApi:
 
                 with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
                     names = zf.namelist()
-                    # Supporta sia ZIP con cartella "webapp/" sia ZIP con index.html in radice
                     has_webapp_prefix = any(n.startswith("webapp/index.html") or n == "webapp/index.html" for n in names)
                     has_root_index = "index.html" in names
                     if not has_webapp_prefix and not has_root_index:
@@ -673,17 +775,15 @@ class DesktopBridgeApi:
                 if not os.path.exists(os.path.join(staging_dir, "index.html")):
                     return {"ok": False, "error": "Estrazione aggiornamento incompleta (index.html non trovato)."}
 
-                # Swap atomico con rollback automatico in caso di errore
                 if os.path.exists(backup_dir):
                     shutil.rmtree(backup_dir, ignore_errors=True)
-                if os.path.exists(LIVE_WEBAPP_DIR):
-                    os.replace(LIVE_WEBAPP_DIR, backup_dir)
                 try:
+                    if os.path.exists(LIVE_WEBAPP_DIR):
+                        os.replace(LIVE_WEBAPP_DIR, backup_dir)
                     os.replace(staging_dir, LIVE_WEBAPP_DIR)
-                except Exception as swap_err:
-                    if os.path.exists(backup_dir) and not os.path.exists(LIVE_WEBAPP_DIR):
-                        os.replace(backup_dir, LIVE_WEBAPP_DIR)
-                    raise swap_err
+                except OSError:
+                    shutil.copytree(staging_dir, LIVE_WEBAPP_DIR, dirs_exist_ok=True)
+                    shutil.rmtree(staging_dir, ignore_errors=True)
 
                 shutil.rmtree(backup_dir, ignore_errors=True)
 
@@ -697,7 +797,7 @@ class DesktopBridgeApi:
                     "installedVersion": str(self.cfg.get("installed_version") or new_version or APP_VERSION_DEFAULT),
                 }
             except zipfile.BadZipFile:
-                return {"ok": False, "error": "Il pacchetto scaricato non è un archivio ZIP valido."}
+                return {"ok": False, "error": "Il pacchetto scaricato non e un archivio ZIP valido."}
             except Exception as exc:
                 return {"ok": False, "error": f"Errore durante l'installazione dell'aggiornamento: {exc}"}
 
@@ -846,6 +946,36 @@ class ThreadingHTTPServerV6(ThreadingHTTPServer):
         super().server_bind()
 
 
+def _release_existing_instance(port: int) -> None:
+    """Se una vecchia istanza di Ponte e-Bridge sta occupando la porta locale, chiede una chiusura ordinata."""
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/desktop/shutdown",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=1.2):
+            pass
+        # Attendi il rilascio del socket
+        for _ in range(20):
+            time.sleep(0.12)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.2)
+                if s.connect_ex(("127.0.0.1", port)) != 0:
+                    break
+    except Exception:
+        pass
+
+
+def _resolve_active_webapp_dir() -> str:
+    if os.path.isfile(os.path.join(LIVE_WEBAPP_DIR, "index.html")):
+        return os.path.realpath(LIVE_WEBAPP_DIR)
+    if os.path.isfile(os.path.join(BUNDLED_WEBAPP_DIR, "index.html")):
+        return os.path.realpath(BUNDLED_WEBAPP_DIR)
+    return os.path.realpath(LIVE_WEBAPP_DIR)
+
+
 def start_local_http_servers(api: DesktopBridgeApi) -> list:
     class LocalStandaloneHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -868,7 +998,7 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
             self.wfile.write(raw)
 
         def _serve_static_spa(self, req_path: str):
-            webapp_root = os.path.realpath(LIVE_WEBAPP_DIR)
+            webapp_root = _resolve_active_webapp_dir()
             clean_rel = urllib.parse.unquote(req_path or "/").lstrip("/")
             if not clean_rel:
                 clean_rel = "index.html"
@@ -880,13 +1010,12 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
 
             target_file = candidate
             if not os.path.isfile(target_file):
-                # Fallback SPA su index.html per rotte frontend
                 target_file = os.path.join(webapp_root, "index.html")
                 if not os.path.isfile(target_file):
                     html = (
                         "<!doctype html><html lang='it'><body style='font-family:Segoe UI,sans-serif;padding:32px'>"
-                        "<h2>Ponte e-Bridge AI</h2><p>File locali dell'applicazione non trovati. "
-                        "Reinstalla il pacchetto completo Ponte e-Bridge AI.</p></body></html>"
+                        "<h2>Ponte e-Bridge</h2><p>File locali dell'applicazione non trovati. "
+                        "Reinstalla il pacchetto completo Ponte e-Bridge.</p></body></html>"
                     ).encode("utf-8")
                     self.send_response(503)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -897,7 +1026,13 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
 
             mime, _ = mimetypes.guess_type(target_file)
             if not mime:
-                mime = "application/octet-stream"
+                if target_file.endswith(".js") or target_file.endswith(".mjs"):
+                    mime = "application/javascript"
+                elif target_file.endswith(".css"):
+                    mime = "text/css"
+                else:
+                    mime = "application/octet-stream"
+
             if mime.startswith("text/") or mime in ("application/javascript", "application/json", "image/svg+xml"):
                 content_type = f"{mime}; charset=utf-8"
             else:
@@ -906,10 +1041,29 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
             with open(target_file, "rb") as f:
                 data = f.read()
 
+            is_index = target_file.endswith("index.html")
+            if is_index:
+                try:
+                    html_text = data.decode("utf-8")
+                    boot_meta = json.dumps(
+                        {
+                            "standalone": True,
+                            "frameless": bool(api.frameless),
+                            "port": int(api.active_port),
+                            "version": str(api.cfg.get("installed_version") or APP_VERSION_DEFAULT),
+                        }
+                    )
+                    inject = f"<script>window.__PONTE_DESKTOP__={boot_meta};</script>"
+                    if "</head>" in html_text:
+                        html_text = html_text.replace("</head>", f"{inject}</head>", 1)
+                    data = html_text.encode("utf-8")
+                except Exception:
+                    pass
+
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
-            if target_file.endswith("index.html"):
+            if is_index:
                 self.send_header("Cache-Control", "no-store")
             else:
                 self.send_header("Cache-Control", "public, max-age=3600")
@@ -971,7 +1125,6 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                 self._send_json(200, res)
                 return
 
-            # Tutto il resto serve la vera app Ponte e-Bridge AI in locale!
             self._serve_static_spa(route)
 
         def do_POST(self):
@@ -1009,6 +1162,9 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                 self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/desktop/restart":
                 res = api.restart_application()
+                self._send_json(200, res)
+            elif route == "/desktop/shutdown":
+                res = api.shutdown_application()
                 self._send_json(200, res)
             elif route == "/desktop/window":
                 res = api.control_window(str(body.get("action") or ""))
@@ -1051,25 +1207,44 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
             else:
                 self._send_json(404, {"ok": False, "error": "Endpoint sconosciuto"})
 
+    # Libera eventualmente una precedente istanza di Ponte e-Bridge sulla porta 47821
+    _release_existing_instance(BRIDGE_PORT)
+
     servers = []
     ThreadingHTTPServer.allow_reuse_address = True
-    try:
-        httpd_v4 = ThreadingHTTPServer((BRIDGE_HOST, BRIDGE_PORT), LocalStandaloneHandler)
-        threading.Thread(target=httpd_v4.serve_forever, daemon=True).start()
-        servers.append(httpd_v4)
-    except OSError:
-        pass
+    chosen_port = BRIDGE_PORT
 
-    # Ascolta anche su ::1 così http://localhost:47821 risponde istantaneamente sia su IPv4 che IPv6!
+    for candidate_port in range(BRIDGE_PORT, BRIDGE_PORT + 10):
+        try:
+            httpd_v4 = ThreadingHTTPServer((BRIDGE_HOST, candidate_port), LocalStandaloneHandler)
+            threading.Thread(target=httpd_v4.serve_forever, daemon=True).start()
+            servers.append(httpd_v4)
+            chosen_port = candidate_port
+            break
+        except OSError as exc:
+            log_diag(f"Porta {candidate_port} occupata ({exc}), provo la successiva...")
+
+    api.active_port = chosen_port
+
+    # Ascolta anche su ::1 cosi http://localhost:<port> risponde istantaneamente sia su IPv4 che IPv6!
     try:
         ThreadingHTTPServerV6.allow_reuse_address = True
-        httpd_v6 = ThreadingHTTPServerV6(("::1", BRIDGE_PORT), LocalStandaloneHandler)
+        httpd_v6 = ThreadingHTTPServerV6(("::1", chosen_port), LocalStandaloneHandler)
         threading.Thread(target=httpd_v6.serve_forever, daemon=True).start()
         servers.append(httpd_v6)
     except Exception:
         pass
 
-    api.bridge_ready = True
+    # Verifica attiva che il server locale risponda prima di aprire Edge WebView2
+    for _ in range(20):
+        try:
+            with socket.create_connection(("127.0.0.1", chosen_port), timeout=0.3):
+                break
+        except OSError:
+            time.sleep(0.05)
+
+    api.bridge_ready = len(servers) > 0
+    log_diag(f"HTTP locale avviato su http://localhost:{chosen_port}/ (servers={len(servers)})")
     return servers
 
 
@@ -1091,32 +1266,81 @@ def resolve_app_icon_path() -> str:
 _KEEP_HICONS = []
 
 
-def apply_winforms_icon(icon_path: str) -> None:
-    """Applica l'icona direttamente al Form .NET WinForms di pywebview (garantisce icona taskbar su Windows 10/11)."""
+def patch_winforms_default_icon(icon_path: str) -> None:
+    """Imposta l'icona ufficiale NEL COSTRUTTORE WinForms di pywebview PRIMA che la finestra appaia!
+    In questo modo la barra delle applicazioni mostra subito il logo Ponte e-Bridge (zero flash icona generica)."""
     if not icon_path or not os.path.isfile(icon_path):
         return
     try:
         import clr  # type: ignore
         clr.AddReference("System.Drawing")
+        import System.Drawing  # type: ignore
+        from webview.platforms import winforms  # type: ignore
+
+        ico = System.Drawing.Icon(icon_path)
+        _KEEP_HICONS.append(ico)
+
+        browser_form_cls = getattr(getattr(winforms, "BrowserView", None), "BrowserForm", None)
+        if browser_form_cls is None:
+            return
+        if getattr(browser_form_cls, "_ponte_icon_patched", False):
+            return
+
+        orig_init = browser_form_cls.__init__
+
+        def _patched_init(self, *args, **kwargs):
+            orig_init(self, *args, **kwargs)
+            try:
+                self.Icon = ico
+                self.ShowIcon = True
+                self.Text = "Ponte e-Bridge"
+            except Exception:
+                pass
+
+        browser_form_cls.__init__ = _patched_init
+        browser_form_cls._ponte_icon_patched = True
+    except Exception as exc:
+        log_diag(f"patch_winforms_default_icon skipped: {exc}")
+
+
+def apply_winforms_icon_ui_safe(icon_path: str) -> None:
+    """Applica l'icona al Form WinForms in modo sicuro sul thread UI (mai cross-thread diretto)."""
+    if not icon_path or not os.path.isfile(icon_path):
+        return
+    try:
+        import clr  # type: ignore
+        clr.AddReference("System")
+        clr.AddReference("System.Drawing")
         clr.AddReference("System.Windows.Forms")
+        import System  # type: ignore
         import System.Drawing  # type: ignore
         import System.Windows.Forms as WinForms  # type: ignore
 
         ico = System.Drawing.Icon(icon_path)
         _KEEP_HICONS.append(ico)
-        for form in WinForms.Application.OpenForms:
+
+        for form in list(WinForms.Application.OpenForms):
             try:
-                form.Icon = ico
-                form.ShowIcon = True
-                form.Text = "Ponte e-Bridge"
+                def _apply(target_form=form, target_ico=ico):
+                    try:
+                        target_form.Icon = target_ico
+                        target_form.ShowIcon = True
+                        target_form.Text = "Ponte e-Bridge"
+                    except Exception:
+                        pass
+
+                if form.InvokeRequired:
+                    form.BeginInvoke(System.Action(_apply))
+                else:
+                    _apply()
             except Exception:
                 pass
     except Exception:
         pass
 
 
-def apply_win32_window_icon_async(icon_path: str, api_ref=None) -> None:
-    """Tripla blindatura 64-bit safe: WinForms Form.Icon + Win32 WM_SETICON + SetClassLongPtrW + angoli arrotondati Win11."""
+def apply_win32_window_polish_async(icon_path: str, api_ref=None) -> None:
+    """Applica Win32 thread-safe WM_SETICON + SetClassLongPtrW + angoli arrotondati Win11."""
     def _worker() -> None:
         try:
             from ctypes import wintypes
@@ -1172,7 +1396,7 @@ def apply_win32_window_icon_async(icon_path: str, api_ref=None) -> None:
             my_pid = os.getpid()
             ENUM_CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
-            for _ in range(50):
+            for _ in range(120):
                 found_hwnds = []
 
                 def _cb(hwnd, _lparam):
@@ -1186,7 +1410,6 @@ def apply_win32_window_icon_async(icon_path: str, api_ref=None) -> None:
                 if found_hwnds:
                     if api_ref is not None:
                         api_ref.main_hwnd = found_hwnds[0]
-                    apply_winforms_icon(icon_path)
                     for hwnd in found_hwnds:
                         if hicon_small:
                             user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
@@ -1215,52 +1438,78 @@ def apply_win32_window_icon_async(icon_path: str, api_ref=None) -> None:
                             )
                         except Exception:
                             pass
-                    time.sleep(0.7)
-                    apply_winforms_icon(icon_path)
-                    for hwnd in found_hwnds:
-                        if hicon_small:
-                            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
-                        if hicon_big:
-                            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
                     break
-                time.sleep(0.2)
-        except Exception:
-            pass
+                time.sleep(0.05)
+        except Exception as exc:
+            log_diag(f"apply_win32_window_polish_async error: {exc}")
 
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def launch_browser_app_fallback(url: str) -> bool:
+    """Fallback di emergenza solo se Microsoft Edge WebView2 Runtime manca dal PC: apre Edge/Chrome in modalita app nativa."""
+    browser_candidates = [
+        os.path.join(os.environ.get("ProgramFiles(x86)", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+        os.path.join(os.environ.get("ProgramFiles", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+        os.path.join(os.environ.get("ProgramFiles", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(os.environ.get("ProgramFiles(x86)", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
+    ]
+    for exe in browser_candidates:
+        if exe and os.path.isfile(exe):
+            try:
+                proc = subprocess.Popen(
+                    [
+                        exe,
+                        f"--app={url}",
+                        f"--user-data-dir={os.path.join(APP_DATA_DIR, 'edge_app_profile')}",
+                        "--window-size=1360,860",
+                    ]
+                )
+                proc.wait()
+                return True
+            except Exception as exc:
+                log_diag(f"Fallback browser launch error ({exe}): {exc}")
+    webbrowser.open(url)
+    return True
+
+
 def main() -> None:
+    log_diag(f"Avvio Ponte e-Bridge v{APP_VERSION_DEFAULT} (frozen={FROZEN}, exe={sys.executable})")
     sync_webapp_from_bundle()
     api = DesktopBridgeApi()
     servers = start_local_http_servers(api)
     api.servers = servers
     icon_path = resolve_app_icon_path()
 
-    # Apre i file LOCALI dell'app Ponte e-Bridge su http://localhost:47821/
-    # ZERO barra nera Windows (frameless), ZERO AI Studio, ZERO login Google dev!
-    local_app_url = f"http://localhost:{BRIDGE_PORT}/"
+    # Applica l'icona ufficiale PRIMA della creazione della finestra WinForms (zero icona generica!)
+    patch_winforms_default_icon(icon_path)
+
+    # Apre i file LOCALI dell'app Ponte e-Bridge su http://localhost:<port>/
+    local_app_url = f"http://localhost:{api.active_port}/"
 
     try:
         webview.settings["ALLOW_DOWNLOADS"] = True
     except Exception:
         pass
 
+    js_bridge = DesktopJsBridge(api)
     window = webview.create_window(
         "Ponte e-Bridge",
         url=local_app_url,
-        js_api=api,
+        js_api=js_bridge,
         width=1360,
         height=860,
         min_size=(960, 640),
         frameless=True,
         easy_drag=False,
         resizable=True,
+        background_color="#f8fafc",
     )
     api.window = window
 
     def on_shown() -> None:
-        apply_winforms_icon(icon_path)
+        apply_winforms_icon_ui_safe(icon_path)
 
     def on_closed() -> None:
         api.stop_blue_border()
@@ -1275,30 +1524,39 @@ def main() -> None:
     except Exception:
         pass
     window.events.closed += on_closed
-    apply_win32_window_icon_async(icon_path, api)
+    apply_win32_window_polish_async(icon_path, api)
 
-    start_kwargs = {
-        "gui": "edgechromium",
-        "private_mode": False,
-        "storage_path": WEBVIEW_PROFILE_DIR,
-    }
-    if icon_path:
-        start_kwargs["icon"] = icon_path
-
+    started_ok = False
     try:
-        webview.start(**start_kwargs)
-    except TypeError:
-        start_kwargs.pop("icon", None)
+        webview.start(
+            gui="edgechromium",
+            private_mode=False,
+            storage_path=WEBVIEW_PROFILE_DIR,
+        )
+        started_ok = True
+    except Exception as exc1:
+        log_diag(f"WebView2 avvio primario fallito: {exc1}\\n{traceback.format_exc()}")
+        # Riprova con un profilo WebView2 secondario se il principale era temporaneamente bloccato
+        alt_profile = os.path.join(APP_DATA_DIR, "webview_profile_live")
+        os.makedirs(alt_profile, exist_ok=True)
         try:
-            webview.start(**start_kwargs)
-        except Exception:
-            webview.start()
-    except Exception:
-        webview.start()
+            webview.start(
+                gui="edgechromium",
+                private_mode=False,
+                storage_path=alt_profile,
+            )
+            started_ok = True
+        except Exception as exc2:
+            log_diag(f"WebView2 avvio secondario fallito: {exc2}\\n{traceback.format_exc()}")
+
+    if not started_ok:
+        api.frameless = False
+        log_diag("Fallback su Microsoft Edge/Chrome --app (Edge WebView2 Runtime non disponibile).")
+        launch_browser_app_fallback(local_app_url)
+        on_closed()
 
 
 if __name__ == "__main__":
     main()
 `;
 }
-

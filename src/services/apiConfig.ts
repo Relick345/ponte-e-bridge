@@ -24,11 +24,31 @@ export interface UpdateCheckResult {
   error?: string;
 }
 
+interface PonteDesktopBootMeta {
+  standalone?: boolean;
+  frameless?: boolean;
+  port?: number;
+  version?: string;
+}
+
+function getInjectedDesktopMeta(): PonteDesktopBootMeta | null {
+  if (typeof window === 'undefined') return null;
+  const meta = (window as unknown as { __PONTE_DESKTOP__?: PonteDesktopBootMeta }).__PONTE_DESKTOP__;
+  return meta && typeof meta === 'object' ? meta : null;
+}
+
 export function isRunningInsideStandaloneExe(): boolean {
   if (typeof window === 'undefined') return false;
+  if (getInjectedDesktopMeta()?.standalone) return true;
   const host = window.location.hostname;
-  const port = window.location.port;
-  return (host === 'localhost' || host === '127.0.0.1') && port === '47821';
+  const portNum = Number(window.location.port || '0');
+  return (host === 'localhost' || host === '127.0.0.1') && portNum >= 47821 && portNum <= 47830;
+}
+
+export function isInitialFramelessDesktop(): boolean {
+  const meta = getInjectedDesktopMeta();
+  if (meta && typeof meta.frameless === 'boolean') return meta.frameless;
+  return false;
 }
 
 let cachedRuntimeConfig: DesktopRuntimeConfig | null = null;
@@ -141,10 +161,24 @@ export async function controlDesktopWindow(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action }),
     });
-    return resp.ok;
+    if (resp.ok) return true;
   } catch {
-    return false;
+    // fallback below
   }
+  try {
+    const bridge = (
+      window as unknown as {
+        pywebview?: { api?: { control_window?: (a: string) => Promise<{ ok?: boolean }> } };
+      }
+    ).pywebview?.api;
+    if (bridge?.control_window) {
+      const res = await bridge.control_window(action);
+      return Boolean(res?.ok);
+    }
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 export async function saveDesktopRemoteUrls(patch: {

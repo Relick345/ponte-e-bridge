@@ -69,7 +69,7 @@ foreach ($procName in @("Ponte_eBridge", "Ponte_eBridge_AI")) {
   Get-Process -Name $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 try {
-  Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue |
+  Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe' OR Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -like "*PonteEBridgeAI*" -or $_.CommandLine -like "*app_desktop.py*" } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 } catch {}
@@ -208,15 +208,42 @@ $ExePath = "$InstallDir\\app\\Ponte_eBridge\\Ponte_eBridge.exe"
 $CompiledOk = $false
 $BootScript = if (Test-Path "$InstallDir\\launcher_boot.py") { "launcher_boot.py" } else { "app_desktop.py" }
 
+# Verifica presenza Microsoft Edge WebView2 Runtime (necessario per finestra moderna)
+$WebView2RegPaths = @(
+  "HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+  "HKLM:\\SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+  "HKCU:\\Software\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+)
+$HasWebView2 = $false
+foreach ($regPath in $WebView2RegPaths) {
+  if (Test-Path $regPath) {
+    $HasWebView2 = $true
+    break
+  }
+}
+if (-not $HasWebView2) {
+  Write-Host "Installazione Microsoft Edge WebView2 Runtime in corso..." -ForegroundColor Yellow
+  try {
+    winget install -e --id Microsoft.EdgeWebView2Runtime --silent --accept-package-agreements --accept-source-agreements
+  } catch {}
+}
+
 $PyInstallerArgs = @(
   "-m", "PyInstaller",
   "--noconsole", "--onedir", "--noconfirm", "--clean",
   "--name", "Ponte_eBridge",
   "--distpath", "$InstallDir\\app",
   "--collect-all", "webview",
+  "--collect-all", "pythonnet",
+  "--collect-all", "clr_loader",
+  "--collect-all", "bottle",
+  "--collect-all", "proxy_tools",
   "--add-data", "app_desktop.py;.",
   "--add-data", "webapp;webapp",
   "--add-data", "config_studio.json;.",
+  "--hidden-import=webview.platforms.winforms",
+  "--hidden-import=webview.platforms.edgechromium",
+  "--hidden-import=cffi",
   "--hidden-import=tkinter",
   "--hidden-import=PIL._tkinter_finder",
   "--hidden-import=clr",

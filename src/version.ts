@@ -1,7 +1,7 @@
-export const APP_VERSION = '2.5.5';
-export const APP_RELEASE_DATE = '2026-12-18';
+export const APP_VERSION = '2.5.6';
+export const APP_RELEASE_DATE = '2026-12-19';
 export const APP_RELEASE_NOTES =
-  'Nuovo installer .exe nativo (--onedir con icona ufficiale nella barra applicazioni e finestra frameless senza barra nera), chiusura automatica vecchia versione, aggiornamento OTA completo anche del motore Windows e Push-to-Talk Ctrl+Spazio.';
+  'Avvio immediato e affidabile su Windows (risolto blocco/schermata ferma WebView2, eliminate dipendenze pythonnet/clr_loader mancanti nel .exe), icona ufficiale istantanea nella barra applicazioni fin dal primo frame senza flash generico e comandi finestra presenti anche nella schermata di accesso.';
 
 /**
  * Compares two semantic version strings (e.g. "2.5.0" vs "2.4.0").

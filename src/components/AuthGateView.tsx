@@ -22,16 +22,20 @@ import {
   Loader2,
   Lock,
   Mail,
+  Minus,
   Moon,
   ShieldCheck,
+  Square,
   Sun,
+  X,
 } from 'lucide-react';
 import { auth, FIREBASE_CONSOLE_AUTH_URL, googleProvider } from '../firebase';
-import { isRunningInsideStandaloneExe } from '../services/apiConfig';
+import { controlDesktopWindow, isRunningInsideStandaloneExe } from '../services/apiConfig';
 import { ThemeMode } from '../types/invoice';
 
 interface AuthGateViewProps {
   theme: ThemeMode;
+  isFramelessDesktop?: boolean;
   onToggleTheme: () => void;
   /** When user signed in via Google and hasn't yet linked a password (optional enforcement) */
   pendingPasswordLinkUser?: User | null;
@@ -41,6 +45,7 @@ interface AuthGateViewProps {
 
 export const AuthGateView: React.FC<AuthGateViewProps> = ({
   theme,
+  isFramelessDesktop = false,
   onToggleTheme,
   pendingPasswordLinkUser,
   onSkipPasswordLink,
@@ -86,7 +91,8 @@ export const AuthGateView: React.FC<AuthGateViewProps> = ({
     // use the official Desktop OAuth loopback handoff in the user's real browser!
     const isDesktopWebView =
       isRunningInsideStandaloneExe() &&
-      typeof (window as unknown as { pywebview?: unknown }).pywebview !== 'undefined';
+      (typeof (window as unknown as { pywebview?: unknown }).pywebview !== 'undefined' ||
+        isFramelessDesktop);
 
     if (isDesktopWebView) {
       setLoading(true);
@@ -415,9 +421,16 @@ export const AuthGateView: React.FC<AuthGateViewProps> = ({
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950">
-      {/* Minimal Top Bar */}
-      <header className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+    <div className="h-screen flex flex-col bg-slate-50 dark:bg-slate-950 overflow-hidden">
+      {/* Minimal Top Bar (also acts as frameless titlebar on Windows .exe) */}
+      <header
+        onDoubleClick={() => {
+          if (isFramelessDesktop) controlDesktopWindow('toggle_maximize');
+        }}
+        className={`shrink-0 flex items-center justify-between px-6 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 select-none ${
+          isFramelessDesktop ? 'pywebview-drag-region pr-3' : ''
+        }`}
+      >
         <div className="flex items-center gap-2.5 text-base font-bold tracking-tight text-[#0F2942] dark:text-white whitespace-nowrap">
           <img
             src="/app-icon.png"
@@ -427,17 +440,51 @@ export const AuthGateView: React.FC<AuthGateViewProps> = ({
           />
           <span>Ponte e-Bridge</span>
         </div>
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          className="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
-        >
-          {theme === 'dark' ? <Sun className="h-3.5 w-3.5 text-amber-400" /> : <Moon className="h-3.5 w-3.5 text-slate-600" />}
-          {theme === 'dark' ? 'Tema Chiaro' : 'Tema Scuro'}
-        </button>
+        <div className="flex items-center gap-2 no-drag">
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            className="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
+          >
+            {theme === 'dark' ? <Sun className="h-3.5 w-3.5 text-amber-400" /> : <Moon className="h-3.5 w-3.5 text-slate-600" />}
+            {theme === 'dark' ? 'Tema Chiaro' : 'Tema Scuro'}
+          </button>
+
+          {isFramelessDesktop && (
+            <div className="flex items-center gap-0.5 ml-1 pl-2 border-l border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                title="Riduci a icona"
+                aria-label="Riduci a icona"
+                onClick={() => controlDesktopWindow('minimize')}
+                className="flex h-8 w-8 items-center justify-center rounded-md text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white transition-colors"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                title="Ingrandisci / Ripristina"
+                aria-label="Ingrandisci o ripristina finestra"
+                onClick={() => controlDesktopWindow('toggle_maximize')}
+                className="flex h-8 w-8 items-center justify-center rounded-md text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white transition-colors"
+              >
+                <Square className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                title="Chiudi"
+                aria-label="Chiudi Ponte e-Bridge"
+                onClick={() => controlDesktopWindow('close')}
+                className="flex h-8 w-8 items-center justify-center rounded-md text-slate-500 dark:text-slate-400 hover:bg-red-500 hover:text-white transition-colors"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+        </div>
       </header>
 
-      <main className="flex-1 flex items-center justify-center px-4 py-10">
+      <main className="flex-1 min-h-0 overflow-y-auto flex items-center justify-center px-4 py-10">
         <div className="grid w-full max-w-4xl grid-cols-1 gap-8 lg:grid-cols-12 items-center">
           {/* Left value proposition */}
           <div className="lg:col-span-6 space-y-5">
