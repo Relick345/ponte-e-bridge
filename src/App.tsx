@@ -571,7 +571,7 @@ function PonteAppShell() {
           >
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-100">
               <img
-                src="/app-icon.png"
+                src="./app-icon.png"
                 alt="Logo Ponte e-Bridge"
                 referrerPolicy="no-referrer"
                 className="h-5 w-5 rounded-md shrink-0"
@@ -715,7 +715,7 @@ function PonteAppShell() {
           }`}
         >
           <img
-            src="/app-icon.png"
+            src="./app-icon.png"
             alt="Logo Ponte e-Bridge"
             referrerPolicy="no-referrer"
             className="h-7 w-7 rounded-lg shrink-0 ring-1 ring-black/5 dark:ring-white/10"

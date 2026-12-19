@@ -433,7 +433,7 @@ export const AuthGateView: React.FC<AuthGateViewProps> = ({
       >
         <div className="flex items-center gap-2.5 text-base font-bold tracking-tight text-[#0F2942] dark:text-white whitespace-nowrap">
           <img
-            src="/app-icon.png"
+            src="./app-icon.png"
             alt="Logo Ponte e-Bridge"
             referrerPolicy="no-referrer"
             className="h-7 w-7 rounded-md shrink-0 shadow-xs"
@@ -817,7 +817,7 @@ export const DesktopGoogleAuthHandoff: React.FC<{ stateToken: string }> = ({ sta
       <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-7 space-y-5 text-center">
         <div className="flex items-center justify-center gap-2 text-base font-bold tracking-tight text-[#0F2942] dark:text-white">
           <img
-            src="/app-icon.png"
+            src="./app-icon.png"
             alt="Logo Ponte e-Bridge"
             referrerPolicy="no-referrer"
             className="h-6 w-6 rounded-md shrink-0"
