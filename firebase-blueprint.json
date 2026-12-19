@@ -275,6 +275,59 @@
         "controlModeUsed",
         "createdAt"
       ]
+    },
+    "UiMemoryDoc": {
+      "title": "UiMemoryDoc",
+      "description": "Per-app/site continuously learned visual button coordinates, window-relative anchors, shortcuts, and workflow notes owned by the user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "appKey": {
+          "type": "string",
+          "maxLength": 96,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "enum": ["ade", "ebridge", "browser", "google", "windows", "office", "other"]
+        },
+        "items": {
+          "type": "array"
+        },
+        "itemCount": {
+          "type": "integer"
+        },
+        "totalHits": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "appKey",
+        "displayName",
+        "category",
+        "items",
+        "itemCount",
+        "totalHits",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -297,6 +350,10 @@
     "/users/{userId}/audits/{auditId}": {
       "schema": { "$ref": "#/entities/ScreenAuditDoc" },
       "description": "History of verified e-Bridge AI comparisons and corrections."
+    },
+    "/users/{userId}/uiMemory/{memoryId}": {
+      "schema": { "$ref": "#/entities/UiMemoryDoc" },
+      "description": "Continuously learned visual button coordinates, window-relative anchors, and workflows per app/website."
     }
   }
 }

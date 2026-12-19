@@ -139,8 +139,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setSavingUrls(true);
     setUrlsFeedback(null);
     const cleanApi = apiServerUrl.trim().replace(/\/+$/, '');
-    const cleanUpdate =
-      updateManifestUrl.trim() || (cleanApi ? `${cleanApi}/api/releases/latest` : '');
+    const rawUpdate = updateManifestUrl.trim();
+    const shouldFollowApi =
+      !rawUpdate ||
+      (cleanApi &&
+        /\/api\/releases\/latest(\?.*)?$/i.test(rawUpdate) &&
+        !rawUpdate.startsWith(cleanApi));
+    const cleanUpdate = shouldFollowApi
+      ? cleanApi
+        ? `${cleanApi}/api/releases/latest`
+        : ''
+      : rawUpdate;
     setApiServerUrl(cleanApi);
     setUpdateManifestUrl(cleanUpdate);
     await saveDesktopRemoteUrls({
@@ -747,12 +756,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="flex items-center justify-between gap-4 rounded-lg border border-slate-200 dark:border-slate-800 p-3">
             <div>
               <div className="text-xs font-semibold text-slate-900 dark:text-white">
-                Chiedi conferma prima di salvare
+                Chiedi conferma prima di salvare (oppure Pieno controllo)
               </div>
               <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
                 {settings.requireSaveConfirm
-                  ? 'Attivo: corregge tutto, ti mostra il confronto e aspetta il tuo OK.'
-                  : 'Disattivato: corregge e salva automaticamente senza fermarsi.'}
+                  ? 'Attivo (Sicuro): corregge tutto, posiziona il mouse su Salva senza premere e aspetta il tuo OK.'
+                  : 'Pieno controllo attivo: salva in autonomia in e-Bridge e passa subito alla fattura successiva senza restrizioni (ESC ferma sempre tutto).'}
               </p>
             </div>
             <button
@@ -1074,11 +1083,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </>
             ) : (
-              <div className="flex items-center gap-2 font-medium">
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                <span>
-                  Sei già all’ultima versione disponibile (v{updateResult.latestVersion || installedVersion}).
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2 font-medium">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <span>
+                    Sei già all’ultima versione disponibile (v{updateResult.latestVersion || installedVersion}).
+                  </span>
+                </div>
+                {isStandaloneExe && updateResult.bundleUrl && (
+                  <button
+                    type="button"
+                    disabled={applyingUpdate}
+                    onClick={handleApplyUpdate}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 hover:bg-emerald-100/60 dark:hover:bg-emerald-900/40 px-3 py-1.5 text-[11px] font-semibold text-emerald-900 dark:text-emerald-200 disabled:opacity-50"
+                  >
+                    <Download className="h-3 w-3" />
+                    {applyingUpdate
+                      ? 'Reinstallazione in corso...'
+                      : `Forza reinstallazione v${updateResult.latestVersion || installedVersion}`}
+                  </button>
+                )}
               </div>
             )}
 
@@ -1106,7 +1130,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <input
                 type="url"
                 value={apiServerUrl}
-                onChange={(e) => setApiServerUrl(e.target.value)}
+                onChange={(e) => {
+                  const nextApi = e.target.value;
+                  setApiServerUrl(nextApi);
+                  const cleanNext = nextApi.trim().replace(/\/+$/, '');
+                  if (!updateManifestUrl.trim() || /\/api\/releases\/latest(\?.*)?$/i.test(updateManifestUrl.trim())) {
+                    setUpdateManifestUrl(cleanNext ? `${cleanNext}/api/releases/latest` : '');
+                  }
+                }}
                 placeholder="https://la-tua-app-pubblicata.run.app"
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100"
               />

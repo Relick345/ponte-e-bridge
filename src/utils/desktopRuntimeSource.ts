@@ -315,14 +315,36 @@ SPEED_DELAYS = {
 KEY_ALIASES = {
     "control": "ctrl",
     "return": "enter",
+    "invio": "enter",
     "escape": "esc",
     "windows": "win",
+    "winleft": "win",
     "super": "win",
+    "meta": "win",
+    "cmd": "win",
     "delete": "del",
+    "canc": "del",
+    "back": "backspace",
+    "spacebar": "space",
+    "spazio": "space",
     "arrowdown": "down",
     "arrowup": "up",
     "arrowleft": "left",
     "arrowright": "right",
+    "su": "up",
+    "giu": "down",
+    "sinistra": "left",
+    "destra": "right",
+    "pgdn": "pagedown",
+    "paggiu": "pagedown",
+    "pgup": "pageup",
+    "pagsu": "pageup",
+    "inizio": "home",
+    "fine": "end",
+    "plus": "add",
+    "+": "add",
+    "minus": "subtract",
+    "slash": "/",
 }
 
 
@@ -564,13 +586,77 @@ class DesktopBridgeApi:
         except Exception:
             pass
 
+    def _derive_context_key_from_fg(self, fg: dict) -> str:
+        """Deriva una chiave contesto stabile (app + sito web) per evitare di mischiare tasti di YouTube
+        con quelli di Agenzia delle Entrate o PEC dentro lo stesso browser Chrome/Edge."""
+        proc = str(fg.get("processName") or "").strip().lower()
+        title = str(fg.get("title") or "").strip()
+        t_low = title.lower()
+        if "cassetto fiscale" in t_low:
+            return "web_ade_cassetto_fiscale"
+        if any(k in t_low for k in ("agenzia", "fatture e corrispettivi", "ivaservizi", "fisconline", "entratel")):
+            return "web_agenzia_entrate"
+        if any(k in t_low for k in ("e-bridge", "ebridge", "buffetti", "prima nota", "azienda digitale", "studio digitale")) or any(k in proc for k in ("ebridge", "buffetti")):
+            return "app_buffetti_ebridge"
+        if proc == "mstsc.exe" or "desktop remoto" in t_low or "remote desktop" in t_low:
+            return "rdp_buffetti_ebridge"
+        if fg.get("isBrowser") or proc in ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe"):
+            if "youtube" in t_low:
+                return "web_youtube"
+            if any(k in t_low for k in ("webmail pec", "aruba pec", "legalmail", "postecert", "infocert", "pec.it")):
+                return "web_pec_mail"
+            if "gmail" in t_low or "posta in arrivo" in t_low or "mail.google" in t_low:
+                return "web_gmail"
+            if "outlook" in t_low or "live.com" in t_low:
+                return "web_outlook"
+            if "whatsapp" in t_low:
+                return "web_whatsapp"
+            if "google maps" in t_low or "maps.google" in t_low:
+                return "web_google_maps"
+            if "google meet" in t_low or "meet.google" in t_low:
+                return "web_google_meet"
+            if "google traduttore" in t_low or "google translate" in t_low:
+                return "web_google_translate"
+            if "google drive" in t_low or "il mio drive" in t_low:
+                return "web_google_drive"
+            if "google sheets" in t_low or "fogli google" in t_low:
+                return "web_google_sheets"
+            if "google docs" in t_low or "documenti google" in t_low:
+                return "web_google_docs"
+            if "excel" in t_low or "office.com" in t_low:
+                return "web_excel_online"
+            return f"browser_{proc or 'chrome'}"[:80]
+        if fg.get("isDesktopExcel") or proc == "excel.exe":
+            return "win_excel_desktop"
+        if proc in ("winword.exe", "swriter.exe"):
+            return "win_word"
+        if proc in ("powerpnt.exe", "simpress.exe"):
+            return "win_powerpoint"
+        if proc in ("outlook.exe", "olk.exe", "thunderbird.exe"):
+            return "win_email_client"
+        if proc == "whatsapp.exe":
+            return "chat_whatsapp"
+        if proc == "telegram.exe":
+            return "chat_telegram"
+        if proc in ("ms-teams.exe", "teams.exe"):
+            return "chat_teams"
+        if any(k in t_low for k in ("dike", "gosign", "arubasign", "firmacerta", "desktop telematico", "entratel")) or any(k in proc for k in ("dike", "gosign", "arubasign")):
+            return "win_firma_telematico"
+        if proc == "vlc.exe":
+            return "media_vlc"
+        if proc == "spotify.exe":
+            return "media_spotify"
+        if proc in ("windowsterminal.exe", "powershell.exe", "cmd.exe"):
+            return "win_terminale"
+        if proc == "explorer.exe":
+            return "win_esplora_file"
+        if proc == "taskmgr.exe":
+            return "win_gestione_attivita"
+        return str(proc or (title.split(" ")[0] if title else "") or "generico").strip().lower()[:80]
+
     def _foreground_app_key(self) -> str:
-        """Deriva la stessa chiave app usata da get_foreground_controls per recall_ui_hints, cosi'
-        remember_location salva sotto l'identico identificatore che verra' poi usato per il recupero
-        (mai fidarsi di una stringa inventata dal modello: finestre diverse o nomi processo diversi
-        da quelli immaginati dall'IA renderebbero i salvataggi irrecuperabili in silenzio)."""
         fg = self._get_foreground_info()
-        return str(fg.get("processName") or (fg.get("title") or "").split(" ")[0] or "generico")
+        return self._derive_context_key_from_fg(fg)
 
     def remember_location(
         self,
@@ -578,43 +664,114 @@ class DesktopBridgeApi:
         x: int = -1,
         y: int = -1,
         note: str = "",
+        verified: bool = True,
     ) -> dict:
-        """Salva in modo permanente (tra una sessione e l'altra) la posizione normalizzata 0..1000 di un
-        elemento UI gia' individuato con successo (es. 'e-bridge::Salva fattura' -> x,y), cosi' la prossima
-        volta l'IA puo' andarci direttamente invece di dover rifare vision/zoom da zero. La chiave app e'
-        sempre derivata dalla finestra realmente in primo piano in questo momento, MAI da un nome inventato
-        dal modello, cosi' combacia sempre con quella usata da get_foreground_controls per il recupero."""
-        key_app = str(self._foreground_app_key() or "generico").strip().lower()[:80]
+        """Salva in modo permanente (tra sessioni) sia le coordinate schermo (x,y) sia quelle relative
+        alla finestra attiva (relX,relY 0..1000) con contatore di conferme (hits), cosi' i tasti imparati
+        restano precisi anche se la finestra viene ridimensionata o affiancata (snap_left/snap_right)."""
+        fg = self._get_foreground_info()
+        key_app = self._derive_context_key_from_fg(fg)
         key_label = str(label or "").strip().lower()[:120]
         if not key_label or x < 0 or y < 0:
             return {"ok": False, "error": "label, x e y sono obbligatori per ricordare una posizione."}
 
+        cx = int(max(0, min(1000, x)))
+        cy = int(max(0, min(1000, y)))
+        rel_x = None
+        rel_y = None
+        rect = fg.get("rect") if isinstance(fg.get("rect"), dict) else None
+        if rect and int(rect.get("width", 0)) >= 80 and int(rect.get("height", 0)) >= 80:
+            rx = ((cx - int(rect.get("left", 0))) / float(rect["width"])) * 1000.0
+            ry = ((cy - int(rect.get("top", 0))) / float(rect["height"])) * 1000.0
+            if -20 <= rx <= 1020 and -20 <= ry <= 1020:
+                rel_x = int(max(0, min(1000, round(rx))))
+                rel_y = int(max(0, min(1000, round(ry))))
+
         memory = self._load_ui_memory()
         bucket = memory.setdefault(key_app, {})
-        bucket[key_label] = {
-            "x": int(max(0, min(1000, x))),
-            "y": int(max(0, min(1000, y))),
-            "note": str(note or "")[:200],
+        prev = bucket.get(key_label) if isinstance(bucket.get(key_label), dict) else None
+        prev_hits = int(prev.get("hits", 0)) if prev else 0
+        next_hits = prev_hits + (1 if verified else 0)
+        if prev and isinstance(prev.get("x"), (int, float)) and abs(int(prev["x"]) - cx) < 85:
+            cx = int(round(int(prev["x"]) * 0.65 + cx * 0.35))
+        if prev and isinstance(prev.get("y"), (int, float)) and abs(int(prev["y"]) - cy) < 85:
+            cy = int(round(int(prev["y"]) * 0.65 + cy * 0.35))
+
+        entry = {
+            "x": cx,
+            "y": cy,
+            "note": str(note or (prev.get("note", "") if prev else ""))[:200],
+            "hits": max(1, next_hits),
             "savedAt": time.time(),
         }
-        # Evita crescita infinita: tiene solo le voci piu' recenti per app.
+        if rel_x is not None and rel_y is not None:
+            entry["relX"] = rel_x
+            entry["relY"] = rel_y
+        elif prev and "relX" in prev and "relY" in prev:
+            entry["relX"] = prev["relX"]
+            entry["relY"] = prev["relY"]
+
+        bucket[key_label] = entry
         if len(bucket) > UI_MEMORY_MAX_ENTRIES:
-            ordered = sorted(bucket.items(), key=lambda kv: kv[1].get("savedAt", 0), reverse=True)
+            ordered = sorted(
+                bucket.items(),
+                key=lambda kv: (int(kv[1].get("hits", 0)), float(kv[1].get("savedAt", 0))),
+                reverse=True,
+            )
             memory[key_app] = dict(ordered[:UI_MEMORY_MAX_ENTRIES])
         self._save_ui_memory()
-        return {"ok": True, "appKey": key_app, "label": key_label, "x": x, "y": y}
+        return {"ok": True, "appKey": key_app, "label": key_label, "x": cx, "y": cy, "hits": entry["hits"]}
 
-    def recall_ui_hints(self, app_key: str = "", max_hints: int = 20) -> list:
-        """Ritorna le posizioni gia' imparate per questa app/schermata (vuoto se non ancora vista)."""
+    def forget_location(self, app_key: str = "", label: str = "") -> dict:
+        memory = self._load_ui_memory()
+        key_app = str(app_key or "").strip().lower()[:80]
+        key_label = str(label or "").strip().lower()[:120]
+        if not key_app:
+            return {"ok": False, "error": "appKey mancante"}
+        if key_app not in memory:
+            return {"ok": True, "removed": False}
+        if not key_label:
+            del memory[key_app]
+        elif key_label in memory[key_app]:
+            del memory[key_app][key_label]
+        self._save_ui_memory()
+        return {"ok": True, "removed": True}
+
+    def get_ui_memory_summary(self) -> dict:
+        memory = self._load_ui_memory()
+        return {"ok": True, "apps": memory}
+
+    def recall_ui_hints(self, app_key: str = "", max_hints: int = 24, fg_rect: dict = None) -> list:
+        """Ritorna le posizioni gia' imparate per questa app/sito, riproiettandole automaticamente
+        sulla posizione/dimensione attuale della finestra se disponibili relX/relY."""
         key_app = str(app_key or "generico").strip().lower()[:80]
         memory = self._load_ui_memory()
         bucket = memory.get(key_app) or {}
-        hints = [
-            {"label": label, "x": entry.get("x"), "y": entry.get("y"), "note": entry.get("note", "")}
-            for label, entry in bucket.items()
-            if isinstance(entry, dict)
-        ]
-        hints.sort(key=lambda h: bucket.get(h["label"], {}).get("savedAt", 0), reverse=True)
+        hints = []
+        has_rect = isinstance(fg_rect, dict) and int(fg_rect.get("width", 0)) >= 80 and int(fg_rect.get("height", 0)) >= 80
+        for label, entry in bucket.items():
+            if not isinstance(entry, dict):
+                continue
+            px = entry.get("x")
+            py = entry.get("y")
+            if has_rect and isinstance(entry.get("relX"), (int, float)) and isinstance(entry.get("relY"), (int, float)):
+                px = int(max(0, min(1000, round(int(fg_rect["left"]) + (float(entry["relX"]) / 1000.0) * int(fg_rect["width"])))))
+                py = int(max(0, min(1000, round(int(fg_rect["top"]) + (float(entry["relY"]) / 1000.0) * int(fg_rect["height"])))))
+            hints.append(
+                {
+                    "label": label,
+                    "x": px,
+                    "y": py,
+                    "relX": entry.get("relX"),
+                    "relY": entry.get("relY"),
+                    "hits": int(entry.get("hits", 1)),
+                    "note": entry.get("note", ""),
+                }
+            )
+        hints.sort(
+            key=lambda h: (int(h.get("hits", 1)), float(bucket.get(h["label"], {}).get("savedAt", 0))),
+            reverse=True,
+        )
         return hints[:max_hints]
 
     def start_desktop_google_auth(self) -> dict:
@@ -1026,19 +1183,35 @@ class DesktopBridgeApi:
         except Exception:
             return (-1, -1)
 
-    def _win32_move_physical(self, target_x: int, target_y: int, duration: float = 0.03) -> None:
-        """Sposta il cursore ai PIXEL FISICI REALI usando SetCursorPos (zero distorsioni DPI su monitor 2K/4K!)."""
+    def _win32_move_physical(self, target_x: int, target_y: int, duration: float = 0.06) -> None:
+        """Sposta il cursore ai PIXEL FISICI REALI con curva fluida ease-in-out calibrata sulla velocita
+        (zero distorsioni DPI su monitor 2K/4K, reattivo in Fast/Normal e hover affidabile in Chrome, RDP ed e-Bridge)."""
         user32 = ctypes.windll.user32
         sx, sy = self._get_cursor_pos()
-        if duration and duration > 0.01 and sx >= 0 and sy >= 0:
-            steps = max(2, min(12, int(duration / 0.012)))
-            for i in range(1, steps + 1):
-                t = i / float(steps)
-                ix = int(round(sx + (target_x - sx) * t))
-                iy = int(round(sy + (target_y - sy) * t))
-                user32.SetCursorPos(ix, iy)
-                time.sleep(duration / float(steps))
-        user32.SetCursorPos(int(target_x), int(target_y))
+        tx, ty = int(target_x), int(target_y)
+        if sx >= 0 and sy >= 0:
+            dist = ((tx - sx) ** 2 + (ty - sy) ** 2) ** 0.5
+            base_dur = float(duration or 0.0)
+            if dist > 6 and base_dur > 0.006:
+                # Calibra tetto massimo sul profilo velocita: fast <=0.11s, normal <=0.19s, safe <=0.29s
+                max_cap = 0.29 if base_dur >= 0.055 else 0.19 if base_dur >= 0.025 else 0.11
+                dist_scale = 0.028 + dist / 6500.0
+                eff_dur = max(base_dur, min(max_cap, dist_scale))
+                steps = max(4, min(22, int(eff_dur / 0.008)))
+                step_sleep = eff_dur / float(steps)
+                for i in range(1, steps + 1):
+                    t = i / float(steps)
+                    # Curva smoothstep cubica ease-in-out
+                    ease = t * t * (3.0 - 2.0 * t)
+                    ix = int(round(sx + (tx - sx) * ease))
+                    iy = int(round(sy + (ty - sy) * ease))
+                    user32.SetCursorPos(ix, iy)
+                    time.sleep(step_sleep)
+        user32.SetCursorPos(tx, ty)
+        # Verifica di sicurezza: se il sistema/RDP ha applicato drift, riallinea esattamente al pixel target
+        ax, ay = self._get_cursor_pos()
+        if abs(ax - tx) > 2 or abs(ay - ty) > 2:
+            user32.SetCursorPos(tx, ty)
 
     def _win32_mouse_event(self, flags: int) -> None:
         from ctypes import wintypes
@@ -1087,31 +1260,39 @@ class DesktopBridgeApi:
         py: int,
         double_click: bool = False,
         right_click: bool = False,
-        move_duration: float = 0.03,
+        move_duration: float = 0.06,
+        triple_click: bool = False,
     ) -> None:
-        """Click fisico Win32 diretto su (px, py) — precisione 1:1 al singolo pixel su schermi 2K/4K con DPI scaling."""
+        """Click fisico Win32 diretto su (px, py) — movimento fluido + assestamento hover + supporto singolo/doppio/triplo/destro 1:1."""
         MOUSEEVENTF_LEFTDOWN = 0x0002
         MOUSEEVENTF_LEFTUP = 0x0004
         MOUSEEVENTF_RIGHTDOWN = 0x0008
         MOUSEEVENTF_RIGHTUP = 0x0010
 
         self._win32_move_physical(px, py, duration=move_duration)
-        time.sleep(0.015)
+        time.sleep(0.024)
         if right_click:
             self._win32_mouse_event(MOUSEEVENTF_RIGHTDOWN)
-            time.sleep(0.015)
+            time.sleep(0.016)
             self._win32_mouse_event(MOUSEEVENTF_RIGHTUP)
+        elif triple_click:
+            for c_idx in range(3):
+                self._win32_mouse_event(MOUSEEVENTF_LEFTDOWN)
+                time.sleep(0.012)
+                self._win32_mouse_event(MOUSEEVENTF_LEFTUP)
+                if c_idx < 2:
+                    time.sleep(0.042)
         elif double_click:
             self._win32_mouse_event(MOUSEEVENTF_LEFTDOWN)
-            time.sleep(0.012)
+            time.sleep(0.014)
             self._win32_mouse_event(MOUSEEVENTF_LEFTUP)
             time.sleep(0.045)
             self._win32_mouse_event(MOUSEEVENTF_LEFTDOWN)
-            time.sleep(0.012)
+            time.sleep(0.014)
             self._win32_mouse_event(MOUSEEVENTF_LEFTUP)
         else:
             self._win32_mouse_event(MOUSEEVENTF_LEFTDOWN)
-            time.sleep(0.015)
+            time.sleep(0.016)
             self._win32_mouse_event(MOUSEEVENTF_LEFTUP)
 
     def _draw_cursor_on_image(self, img, mon_left: int, mon_top: int, mon_w: int, mon_h: int) -> tuple:
@@ -1154,13 +1335,14 @@ class DesktopBridgeApi:
             if max_side_override and max_side_override >= 640:
                 max_side = min(2560, int(max_side_override))
             else:
-                max_side = 1600 if hd else 1024
+                max_side = 1440 if hd else 1024
             if quality_override and 40 <= quality_override <= 96:
                 quality = int(quality_override)
             else:
-                quality = 84 if hd else 68
+                quality = 80 if hd else 66
             if orig_w > max_side or orig_h > max_side:
-                img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+                resample = Image.Resampling.BICUBIC if hd else Image.Resampling.BILINEAR
+                img.thumbnail((max_side, max_side), resample)
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=quality)
             b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -1489,14 +1671,15 @@ class DesktopBridgeApi:
                 if len(uia_controls) > len(controls):
                     controls = uia_controls
                     source = "uia"
-            app_key = str(fg.get("processName") or (fg.get("title") or "").split(" ")[0] or "generico")  # stessa logica di _foreground_app_key, su fg gia' letto qui
-            remembered_hints = self.recall_ui_hints(app_key)
+            app_key = self._derive_context_key_from_fg(fg)
+            remembered_hints = self.recall_ui_hints(app_key, fg_rect=fg.get("rect"))
             return {
                 "ok": True,
                 "controls": controls,
                 "foreground": fg,
                 "controlsSource": source,
                 "rememberedHints": remembered_hints,
+                "appKey": app_key,
             }
         except Exception as exc:
             return {"ok": False, "controls": [], "error": str(exc)}
@@ -1504,10 +1687,10 @@ class DesktopBridgeApi:
     def _get_speed_profile(self, speed_override: str = "") -> dict:
         sp = str(speed_override or self.cfg.get("rdp_speed", "normal") or "normal").strip().lower()
         if sp == "safe":
-            return {"name": "safe", "move": 0.06, "settle": 0.16, "key_gap": 0.085, "paste_gap": 0.12}
+            return {"name": "safe", "move": 0.065, "settle": 0.14, "key_gap": 0.075, "paste_gap": 0.10, "char_delay": 0.011}
         if sp == "fast":
-            return {"name": "fast", "move": 0.015, "settle": 0.045, "key_gap": 0.025, "paste_gap": 0.045}
-        return {"name": "normal", "move": 0.03, "settle": 0.09, "key_gap": 0.05, "paste_gap": 0.075}
+            return {"name": "fast", "move": 0.016, "settle": 0.035, "key_gap": 0.020, "paste_gap": 0.035, "char_delay": 0.003}
+        return {"name": "normal", "move": 0.032, "settle": 0.075, "key_gap": 0.040, "paste_gap": 0.060, "char_delay": 0.005}
 
     def set_rdp_speed(self, speed: str) -> dict:
         sp = str(speed or "normal").strip().lower()
@@ -1555,6 +1738,20 @@ class DesktopBridgeApi:
                 or ("fogli google" in t_low)
                 or (is_browser and (t_low.startswith("book ") or t_low.startswith("cartella") or "excel.cloud" in t_low))
             )
+            fg_rect_norm = None
+            try:
+                rect = wintypes.RECT()
+                if user32.GetWindowRect(fg, ctypes.byref(rect)):
+                    mon_l, mon_t, screen_w, screen_h = self._get_primary_monitor_rect()
+                    if screen_w > 0 and screen_h > 0:
+                        wl = int(round(((rect.left - mon_l) / float(screen_w)) * 1000.0))
+                        wt = int(round(((rect.top - mon_t) / float(screen_h)) * 1000.0))
+                        ww = int(round(((rect.right - rect.left) / float(screen_w)) * 1000.0))
+                        wh = int(round(((rect.bottom - rect.top) / float(screen_h)) * 1000.0))
+                        if ww > 40 and wh > 40:
+                            fg_rect_norm = {"left": wl, "top": wt, "width": ww, "height": wh}
+            except Exception:
+                fg_rect_norm = None
             return {
                 "hwnd": fg,
                 "title": title,
@@ -1563,6 +1760,7 @@ class DesktopBridgeApi:
                 "isDesktopExcel": is_desktop_excel,
                 "isBrowser": is_browser,
                 "isSelf": self._is_self_hwnd(fg, fg_pid.value, title, proc),
+                "rect": fg_rect_norm,
             }
         except Exception:
             return {
@@ -1706,6 +1904,27 @@ class DesktopBridgeApi:
             if char_delay > 0:
                 time.sleep(char_delay)
 
+    def execute_move(
+        self,
+        x_norm: float,
+        y_norm: float,
+        speed: str = "",
+    ) -> dict:
+        """Sposta il cursore in modo fluido su (x_norm, y_norm) SENZA cliccare (hover menu / puntamento Salva)."""
+        with self.action_lock:
+            try:
+                prof = self._get_speed_profile(speed)
+                px, py = self._norm_to_px(x_norm, y_norm)
+                self._ensure_self_not_covering(px, py)
+                self._win32_move_physical(px, py, duration=max(0.09, prof["move"]))
+                time.sleep(0.04)
+                return {"ok": True, "px": px, "py": py}
+            except pyautogui.FailSafeException:
+                self.stop_blue_border()
+                return {"ok": False, "error": "Arresto d'emergenza (mouse in alto a sinistra)."}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
     def execute_click(
         self,
         x_norm: float,
@@ -1713,6 +1932,7 @@ class DesktopBridgeApi:
         double_click: bool = False,
         right_click: bool = False,
         speed: str = "",
+        triple_click: bool = False,
     ) -> dict:
         with self.action_lock:
             try:
@@ -1725,8 +1945,9 @@ class DesktopBridgeApi:
                     double_click=double_click,
                     right_click=right_click,
                     move_duration=prof["move"],
+                    triple_click=triple_click,
                 )
-                return {"ok": True, "px": px, "py": py}
+                return {"ok": True, "px": px, "py": py, "tripleClick": bool(triple_click)}
             except pyautogui.FailSafeException:
                 self.stop_blue_border()
                 return {"ok": False, "error": "Arresto d'emergenza (mouse in alto a sinistra)."}
@@ -1888,12 +2109,18 @@ class DesktopBridgeApi:
             (("whatsapp",), ("whatsapp.exe",), ("whatsapp",)),
             (("telegram",), ("telegram.exe",), ("telegram",)),
             (("outlook", "posta"), ("outlook.exe", "olk.exe"), ("outlook",)),
+            (("thunderbird",), ("thunderbird.exe",), ("thunderbird",)),
             (("teams",), ("ms-teams.exe", "teams.exe"), ("teams",)),
+            (("zoom",), ("zoom.exe",), ("zoom",)),
             (("paint",), ("mspaint.exe",), ("paint",)),
             (("impostazioni", "settings"), ("systemsettings.exe",), ("impostazioni", "settings")),
             (("gestione attivita", "gestione attività", "task manager", "taskmgr"), ("taskmgr.exe",), ("gestione attività", "task manager")),
             (("acrobat", "pdf", "adobe"), ("acrobat.exe", "acrord32.exe"), ("acrobat", ".pdf")),
+            (("vlc", "video"), ("vlc.exe",), ("vlc",)),
             (("spotify",), ("spotify.exe",), ("spotify",)),
+            (("dike", "gosign", "aruba sign", "firmacerta", "desktop telematico"), ("dike.exe", "gosign.exe", "arubasign.exe", "javaw.exe"), ("dike", "gosign", "arubasign", "firmacerta", "desktop telematico")),
+            (("7-zip", "7zip", "winrar", "archivio"), ("7zfm.exe", "winrar.exe"), ("7-zip", "winrar")),
+            (("libreoffice", "writer", "calc"), ("soffice.bin", "swriter.exe", "scalc.exe"), ("libreoffice",)),
             (("terminale", "powershell", "prompt", "cmd"), ("windowsterminal.exe", "cmd.exe", "powershell.exe"), ("powershell", "prompt dei comandi", "terminale")),
         ]
         for keywords, procs, title_keys in app_rules:
@@ -2154,17 +2381,49 @@ class DesktopBridgeApi:
             "prompt dei comandi": ["cmd.exe"],
             "cmd": ["cmd.exe"],
             "powershell": ["powershell.exe"],
+            "terminale": ["cmd", "/c", "start", "", "wt"],
+            "windows terminal": ["cmd", "/c", "start", "", "wt"],
+            "strumento di cattura": ["cmd", "/c", "start", "", "ms-screenclip:"],
+            "snipping tool": ["cmd", "/c", "start", "", "ms-screenclip:"],
             "chrome": ["cmd", "/c", "start", "", "chrome"],
             "google chrome": ["cmd", "/c", "start", "", "chrome"],
             "google": ["cmd", "/c", "start", "", "chrome"],
             "edge": ["cmd", "/c", "start", "", "msedge"],
             "microsoft edge": ["cmd", "/c", "start", "", "msedge"],
+            "firefox": ["cmd", "/c", "start", "", "firefox"],
             "excel": ["cmd", "/c", "start", "", "excel"],
             "word": ["cmd", "/c", "start", "", "winword"],
+            "powerpoint": ["cmd", "/c", "start", "", "powerpnt"],
+            "outlook": ["cmd", "/c", "start", "", "outlook"],
+            "thunderbird": ["cmd", "/c", "start", "", "thunderbird"],
+            "acrobat": ["cmd", "/c", "start", "", "acrobat"],
+            "vlc": ["cmd", "/c", "start", "", "vlc"],
+            "spotify": ["cmd", "/c", "start", "", "spotify:"],
+            "whatsapp": ["cmd", "/c", "start", "", "whatsapp:"],
+            "telegram": ["cmd", "/c", "start", "", "tg:"],
+            "teams": ["cmd", "/c", "start", "", "msteams:"],
             "impostazioni": ["cmd", "/c", "start", "", "ms-settings:"],
             "gestione attività": ["taskmgr.exe"],
             "gestione attivita": ["taskmgr.exe"],
             "task manager": ["taskmgr.exe"],
+            "youtube": ["cmd", "/c", "start", "", "https://www.youtube.com"],
+            "gmail": ["cmd", "/c", "start", "", "https://mail.google.com"],
+            "google drive": ["cmd", "/c", "start", "", "https://drive.google.com"],
+            "google docs": ["cmd", "/c", "start", "", "https://docs.google.com"],
+            "google sheets": ["cmd", "/c", "start", "", "https://sheets.google.com"],
+            "google maps": ["cmd", "/c", "start", "", "https://maps.google.com"],
+            "google meet": ["cmd", "/c", "start", "", "https://meet.google.com"],
+            "google calendar": ["cmd", "/c", "start", "", "https://calendar.google.com"],
+            "google traduttore": ["cmd", "/c", "start", "", "https://translate.google.com"],
+            "google translate": ["cmd", "/c", "start", "", "https://translate.google.com"],
+            "whatsapp web": ["cmd", "/c", "start", "", "https://web.whatsapp.com"],
+            "aruba pec": ["cmd", "/c", "start", "", "https://webmail.pec.it/"],
+            "legalmail": ["cmd", "/c", "start", "", "https://webmail.legalmail.it/"],
+            "postecert": ["cmd", "/c", "start", "", "https://webmail.postecert.it/"],
+            "agenzia delle entrate": ["cmd", "/c", "start", "", "https://ivaservizi.agenziaentrate.gov.it/portale/"],
+            "fatture e corrispettivi": ["cmd", "/c", "start", "", "https://ivaservizi.agenziaentrate.gov.it/portale/"],
+            "cassetto fiscale": ["cmd", "/c", "start", "", "https://iampe.agenziaentrate.gov.it/sam/UI/Login?realm=/agenziaentrate"],
+            "area riservata agenzia": ["cmd", "/c", "start", "", "https://iampe.agenziaentrate.gov.it/sam/UI/Login?realm=/agenziaentrate"],
         }
         cmd = direct_map.get(low)
         if not cmd:
@@ -2192,6 +2451,13 @@ class DesktopBridgeApi:
                 if not normalized:
                     return {"ok": False, "error": "Nessun tasto specificato."}
 
+                # PROTEZIONE ASSOLUTA ANTI-BLOCCO SCHERMO: blocca Win+L!
+                if set(normalized) == {"win", "l"}:
+                    return {
+                        "ok": False,
+                        "error": "Bloccato Win+L per evitare di bloccare la sessione Windows.",
+                    }
+
                 # PROTEZIONE ASSOLUTA ANTI-AUTOCHIUSURA: blocca Alt+F4 se in primo piano c'e Ponte e-Bridge!
                 if set(normalized) == {"alt", "f4"}:
                     fg_info = self._get_foreground_info()
@@ -2204,14 +2470,76 @@ class DesktopBridgeApi:
 
                 prof = self._get_speed_profile(speed)
                 reps = max(1, min(15, int(repeat or 1)))
+                hk_interval = 0.032 if prof["name"] == "safe" else 0.018 if prof["name"] == "normal" else 0.012
                 for idx in range(reps):
                     if len(normalized) == 1:
                         pyautogui.press(normalized[0])
                     else:
-                        pyautogui.hotkey(*normalized)
+                        pyautogui.hotkey(*normalized, interval=hk_interval)
                     if idx < reps - 1:
                         time.sleep(prof["key_gap"])
                 return {"ok": True, "keys": normalized, "repeat": reps}
+            except pyautogui.FailSafeException:
+                self.stop_blue_border()
+                return {"ok": False, "error": "Arresto d'emergenza attivo."}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+    def execute_key_sequence(self, steps: list, speed: str = "") -> dict:
+        """TURBO: esegue una catena rapida di scorciatoie + testi Unicode in una singola chiamata atomica
+        (es. Ctrl+L -> URL -> Invio, oppure F2 -> Down -> Invio su Buffetti e-Bridge) mantenendo tutte le protezioni."""
+        with self.action_lock:
+            try:
+                if not isinstance(steps, list) or not steps:
+                    return {"ok": False, "error": "Sequenza tasti vuota."}
+                prof = self._get_speed_profile(speed)
+                hk_interval = 0.030 if prof["name"] == "safe" else 0.018 if prof["name"] == "normal" else 0.012
+                char_delay = float(prof.get("char_delay", 0.005))
+                fg = self._get_foreground_info()
+                if fg.get("isSelf"):
+                    self.lower_self_behind()
+                    time.sleep(0.07)
+                    fg = self._get_foreground_info()
+
+                executed = 0
+                for raw_step in steps[:16]:
+                    if not isinstance(raw_step, dict):
+                        continue
+                    raw_keys = raw_step.get("keys")
+                    raw_text = raw_step.get("text")
+                    if isinstance(raw_keys, list) and len(raw_keys) > 0:
+                        normalized = [
+                            KEY_ALIASES.get(str(k).strip().lower(), str(k).strip().lower())
+                            for k in raw_keys
+                            if str(k).strip()
+                        ]
+                        if not normalized:
+                            continue
+                        if set(normalized) == {"win", "l"}:
+                            return {"ok": False, "error": "Bloccato Win+L nella sequenza tasti."}
+                        if set(normalized) == {"alt", "f4"} and self._get_foreground_info().get("isSelf"):
+                            return {"ok": False, "blockedSelfClose": True, "error": "Bloccato Alt+F4 su Ponte e-Bridge."}
+                        reps = max(1, min(10, int(raw_step.get("repeat") or 1)))
+                        for r_idx in range(reps):
+                            if len(normalized) == 1:
+                                pyautogui.press(normalized[0])
+                            else:
+                                pyautogui.hotkey(*normalized, interval=hk_interval)
+                            if r_idx < reps - 1:
+                                time.sleep(prof["key_gap"])
+                        executed += 1
+                    elif isinstance(raw_text, str) and raw_text != "":
+                        self._send_unicode_text(raw_text, char_delay=char_delay)
+                        executed += 1
+
+                    wait_ms = raw_step.get("waitMs")
+                    if wait_ms is not None:
+                        w_sec = max(0.015, min(1.5, float(wait_ms) / 1000.0))
+                    else:
+                        w_sec = max(0.02, prof["key_gap"])
+                    time.sleep(w_sec)
+
+                return {"ok": True, "executed": executed}
             except pyautogui.FailSafeException:
                 self.stop_blue_border()
                 return {"ok": False, "error": "Arresto d'emergenza attivo."}
@@ -2244,6 +2572,7 @@ class DesktopBridgeApi:
                 # non sul campo di testo: alla cieca selezionerebbe tutti i processi/file/app!
                 is_list_heavy_app = fg_proc in ("taskmgr.exe", "explorer.exe", "systemsettings.exe")
                 val = str(text if text is not None else "")
+                char_delay = float(prof.get("char_delay", 0.005))
 
                 if is_excel:
                     # SICUREZZA EXCEL: MAI premere Ctrl+A sul foglio (selezionerebbe tutta la tabella!).
@@ -2257,10 +2586,10 @@ class DesktopBridgeApi:
                             pyautogui.press("f2")
                             time.sleep(prof["key_gap"])
                         if should_unicode:
-                            self._send_unicode_text(val, char_delay=0.010 if prof["name"] == "safe" else 0.004)
+                            self._send_unicode_text(val, char_delay=char_delay)
                         else:
                             pyperclip.copy(val)
-                            time.sleep(0.02)
+                            time.sleep(0.018)
                             pyautogui.hotkey("ctrl", "v")
                         time.sleep(prof["paste_gap"])
                     if press_enter:
@@ -2280,14 +2609,15 @@ class DesktopBridgeApi:
                     pyautogui.hotkey("ctrl", "a")
                     time.sleep(prof["key_gap"])
                     pyautogui.press("backspace")
-                    time.sleep(max(0.02, prof["key_gap"] * 0.6))
+                    time.sleep(max(0.018, prof["key_gap"] * 0.55))
 
-                should_unicode = bool(use_unicode or is_browser or is_list_heavy_app)
+                has_non_ascii = any(ord(ch) > 127 for ch in val)
+                should_unicode = bool(use_unicode or is_browser or is_list_heavy_app or has_non_ascii)
                 if should_unicode:
-                    self._send_unicode_text(val, char_delay=0.010 if prof["name"] == "safe" else 0.005)
+                    self._send_unicode_text(val, char_delay=char_delay)
                 else:
                     pyperclip.copy(val)
-                    time.sleep(0.02)
+                    time.sleep(0.018)
                     pyautogui.hotkey("ctrl", "v")
                 time.sleep(prof["paste_gap"])
 
@@ -2512,17 +2842,31 @@ class DesktopBridgeApi:
                         pass
 
     def execute_scroll(self, direction: str = "down", amount: int = 4, x_norm=None, y_norm=None) -> dict:
+        """Scroll fluido e mirato verticale (up/down) o orizzontale (left/right) esattamente sul riquadro (x, y)."""
         with self.action_lock:
             try:
                 if x_norm is not None and y_norm is not None:
                     px, py = self._norm_to_px(float(x_norm), float(y_norm))
                     self._ensure_self_not_covering(px, py)
-                    self._win32_move_physical(px, py, duration=0.025)
-                    time.sleep(0.03)
-                steps = max(1, min(12, int(amount or 4))) * 140
-                delta = steps if str(direction).lower() == "up" else -steps
-                pyautogui.scroll(delta)
-                return {"ok": True, "delta": delta}
+                    self._win32_move_physical(px, py, duration=0.06)
+                    time.sleep(0.04)
+                dir_low = str(direction or "down").strip().lower()
+                notches = max(1, min(14, int(amount or 4)))
+                if dir_low in ("left", "right"):
+                    sign = -1 if dir_low == "right" else 1
+                    pyautogui.keyDown("shift")
+                    try:
+                        for _ in range(notches):
+                            pyautogui.scroll(sign * 120)
+                            time.sleep(0.018)
+                    finally:
+                        pyautogui.keyUp("shift")
+                    return {"ok": True, "direction": dir_low, "delta": sign * notches * 120}
+                sign = 1 if dir_low == "up" else -1
+                for _ in range(notches):
+                    pyautogui.scroll(sign * 120)
+                    time.sleep(0.016)
+                return {"ok": True, "direction": dir_low, "delta": sign * notches * 120}
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
@@ -3155,6 +3499,10 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                 self._send_json(200, res)
                 return
 
+            if route == "/ui/memory":
+                self._send_json(200, api.get_ui_memory_summary())
+                return
+
             self._serve_static_spa(route)
 
         def do_POST(self):
@@ -3222,8 +3570,22 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     x=int(body.get("x", -1)),
                     y=int(body.get("y", -1)),
                     note=str(body.get("note") or ""),
+                    verified=bool(body.get("verified", True)),
                 )
                 self._send_json(200, res)
+            elif route == "/ui/forget-location":
+                res = api.forget_location(
+                    app_key=str(body.get("appKey") or ""),
+                    label=str(body.get("label") or ""),
+                )
+                self._send_json(200, res)
+            elif route == "/action/move":
+                res = api.execute_move(
+                    body.get("x", 0),
+                    body.get("y", 0),
+                    str(body.get("speed") or ""),
+                )
+                self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/action/click":
                 res = api.execute_click(
                     body.get("x", 0),
@@ -3231,12 +3593,19 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     bool(body.get("doubleClick", False)),
                     bool(body.get("rightClick", False)),
                     str(body.get("speed") or ""),
+                    bool(body.get("tripleClick", False)),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/action/keys":
                 res = api.execute_keys(
                     body.get("keys", []),
                     int(body.get("repeat", 1)),
+                    str(body.get("speed") or ""),
+                )
+                self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/action/key-sequence":
+                res = api.execute_key_sequence(
+                    body.get("steps", []),
                     str(body.get("speed") or ""),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)

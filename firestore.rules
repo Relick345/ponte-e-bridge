@@ -133,6 +133,26 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidUiMemoryDoc(data, userId, memoryId) {
+      return data.keys().hasAll([
+          'ownerId', 'appKey', 'displayName', 'category', 'items',
+          'itemCount', 'totalHits', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'appKey', 'displayName', 'category', 'items',
+          'itemCount', 'totalHits', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId && isValidId(data.ownerId)
+        && data.appKey is string && data.appKey == memoryId && data.appKey.size() >= 1 && data.appKey.size() <= 96 && data.appKey.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.category is string && data.category in ['ade', 'ebridge', 'browser', 'google', 'windows', 'office', 'other']
+        && data.items is list && data.items.size() <= 35 && (data.items.size() == 0 || data.items[0] is map)
+        && data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 35
+        && data.totalHits is int && data.totalHits >= 0 && data.totalHits <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Collection: /users/{userId}
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
@@ -242,6 +262,32 @@ service cloud.firestore {
           && hasValidParentUser(userId);
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(auditId) && hasValidParentUser(userId);
+      }
+
+      // Subcollection: /users/{userId}/uiMemory/{memoryId}
+      match /uiMemory/{memoryId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(memoryId) && hasValidParentUser(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(memoryId)
+          && isValidUiMemoryDoc(incoming(), userId, memoryId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasValidParentUser(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(memoryId)
+          && isValidUiMemoryDoc(incoming(), userId, memoryId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().appKey == existing().appKey
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'category', 'items', 'itemCount', 'totalHits', 'updatedAt'
+          ])
+          && hasValidParentUser(userId);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(memoryId) && hasValidParentUser(userId);
       }
     }
   }

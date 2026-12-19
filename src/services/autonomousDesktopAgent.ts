@@ -1,7 +1,8 @@
 import { ControlMode, RdpSpeed } from '../types/invoice';
-import { AgentQueueItem, ForegroundControlBox } from '../utils/agentSkills';
+import { AgentQueueItem, ForegroundControlBox, ForegroundWindowRect } from '../utils/agentSkills';
 import { CropBoundsNorm, mapCropLocalToGlobal } from '../utils/microZoomMath';
 import { resolveApiUrl } from './apiConfig';
+import { AiLearnedInsightInput, uiLearningMemory } from './uiLearningMemory';
 import {
   computeScreenDiffPercent,
   DesktopScreenshotMeta,
@@ -45,6 +46,8 @@ export interface AutonomousTaskCheckpoint {
   lastReadBack?: string;
   lastFileContent?: string;
   activeSkills?: string[];
+  continuousLoop?: boolean;
+  pendingSaveTarget?: { x: number; y: number; label: string } | null;
 }
 
 export interface AgentActionItem {
@@ -59,11 +62,13 @@ export interface AgentActionItem {
     | 'excel_set_cell'
     | 'click_and_type'
     | 'click'
+    | 'hover'
     | 'drag'
     | 'read_selection'
     | 'wait_until_settled'
     | 'type_text'
     | 'press_keys'
+    | 'key_sequence'
     | 'scroll'
     | 'manage_window'
     | 'remember_location'
@@ -85,10 +90,17 @@ export interface AgentActionItem {
   pressEnter?: boolean;
   pressTabAfter?: boolean;
   doubleClick?: boolean;
+  tripleClick?: boolean;
   rightClick?: boolean;
   keys?: string[];
+  steps?: Array<{
+    keys?: string[];
+    text?: string;
+    repeat?: number;
+    waitMs?: number;
+  }>;
   repeat?: number;
-  direction?: 'up' | 'down';
+  direction?: 'up' | 'down' | 'left' | 'right';
   amount?: number;
   windowAction?: 'focus' | 'maximize' | 'minimize' | 'close' | 'snap_left' | 'snap_right';
   target?: string;
@@ -119,6 +131,7 @@ export interface AgentStepApiResponse {
   scratchpad: string;
   queueState?: AgentQueueItem[];
   activeSkills?: string[];
+  learnedInsights?: AiLearnedInsightInput[];
   finalAuditPassed: boolean;
   userMessage: string;
   actions: AgentActionItem[];
@@ -128,10 +141,12 @@ export interface AgentStepApiResponse {
 
 export interface AutonomousRunCallbacks {
   shouldStopOrPause: () => 'none' | 'pause' | 'stop';
+  getRequireSaveConfirm?: () => boolean;
   onCheckpointUpdate: (checkpoint: AutonomousTaskCheckpoint) => void;
   onActionLog: (entry: { ok: boolean; toolName: string; label: string }) => void;
   onTargetLocated?: (target: { x: number; y: number; label: string; ok: boolean }) => void;
   onFrame?: (dataUrl: string) => void;
+  onLearningUpdate?: (info: { added: number; appName: string; detail: string }) => void;
 }
 
 export interface AutonomousRunResult {
@@ -217,6 +232,17 @@ export function loadSavedAutonomousCheckpoint(): AutonomousTaskCheckpoint | null
       lastReadBack: String(parsed.lastReadBack || ''),
       lastFileContent: String(parsed.lastFileContent || ''),
       activeSkills: Array.isArray(parsed.activeSkills) ? parsed.activeSkills : [],
+      continuousLoop: Boolean(parsed.continuousLoop),
+      pendingSaveTarget:
+        parsed.pendingSaveTarget &&
+        typeof parsed.pendingSaveTarget.x === 'number' &&
+        typeof parsed.pendingSaveTarget.y === 'number'
+          ? {
+              x: parsed.pendingSaveTarget.x,
+              y: parsed.pendingSaveTarget.y,
+              label: String(parsed.pendingSaveTarget.label || 'Pulsante Salva'),
+            }
+          : null,
     };
   } catch {
     return null;
@@ -333,28 +359,31 @@ function createDefaultDeps(): AutonomousEngineDeps {
 function getSpeedTimings(speed: RdpSpeed) {
   if (speed === 'safe') {
     return {
-      maxSide: 1600,
-      quality: 85,
-      betweenActionsMs: 160,
-      postStepWaitMs: 320,
-      clickSettleMs: 150,
+      maxSide: 1536,
+      quality: 82,
+      betweenActionsMs: 140,
+      postStepWaitMs: 260,
+      fastKeyPostStepMs: 150,
+      clickSettleMs: 135,
     };
   }
   if (speed === 'fast') {
     return {
-      maxSide: 1280,
-      quality: 78,
-      betweenActionsMs: 55,
-      postStepWaitMs: 190,
-      clickSettleMs: 65,
+      maxSide: 1152,
+      quality: 74,
+      betweenActionsMs: 40,
+      postStepWaitMs: 140,
+      fastKeyPostStepMs: 80,
+      clickSettleMs: 50,
     };
   }
   return {
-    maxSide: 1440,
-    quality: 82,
-    betweenActionsMs: 100,
-    postStepWaitMs: 240,
-    clickSettleMs: 100,
+    maxSide: 1280,
+    quality: 78,
+    betweenActionsMs: 75,
+    postStepWaitMs: 185,
+    fastKeyPostStepMs: 105,
+    clickSettleMs: 80,
   };
 }
 
@@ -472,6 +501,8 @@ interface ActionExecutionResult {
   usedUnicode?: boolean;
   readBackText?: string;
   fileContentText?: string;
+  hoveredTarget?: { x: number; y: number; label: string };
+  resolvedCoords?: { x: number; y: number };
   settledInfo?: { settled: boolean; sawChange: boolean; waitedMs: number; interrupted: boolean };
 }
 
@@ -770,14 +801,16 @@ async function executeSingleAgentAction(
       x: refined.x,
       y: refined.y,
       doubleClick: Boolean(action.doubleClick),
+      tripleClick: Boolean(action.tripleClick),
       rightClick: Boolean(action.rightClick),
       speed: speedMode,
     });
     return {
       ok: cRes.ok,
       detail: cRes.ok
-        ? `${refined.zoomed ? 'Micro-Zoom 4x ' : ''}Click (${refined.x},${refined.y}) — ${label}`
+        ? `${refined.zoomed ? 'Micro-Zoom 4x ' : ''}${action.tripleClick ? 'Triplo ' : ''}Click (${refined.x},${refined.y}) — ${label}`
         : `Errore Micro-Zoom click: ${cRes.error || ''}`,
+      resolvedCoords: { x: refined.x, y: refined.y },
     };
   }
 
@@ -853,15 +886,22 @@ async function executeSingleAgentAction(
   if (action.type === 'click_and_type') {
     const x = Number(action.x ?? 0);
     const y = Number(action.y ?? 0);
+    const useTriple = Boolean(action.tripleClick);
     callbacks.onTargetLocated?.({ x, y, label, ok: true });
-    const cRes = await deps.postBridgeAction('/action/click', { x, y, speed: speedMode });
+    const cRes = await deps.postBridgeAction('/action/click', {
+      x,
+      y,
+      tripleClick: useTriple,
+      speed: speedMode,
+    });
     if (!cRes.ok) {
       return { ok: false, detail: `Errore click (${x},${y}): ${cRes.error || ''}` };
     }
     await deps.sleep(timings.clickSettleMs);
     const tRes = await deps.postBridgeAction('/action/type', {
       text: String(action.text ?? ''),
-      replaceExisting: action.replaceExisting !== false,
+      // When tripleClick selected the field text cleanly, avoid Ctrl+A on the whole page!
+      replaceExisting: useTriple ? false : action.replaceExisting !== false,
       pressTabAfter: Boolean(action.pressTabAfter && !action.pressEnter),
       pressEnter: Boolean(action.pressEnter),
       speed: speedMode,
@@ -871,9 +911,40 @@ async function executeSingleAgentAction(
     return {
       ok: tRes.ok,
       detail: tRes.ok
-        ? `Scritto "${String(action.text ?? '').slice(0, 36)}" a (${x},${y})`
+        ? `Scritto "${String(action.text ?? '').slice(0, 36)}" a (${x},${y})${useTriple ? ' [3x]' : ''}`
         : `Errore scrittura: ${tRes.error || ''}`,
       usedUnicode: Boolean(tRes.usedUnicode),
+      resolvedCoords: { x, y },
+    };
+  }
+
+  if (action.type === 'hover') {
+    const coarseX = Number(action.x ?? 500);
+    const coarseY = Number(action.y ?? 500);
+    const shouldZoomHover = /salva|save|registra|conferma|icona|menu|pulsant|tasto/i.test(label);
+    const refined = shouldZoomHover
+      ? await resolveMicroZoomCoords(coarseX, coarseY, label, deps)
+      : { x: coarseX, y: coarseY, zoomed: false };
+    callbacks.onTargetLocated?.({
+      x: refined.x,
+      y: refined.y,
+      label: refined.zoomed ? `Hover 4x: ${label}` : `Hover: ${label}`,
+      ok: true,
+    });
+    const mRes = await deps.postBridgeAction('/action/move', {
+      x: refined.x,
+      y: refined.y,
+      speed: speedMode,
+    });
+    return {
+      ok: mRes.ok || mRes.status === 404,
+      detail: mRes.ok
+        ? `Mouse posizionato su "${label}" (${refined.x},${refined.y}) senza cliccare`
+        : mRes.status === 404
+        ? `Bersaglio individuato a (${refined.x},${refined.y}) — aggiorna l'App Windows per il puntamento automatico del cursore`
+        : `Errore spostamento mouse: ${mRes.error || ''}`,
+      hoveredTarget: { x: refined.x, y: refined.y, label },
+      resolvedCoords: { x: refined.x, y: refined.y },
     };
   }
 
@@ -885,12 +956,16 @@ async function executeSingleAgentAction(
       x,
       y,
       doubleClick: Boolean(action.doubleClick),
+      tripleClick: Boolean(action.tripleClick),
       rightClick: Boolean(action.rightClick),
       speed: speedMode,
     });
     return {
       ok: cRes.ok,
-      detail: cRes.ok ? `Click (${x},${y}) — ${label}` : `Errore click: ${cRes.error || ''}`,
+      detail: cRes.ok
+        ? `${action.tripleClick ? 'Triplo ' : ''}Click (${x},${y}) — ${label}`
+        : `Errore click: ${cRes.error || ''}`,
+      resolvedCoords: { x, y },
     };
   }
 
@@ -926,9 +1001,67 @@ async function executeSingleAgentAction(
     };
   }
 
+  if (action.type === 'key_sequence') {
+    const rawSteps = Array.isArray(action.steps) ? action.steps.slice(0, 16) : [];
+    if (rawSteps.length === 0) {
+      return { ok: false, detail: 'Sequenza tasti vuota.' };
+    }
+    const seqRes = await deps.postBridgeAction(
+      '/action/key-sequence',
+      { steps: rawSteps, speed: speedMode },
+      12000
+    );
+    if (seqRes.ok) {
+      return {
+        ok: true,
+        detail: `Sequenza turbo (${Number(seqRes.executed ?? rawSteps.length)} step) — ${label}`,
+      };
+    }
+    // Graceful fallback for older .exe builds without /action/key-sequence (pre-v2.16.0)
+    if (seqRes.status === 404) {
+      let ran = 0;
+      for (const st of rawSteps) {
+        if (Array.isArray(st.keys) && st.keys.length > 0) {
+          const r = await deps.postBridgeAction('/action/keys', {
+            keys: st.keys.map((k) => String(k)),
+            repeat: Math.max(1, Math.min(10, Number(st.repeat || 1))),
+            speed: speedMode,
+          });
+          if (!r.ok) {
+            return { ok: false, detail: `Sequenza interrotta allo step ${ran + 1}: ${r.error || ''}` };
+          }
+          ran++;
+        } else if (typeof st.text === 'string' && st.text.length > 0) {
+          const r = await deps.postBridgeAction('/action/type', {
+            text: st.text,
+            replaceExisting: false,
+            pressTabAfter: false,
+            pressEnter: false,
+            speed: speedMode,
+            useUnicode: true,
+            excelSafe: false,
+          });
+          if (!r.ok) {
+            return { ok: false, detail: `Sequenza testo fallita allo step ${ran + 1}: ${r.error || ''}` };
+          }
+          ran++;
+        }
+        const waitMs = Math.max(25, Math.min(1200, Number(st.waitMs ?? timings.betweenActionsMs)));
+        await deps.sleep(waitMs);
+      }
+      return {
+        ok: true,
+        detail: `Sequenza tasti (${ran} step) — ${label}`,
+      };
+    }
+    return { ok: false, detail: `Errore sequenza tasti: ${seqRes.error || ''}` };
+  }
+
   if (action.type === 'scroll') {
-    const dir = action.direction === 'up' ? 'up' : 'down';
-    const amt = Math.max(1, Math.min(12, Number(action.amount || 5)));
+    const rawDir = String(action.direction || 'down').toLowerCase();
+    const dir =
+      rawDir === 'up' || rawDir === 'left' || rawDir === 'right' ? rawDir : 'down';
+    const amt = Math.max(1, Math.min(14, Number(action.amount || 5)));
     const sRes = await deps.postBridgeAction('/action/scroll', {
       direction: dir,
       amount: amt,
@@ -1089,17 +1222,50 @@ export async function runAutonomousDesktopLoop(
             isExcel?: boolean;
             isDesktopExcel?: boolean;
             isBrowser?: boolean;
+            rect?: ForegroundWindowRect;
           })
         : undefined;
 
     const foregroundControls: ForegroundControlBox[] = Array.isArray(ctrlRes.controls)
       ? (ctrlRes.controls as ForegroundControlBox[]).slice(0, 40)
       : [];
-    const rememberedHints: Array<{ label?: string; x?: number; y?: number; note?: string }> = Array.isArray(
-      ctrlRes.rememberedHints
-    )
-      ? (ctrlRes.rememberedHints as Array<{ label?: string; x?: number; y?: number; note?: string }>).slice(0, 20)
+    const rememberedHints: Array<{
+      label?: string;
+      x?: number;
+      y?: number;
+      relX?: number;
+      relY?: number;
+      hits?: number;
+      note?: string;
+    }> = Array.isArray(ctrlRes.rememberedHints)
+      ? (
+          ctrlRes.rememberedHints as Array<{
+            label?: string;
+            x?: number;
+            y?: number;
+            relX?: number;
+            relY?: number;
+            hits?: number;
+            note?: string;
+          }>
+        ).slice(0, 24)
       : [];
+
+    // Passive visual learning: automatically harvest high-value Win32/UIA controls visible on screen
+    if (foregroundWindow && foregroundControls.length > 0) {
+      uiLearningMemory.harvestForegroundControls(foregroundWindow, foregroundControls);
+    }
+
+    // Build merged window-adapted learned memory for the active app/site
+    const learnedKnowledge = uiLearningMemory.getHintsForForeground(
+      foregroundWindow,
+      rememberedHints
+    );
+
+    // Sync live user toggle (Chiedi prima di salvare <-> Pieno controllo) on every step!
+    if (typeof callbacks.getRequireSaveConfirm === 'function') {
+      cp.requireSaveConfirm = callbacks.getRequireSaveConfirm();
+    }
 
     // 3. Query Enterprise HD Step Planner (/api/agent-step)
     const nextStepNum = cp.stepCount + 1;
@@ -1123,6 +1289,7 @@ export async function runAutonomousDesktopLoop(
         foregroundWindow,
         foregroundControls,
         rememberedHints,
+        learnedKnowledge,
         queueState: cp.queueState || [],
         stuckCount: consecutiveNoChange,
         episodicMemory: cp.episodicMemory || [],
@@ -1176,6 +1343,29 @@ export async function runAutonomousDesktopLoop(
       cp.activeSkills = plan.activeSkills;
     }
 
+    // Active AI Visual Learning: record every new button/field/shortcut/workflow observed by the AI!
+    if (Array.isArray(plan.learnedInsights) && plan.learnedInsights.length > 0 && foregroundWindow) {
+      const learnedCount = uiLearningMemory.learnFromAiInsights(foregroundWindow, plan.learnedInsights);
+      if (learnedCount > 0) {
+        callbacks.onLearningUpdate?.({
+          added: learnedCount,
+          appName: learnedKnowledge.displayName,
+          detail: plan.learnedInsights.map((i) => i.label).slice(0, 2).join(', '),
+        });
+        for (const ins of plan.learnedInsights) {
+          if (typeof ins.x === 'number' && typeof ins.y === 'number') {
+            deps
+              .postBridgeAction(
+                '/ui/remember-location',
+                { label: ins.label, x: ins.x, y: ins.y, note: ins.note || '', verified: false },
+                2000
+              )
+              .catch(() => {});
+          }
+        }
+      }
+    }
+
     // 4. Client-side Anti-Premature-Done Guard for Multi-File Autonomous Queue
     const pendingInQueue = (cp.queueState || []).filter(
       (q) => q.status === 'pending' || q.status === 'active'
@@ -1210,7 +1400,27 @@ export async function runAutonomousDesktopLoop(
     }
 
     if (plan.status === 'needs_user_confirmation') {
-      const msg = plan.userMessage || 'Ho completato le modifiche: dimmi "ok continua" per salvare o proseguire.';
+      // Execute any hover action returned alongside needs_user_confirmation so the cursor
+      // physically points at the "Salva" button WITHOUT clicking it!
+      const prePauseHovers = Array.isArray(plan.actions)
+        ? plan.actions.filter((a) => a.type === 'hover')
+        : [];
+      for (const hAct of prePauseHovers) {
+        const hRes = await executeSingleAgentAction(hAct, cp.speedMode, hdImg, callbacks, deps);
+        if (hRes.hoveredTarget) {
+          cp.pendingSaveTarget = hRes.hoveredTarget;
+        }
+        callbacks.onActionLog({
+          ok: hRes.ok,
+          toolName: 'hover',
+          label: `[Step ${cp.stepCount}] ${hRes.detail}`,
+        });
+      }
+      const msg =
+        plan.userMessage ||
+        (cp.pendingSaveTarget
+          ? `Ho posizionato il mouse su "${cp.pendingSaveTarget.label}" senza cliccare: premi Salva o clicca "Salva e continua".`
+          : 'Ho completato le modifiche: dimmi "ok continua" per salvare o proseguire.');
       commit({ status: 'awaiting_confirm', pauseReason: msg });
       callbacks.onActionLog({ ok: true, toolName: 'run_autonomous_task', label: `In attesa conferma: ${msg}` });
       return {
@@ -1272,8 +1482,15 @@ export async function runAutonomousDesktopLoop(
     const stepDetails: string[] = [];
     let allOk = true;
     let lastTypingAction: AgentActionItem | null = null;
+    let lastClickAction: AgentActionItem | null = null;
     let latestReadBack = '';
     let hadWaitOrReadOnly = true;
+    const executedUiTargets: Array<{
+      label: string;
+      kind: 'button' | 'field';
+      x: number;
+      y: number;
+    }> = [];
 
     for (let i = 0; i < actions.length; i++) {
       const midSignal = callbacks.shouldStopOrPause();
@@ -1302,7 +1519,8 @@ export async function runAutonomousDesktopLoop(
         act.type !== 'read_selection' &&
         act.type !== 'list_local_files' &&
         act.type !== 'read_local_file' &&
-        act.type !== 'excel_com_read'
+        act.type !== 'excel_com_read' &&
+        act.type !== 'hover'
       ) {
         hadWaitOrReadOnly = false;
       }
@@ -1314,9 +1532,44 @@ export async function runAutonomousDesktopLoop(
       ) {
         lastTypingAction = act;
       }
+      if (act.type === 'click' && typeof act.x === 'number' && typeof act.y === 'number') {
+        lastClickAction = act;
+      }
 
       const res = await executeSingleAgentAction(act, cp.speedMode, hdImg, callbacks, deps);
       if (!res.ok) allOk = false;
+      if (res.ok && act.type === 'remember_location' && typeof act.x === 'number' && typeof act.y === 'number') {
+        uiLearningMemory.learnElement({
+          foreground: foregroundWindow,
+          label: act.label,
+          kind: 'button',
+          x: act.x,
+          y: act.y,
+          note: act.note || '',
+          source: 'ai_vision',
+          verifiedHit: true,
+        });
+      }
+      if (
+        res.ok &&
+        res.resolvedCoords &&
+        (act.type === 'click' ||
+          act.type === 'zoom_click' ||
+          act.type === 'click_and_type' ||
+          act.type === 'hover')
+      ) {
+        executedUiTargets.push({
+          label: act.label,
+          kind: act.type === 'click_and_type' ? 'field' : 'button',
+          x: res.resolvedCoords.x,
+          y: res.resolvedCoords.y,
+        });
+      }
+      if (res.hoveredTarget) {
+        cp.pendingSaveTarget = res.hoveredTarget;
+      } else if (act.type === 'click' || act.type === 'zoom_click') {
+        cp.pendingSaveTarget = null;
+      }
       if (typeof res.readBackText === 'string') {
         latestReadBack = res.readBackText;
       }
@@ -1351,12 +1604,42 @@ export async function runAutonomousDesktopLoop(
       cp.lastReadBack = latestReadBack;
     }
 
-    // 7. Post-step visual diff verification + Auto-Unicode retry if clipboard paste failed in RDP!
-    await deps.sleep(timings.postStepWaitMs);
+    // 7. Adaptive post-step visual diff verification + Auto Micro-Zoom 4x retry on missed clicks + Auto-Unicode retry!
+    const isFastKeyOnlyStep =
+      actions.length > 0 &&
+      actions.every(
+        (a) =>
+          a.type === 'press_keys' ||
+          a.type === 'key_sequence' ||
+          a.type === 'scroll' ||
+          a.type === 'type_text'
+      );
+    await deps.sleep(isFastKeyOnlyStep ? timings.fastKeyPostStepMs : timings.postStepWaitMs);
     let afterImg = await deps.fetchScreenshot(false, 2500);
     let diff = await deps.computeDiff(hdImg, afterImg);
 
     if (
+      !diff.changed &&
+      actions.length === 1 &&
+      lastClickAction &&
+      typeof lastClickAction.x === 'number' &&
+      typeof lastClickAction.y === 'number'
+    ) {
+      const zoomRetryAct: AgentActionItem = {
+        ...lastClickAction,
+        type: 'zoom_click',
+      };
+      const zoomRes = await executeSingleAgentAction(zoomRetryAct, cp.speedMode, hdImg, callbacks, deps);
+      callbacks.onActionLog({
+        ok: zoomRes.ok,
+        toolName: 'zoom_click_auto',
+        label: `[Auto Micro-Zoom 4x] ${zoomRes.detail}`,
+      });
+      await deps.sleep(timings.postStepWaitMs);
+      afterImg = await deps.fetchScreenshot(false, 2500);
+      diff = await deps.computeDiff(hdImg, afterImg);
+      stepDetails.push(`AUTO MICRO-ZOOM 4x: ${zoomRes.ok ? 'OK' : 'ERR'} (Δ${diff.changePercent}%)`);
+    } else if (
       !diff.changed &&
       actions.length === 1 &&
       lastTypingAction &&
@@ -1384,20 +1667,67 @@ export async function runAutonomousDesktopLoop(
 
     if (!diff.changed && !hadWaitOrReadOnly) {
       consecutiveNoChange++;
-      const lesson = `Step ${cp.stepCount} (${actions.map((a) => `${a.type}:${a.label}`).join(', ')}) ha prodotto Δ0% senza effetto — cambia strategia (zoom_click / manage_window / useUnicode / wait_until_settled)!`;
+      // Decay/prune any learned target that produced zero visual change so memory self-heals!
+      if (foregroundWindow && executedUiTargets.length > 0) {
+        for (const t of executedUiTargets) {
+          uiLearningMemory.recordMissAt(foregroundWindow, t.label, t.x, t.y);
+        }
+      }
+      const lesson = `Step ${cp.stepCount} (${actions.map((a) => `${a.type}:${a.label}`).join(', ')}) ha prodotto Δ0% senza effetto — cambia strategia (zoom_click / manage_window / shortcut tastiera / useUnicode / wait_until_settled)!`;
       cp.episodicMemory = [...(cp.episodicMemory || []).slice(-7), lesson];
     } else {
       consecutiveNoChange = 0;
+      // Automatic Reinforcement Learning: every verified UI target that caused a real screen change is learned & sharpened!
+      if (diff.changed && foregroundWindow && executedUiTargets.length > 0) {
+        let reinforced = 0;
+        for (const t of executedUiTargets) {
+          const okLearn = uiLearningMemory.learnElement({
+            foreground: foregroundWindow,
+            label: t.label,
+            kind: t.kind,
+            x: t.x,
+            y: t.y,
+            source: 'auto_action',
+            verifiedHit: true,
+          });
+          if (okLearn) {
+            reinforced++;
+            deps
+              .postBridgeAction(
+                '/ui/remember-location',
+                { label: t.label, x: t.x, y: t.y, note: '', verified: true },
+                1800
+              )
+              .catch(() => {});
+          }
+        }
+        if (reinforced > 0) {
+          callbacks.onLearningUpdate?.({
+            added: reinforced,
+            appName: learnedKnowledge.displayName,
+            detail: executedUiTargets[0].label,
+          });
+        }
+      }
     }
 
     const feedbackLine = `Step ${cp.stepCount}: ${stepDetails.join(' | ')} (Schermo cambiato: ${diff.changed ? 'SÌ' : 'NO'}, Δ${diff.changePercent}%)${
       consecutiveNoChange >= 2
-        ? ' — REFLEXION ATTIVA: 2+ step senza cambio visivo! Cambia subito strategia (zoom_click, read_selection, manage_window focus o useUnicode=true)!'
+        ? ' — REFLEXION ATTIVA: 2+ step senza cambio visivo! Cambia subito strategia (zoom_click, read_selection, manage_window focus, shortcut tastiera o useUnicode=true)!'
         : ''
     }`;
 
     cp.lastStepFeedback = feedbackLine;
     cp.recentHistory = [...cp.recentHistory.slice(-14), feedbackLine];
+
+    // Continuous multi-invoice batch loop: seamlessly extend step budget while work remains!
+    const stillHasQueueWork =
+      Boolean(cp.continuousLoop) ||
+      (cp.queueState || []).some((q) => q.status === 'pending' || q.status === 'active');
+    if (stillHasQueueWork && cp.stepCount >= cp.maxSteps - 3 && cp.stepCount < 400) {
+      cp.maxSteps = Math.min(400, cp.maxSteps + 50);
+    }
+
     commit();
 
     if (!allOk && consecutiveNoChange >= 4) {
@@ -1418,7 +1748,7 @@ export async function runAutonomousDesktopLoop(
   const chunkMsg = `Ho completato ${stepsInThisBurst} passaggi e salvato il punto esatto. Dimmi "continua" per proseguire col resto della coda!`;
   commit({
     status: 'paused',
-    maxSteps: cp.stepCount + 45,
+    maxSteps: cp.stepCount + 50,
     pauseReason: 'Limite blocco step raggiunto — checkpoint salvato per continuare.',
   });
   return {

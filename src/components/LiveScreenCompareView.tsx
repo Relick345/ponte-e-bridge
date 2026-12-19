@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   AlertTriangle,
+  Brain,
   Check,
   CheckCircle2,
   ClipboardCheck,
@@ -25,6 +26,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Square,
+  Trash2,
   Upload,
   Volume2,
   VolumeX,
@@ -33,6 +35,7 @@ import {
 } from 'lucide-react';
 import { formatAiNetworkError, resolveApiUrl } from '../services/apiConfig';
 import {
+  AdeCredentialsPlain,
   DittaProfile,
   LivePhase,
   ParsedInvoice,
@@ -51,6 +54,7 @@ import {
   executeDesktopToolCall,
   fetchDesktopScreenshot,
   LiveToolCallPayload,
+  postBridgeAction,
   setDesktopBlueBorder,
   syncDesktopSpeed,
 } from '../services/desktopBridgeClient';
@@ -60,12 +64,19 @@ import {
   runAutonomousDesktopLoop,
   saveAutonomousCheckpoint,
 } from '../services/autonomousDesktopAgent';
+import {
+  LearnedAppProfile,
+  LearningStats,
+  uiLearningMemory,
+} from '../services/uiLearningMemory';
 
 interface LiveScreenCompareViewProps {
   ditta: DittaProfile;
   invoices: ParsedInvoice[];
   registry: RegistryContact[];
   settings: UserSettingsState;
+  adeCredentials?: AdeCredentialsPlain | null;
+  onDeleteLearnedApp?: (appKey: string) => void;
   onUpdateSettings: (patch: Partial<UserSettingsState>) => void;
   onOpenSettings: () => void;
   onOpenTestLab: () => void;
@@ -148,6 +159,8 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   invoices,
   registry,
   settings,
+  adeCredentials,
+  onDeleteLearnedApp,
   onUpdateSettings,
   onOpenSettings,
   onOpenTestLab,
@@ -208,6 +221,23 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   settingsRef.current = settings;
   const isScreenSharingRef = useRef<boolean>(isScreenSharing);
   isScreenSharingRef.current = isScreenSharing;
+
+  const [showMemoryModal, setShowMemoryModal] = useState(false);
+  const [learnedProfiles, setLearnedProfiles] = useState<LearnedAppProfile[]>(() =>
+    uiLearningMemory.getAllProfiles()
+  );
+  const [learningStats, setLearningStats] = useState<LearningStats>(() =>
+    uiLearningMemory.getStats()
+  );
+
+  useEffect(() => {
+    const syncMem = () => {
+      setLearnedProfiles(uiLearningMemory.getAllProfiles());
+      setLearningStats(uiLearningMemory.getStats());
+    };
+    syncMem();
+    return uiLearningMemory.subscribe(syncMem);
+  }, []);
 
   const probeDesktopBridge = useCallback(async (showSpinner = false) => {
     if (showSpinner) setCheckingBridge(true);
@@ -302,12 +332,20 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
           checkpoint,
           {
             shouldStopOrPause: () => autonomousSignalRef.current,
+            getRequireSaveConfirm: () => settingsRef.current.requireSaveConfirm,
             onCheckpointUpdate: (nextCp) => {
               autonomousCpRef.current = nextCp;
               setAutonomousCp(nextCp);
               if (nextCp.progressSummary) {
                 setStatusDetail(nextCp.progressSummary);
               }
+            },
+            onLearningUpdate: (info) => {
+              appendActionLog({
+                ok: true,
+                toolName: 'ai_learning',
+                label: `Imparato (+${info.added}) su ${info.appName}: ${info.detail}`,
+              });
             },
             onActionLog: appendActionLog,
             onTargetLocated: (t) => showTargetMarker({ x: t.x, y: t.y, label: t.label }),
@@ -532,16 +570,60 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
       speedMode: currentSettings.rdpSpeed,
       controlMode: currentSettings.controlMode,
       requireSaveConfirm: currentSettings.requireSaveConfirm,
-      maxSteps: Math.max(existing.maxSteps, existing.stepCount + 45),
+      maxSteps: Math.max(existing.maxSteps, existing.stepCount + 50),
+      pendingSaveTarget: null,
       status: 'running',
       pauseReason: '',
       updatedAt: new Date().toISOString(),
     };
-    const res = await launchAutonomousTask(resumedCp, 'Riprendi esattamente dal punto salvato e verifica tutto.');
+    const resumeNote = existing.pendingSaveTarget
+      ? 'L’utente ha confermato/salvato: verifica brevemente e passa subito alla fattura successiva continuando il ciclo.'
+      : 'Riprendi esattamente dal punto salvato (eventuale OTP/PIN inserito dall’utente) e prosegui con il lavoro.';
+    const res = await launchAutonomousTask(resumedCp, resumeNote);
     if (liveAgent.connected && res.userMessage) {
       liveAgent.speakShortStatus(res.userMessage);
     }
   }, [launchAutonomousTask, liveAgent]);
+
+  const handleConfirmHoverSaveAndContinue = useCallback(async () => {
+    const existing = autonomousCpRef.current || loadSavedAutonomousCheckpoint();
+    if (!existing || !bridgeStatus.connected || autonomousRunningRef.current) return;
+    const target = existing.pendingSaveTarget;
+    if (target) {
+      const cRes = await postBridgeAction('/action/click', {
+        x: target.x,
+        y: target.y,
+        speed: settingsRef.current.rdpSpeed,
+      });
+      appendActionLog({
+        ok: Boolean(cRes.ok),
+        toolName: 'confirm_save_click',
+        label: cRes.ok
+          ? `Confermato e cliccato "${target.label}" (${target.x},${target.y})`
+          : `Impossibile cliccare "${target.label}": ${cRes.error || ''}`,
+      });
+      await new Promise((r) => window.setTimeout(r, 450));
+    }
+    const currentSettings = settingsRef.current;
+    const resumedCp: AutonomousTaskCheckpoint = {
+      ...existing,
+      speedMode: currentSettings.rdpSpeed,
+      controlMode: currentSettings.controlMode,
+      requireSaveConfirm: currentSettings.requireSaveConfirm,
+      maxSteps: Math.max(existing.maxSteps, existing.stepCount + 50),
+      pendingSaveTarget: null,
+      status: 'running',
+      pauseReason: '',
+      updatedAt: new Date().toISOString(),
+    };
+    const res = await launchAutonomousTask(
+      resumedCp,
+      'Salvataggio confermato e cliccato: verifica che la fattura sia stata salvata, segnala "done" in queueState e passa SUBITO alla fattura successiva!'
+    );
+    if (liveAgent.connected && res.userMessage) {
+      liveAgent.speakShortStatus(res.userMessage);
+    }
+  }, [appendActionLog, bridgeStatus.connected, launchAutonomousTask, liveAgent]);
 
   const handleDismissAutonomous = useCallback(() => {
     if (autonomousRunningRef.current) {
@@ -553,7 +635,11 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   }, []);
 
   const startAutonomousGoal = useCallback(
-    async (goalText: string, details = 'Avviato dal Motore Autonomo HD.') => {
+    async (
+      goalText: string,
+      details = 'Avviato dal Motore Autonomo HD.',
+      opts?: { continuousLoop?: boolean; maxSteps?: number }
+    ) => {
       const text = goalText.trim();
       if (!text || !bridgeStatus.connected || autonomousRunningRef.current) return;
       const currentSettings = settingsRef.current;
@@ -564,8 +650,10 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         speedMode: currentSettings.rdpSpeed,
         controlMode: currentSettings.controlMode,
         requireSaveConfirm: currentSettings.requireSaveConfirm,
+        continuousLoop: Boolean(opts?.continuousLoop),
+        pendingSaveTarget: null,
         stepCount: 0,
-        maxSteps: 60,
+        maxSteps: opts?.maxSteps ?? (opts?.continuousLoop ? 120 : 60),
         scratchpad: '',
         recentHistory: [],
         lastStepFeedback: '',
@@ -581,6 +669,17 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
     },
     [bridgeStatus.connected, launchAutonomousTask, liveAgent]
   );
+
+  const handleStartContinuousAdeCycle = useCallback(async () => {
+    if (!bridgeStatus.connected || autonomousRunningRef.current) return;
+    const credSummary = adeCredentials?.codiceUtente
+      ? `Credenziali salvate: metodo ${adeCredentials.authMethod.toUpperCase()}, Codice Utente="${adeCredentials.codiceUtente}", Password=${adeCredentials.password ? `"${adeCredentials.password}"` : 'NON inserita'}, PIN=${adeCredentials.pin ? 'presente (fermati comunque per conferma su PIN/OTP)' : 'da inserire manualmente'}${adeCredentials.codiceFiscaleDelegante ? `, CF Delegante="${adeCredentials.codiceFiscaleDelegante}"` : ''}.`
+      : 'Nessuna credenziale Fisconline/Entratel salvata: se il portale chiede il login fermati subito con needs_user_confirmation per far accedere l’utente.';
+    const goal =
+      'Ciclo continuo Agenzia delle Entrate ↔ Buffetti e-Bridge: apri/controlla AdE, accedi (pausa su OTP/PIN), cerca e apri/scarica ogni fattura, affianca e confronta tutti i dati fiscali e imposte con e-Bridge, correggi gli errori in e-Bridge, salva secondo modalità attiva e passa automaticamente alla fattura successiva fino al termine o a ESC.';
+    const details = `Ditta attiva: ${ditta.ragioneSociale} (P.IVA ${ditta.partitaIva}, Codice e-Bridge ${ditta.codiceDittaEBridge}, Regime IVA ${ditta.regimeIva}). ${credSummary} Modalità salvataggio: ${settingsRef.current.requireSaveConfirm ? 'CHIEDI CONFERMA (posiziona mouse con hover su Salva senza premere e attendi OK)' : 'PIENO CONTROLLO AUTONOMO (clicca Salva, verifica e passa subito alla prossima fattura in ciclo continuo)'}.`;
+    await startAutonomousGoal(goal, details, { continuousLoop: true, maxSteps: 140 });
+  }, [adeCredentials, bridgeStatus.connected, ditta, startAutonomousGoal]);
 
   // OUTSIDE-THE-BOX SAFETY NET: Direct Voice-Command Auto-Dispatcher!
   // If Gemini Live ever hesitates, refuses ("non posso"), or fails internally ("errore di sistema")
@@ -1227,15 +1326,49 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
             Assistente AI Live — Remote Desktop & e-Bridge
           </h1>
           <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
-            Controllo: <strong className="text-slate-800 dark:text-slate-200">{CONTROL_MODE_LABELS[settings.controlMode]}</strong> · Modalità:{' '}
-            <strong className="text-slate-800 dark:text-slate-200">{SPEED_MODE_LABEL_MAP[settings.rdpSpeed]}</strong> · Salvataggio:{' '}
-            <strong className="text-slate-800 dark:text-slate-200">
-              {settings.requireSaveConfirm ? 'Chiede conferma' : 'Automatico'}
+            Controllo: <strong className="text-slate-800 dark:text-slate-200">{CONTROL_MODE_LABELS[settings.controlMode]}</strong> · Velocità:{' '}
+            <strong className="text-slate-800 dark:text-slate-200">{SPEED_MODE_LABEL_MAP[settings.rdpSpeed]}</strong> · Autonomia:{' '}
+            <strong className={settings.requireSaveConfirm ? 'text-slate-800 dark:text-slate-200' : 'text-amber-700 dark:text-amber-400'}>
+              {settings.requireSaveConfirm ? 'Chiedi prima di salvare' : 'Pieno controllo autonomo'}
             </strong>
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Dual Autonomy Mode Switcher: Ask Before Saving (hover on Save) vs Full Autonomous Control */}
+          <div
+            className="inline-flex items-center rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-800/80 p-1"
+            role="group"
+            aria-label="Modalità conferma salvataggio o pieno controllo"
+          >
+            <button
+              type="button"
+              title="Prima di salvare in e-Bridge l’AI posiziona il mouse su Salva senza cliccare e attende il tuo OK"
+              onClick={() => onUpdateSettings({ requireSaveConfirm: true })}
+              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                settings.requireSaveConfirm
+                  ? 'bg-[#0F2942] dark:bg-sky-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              Chiedi prima di salvare
+            </button>
+            <button
+              type="button"
+              title="Pieno controllo del PC: l’AI salva da sola in e-Bridge e passa subito alla fattura successiva senza restrizioni"
+              onClick={() => onUpdateSettings({ requireSaveConfirm: false })}
+              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                !settings.requireSaveConfirm
+                  ? 'bg-amber-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <Zap className="h-3.5 w-3.5" />
+              Pieno controllo
+            </button>
+          </div>
+
           {/* 3 Calibrated Speed/Precision Modes — switchable on the fly */}
           <div
             className="inline-flex items-center rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-800/80 p-1"
@@ -1250,7 +1383,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                   type="button"
                   title={desc}
                   onClick={() => onUpdateSettings({ rdpSpeed: key })}
-                  className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                     active
                       ? key === 'safe'
                         ? 'bg-emerald-600 text-white shadow-xs'
@@ -1279,7 +1412,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                 key={modeKey}
                 type="button"
                 onClick={() => onUpdateSettings({ layoutMode: modeKey })}
-                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   settings.layoutMode === modeKey
                     ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-xs'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
@@ -1398,14 +1531,28 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 dark:border-slate-800 px-4 py-3.5">
           <div className="flex flex-wrap items-center gap-2.5">
             {!isScreenSharing ? (
-              <button
-                type="button"
-                onClick={handleStartLiveScreen}
-                className="flex items-center gap-2 rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors whitespace-nowrap"
-              >
-                <Monitor className="h-4 w-4" />
-                Avvia Condivisione Schermo + AI Live
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={handleStartLiveScreen}
+                  className="flex items-center gap-2 rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Monitor className="h-4 w-4" />
+                  Avvia Condivisione Schermo + AI Live
+                </button>
+                {bridgeStatus.connected && (
+                  <button
+                    type="button"
+                    disabled={autonomousCp?.status === 'running'}
+                    onClick={handleStartContinuousAdeCycle}
+                    title="Avvia il ciclo continuo Agenzia delle Entrate ↔ e-Bridge su tutte le fatture"
+                    className="flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+                    Avvia Ciclo AdE ↔ e-Bridge
+                  </button>
+                )}
+              </>
             ) : (
               <>
                 {/* PRIMARY PUSH-TO-TALK BUTTON (Ctrl+Space hold or mouse press-and-hold; or close hands-free mic when continuousMic is ON) */}
@@ -1501,7 +1648,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                   type="button"
                   disabled={isAnalyzing}
                   onClick={handleAnalyzeScreenNow}
-                  className="flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 disabled:opacity-50 transition-colors whitespace-nowrap"
+                  className="flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                 >
                   {isAnalyzing ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -1511,10 +1658,23 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                   {isAnalyzing ? 'Analisi...' : 'Confronta AdE ↔ e-Bridge'}
                 </button>
 
+                {bridgeStatus.connected && (
+                  <button
+                    type="button"
+                    disabled={autonomousCp?.status === 'running'}
+                    onClick={handleStartContinuousAdeCycle}
+                    title="Avvia il ciclo continuo Agenzia delle Entrate ↔ e-Bridge su tutte le fatture"
+                    className="flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 px-3 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                    Ciclo AdE ↔ e-Bridge
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={stopSession}
-                  className="flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/30 px-3 py-2.5 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-950/50 whitespace-nowrap"
+                  className="flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/30 px-3 py-2.5 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-950/50 whitespace-nowrap shrink-0"
                 >
                   <MonitorOff className="h-4 w-4" />
                   Ferma (ESC)
@@ -1543,6 +1703,21 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                   <VolumeX className="h-3.5 w-3.5 text-slate-400" />
                   Voce AI Muta
                 </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowMemoryModal(true)}
+              title="Visualizza tutti i tasti, campi e flussi imparati automaticamente dall'AI"
+              className="flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <Brain className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              Memoria AI
+              {learningStats.totalItems > 0 && (
+                <span className="ml-0.5 rounded bg-indigo-50 dark:bg-indigo-950/70 px-1.5 py-0.5 text-[10px] font-semibold font-mono text-indigo-700 dark:text-indigo-300">
+                  {learningStats.totalItems}
+                </span>
               )}
             </button>
 
@@ -1633,19 +1808,42 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                 </button>
               ) : (
                 <>
-                  <button
-                    type="button"
-                    disabled={!bridgeStatus.connected}
-                    onClick={handleManualResumeAutonomous}
-                    className="flex items-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap"
-                  >
-                    <Play className="h-3.5 w-3.5" />
-                    Riprendi da qui
-                  </button>
+                  {autonomousCp.status === 'awaiting_confirm' && autonomousCp.pendingSaveTarget ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={!bridgeStatus.connected}
+                        onClick={handleConfirmHoverSaveAndContinue}
+                        className="flex items-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0"
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        Salva e passa alla prossima
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!bridgeStatus.connected}
+                        onClick={handleManualResumeAutonomous}
+                        className="flex items-center gap-1.5 rounded-md border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-slate-800 disabled:opacity-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-200 whitespace-nowrap shrink-0"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        Ho salvato io, continua
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={!bridgeStatus.connected}
+                      onClick={handleManualResumeAutonomous}
+                      className="flex items-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      Riprendi da qui
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleDismissAutonomous}
-                    className="flex items-center gap-1 rounded-md border border-amber-300 dark:border-amber-800 bg-white/80 dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-amber-900 dark:text-amber-200 hover:bg-white whitespace-nowrap"
+                    className="flex items-center gap-1 rounded-md border border-amber-300 dark:border-amber-800 bg-white/80 dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-amber-900 dark:text-amber-200 hover:bg-white whitespace-nowrap shrink-0"
                   >
                     <X className="h-3.5 w-3.5" />
                     Azzera
@@ -2115,6 +2313,166 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Adaptive Visual Learning Memory Viewer Modal */}
+      {showMemoryModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 backdrop-blur-[2px] p-4">
+          <div className="w-full max-w-2xl max-h-[82vh] flex flex-col rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400">
+                  <Brain className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Memoria Visiva & Operativa Appresa
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Più usi l’app, più l’AI ricorda tasti, campi e flussi (adattati automaticamente alla finestra).
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMemoryModal(false)}
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 divide-x divide-slate-100 dark:divide-slate-800 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-center">
+              <div className="py-2.5 px-3">
+                <div className="text-base font-bold font-mono text-slate-900 dark:text-slate-100">
+                  {learningStats.appsCount}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">App / Siti conosciuti</div>
+              </div>
+              <div className="py-2.5 px-3">
+                <div className="text-base font-bold font-mono text-indigo-600 dark:text-indigo-400">
+                  {learningStats.totalItems}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Tasti e regole appresi</div>
+              </div>
+              <div className="py-2.5 px-3">
+                <div className="text-base font-bold font-mono text-emerald-600 dark:text-emerald-400">
+                  {learningStats.totalHits}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Conferme verificate</div>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {learnedProfiles.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center">
+                  <Brain className="h-8 w-8 mx-auto text-slate-300 dark:text-slate-600 mb-2" />
+                  <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                    La memoria è pronta ad apprendere
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                    Appena usi l’AI su Agenzia delle Entrate, Buffetti e-Bridge, Chrome, YouTube o Windows, memorizzerà automaticamente ogni tasto, campo e scorciatoia verificati e li sincronizzerà nel tuo account.
+                  </p>
+                </div>
+              ) : (
+                learnedProfiles.map((profile) => (
+                  <div
+                    key={profile.appKey}
+                    className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden"
+                  >
+                    <div className="flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {profile.displayName}
+                        </span>
+                        <span className="rounded bg-slate-200/80 dark:bg-slate-700 px-1.5 py-0.5 text-[10px] font-mono text-slate-600 dark:text-slate-300">
+                          {profile.items.length} elementi
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          uiLearningMemory.deleteAppProfile(profile.appKey);
+                          onDeleteLearnedApp?.(profile.appKey);
+                          if (bridgeStatus.connected) {
+                            postBridgeAction('/ui/forget-location', {
+                              appKey: profile.appKey,
+                              label: '',
+                            }).catch(() => {});
+                          }
+                        }}
+                        title="Dimentica questa app"
+                        className="flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-slate-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        Svuota
+                      </button>
+                    </div>
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                      {profile.items.map((item) => (
+                        <div
+                          key={item.id}
+                          className="flex items-start justify-between gap-3 px-3.5 py-2.5 text-xs hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-medium text-slate-900 dark:text-slate-100">
+                                {item.label}
+                              </span>
+                              <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300">
+                                {item.kind === 'button'
+                                  ? 'Pulsante'
+                                  : item.kind === 'field'
+                                  ? 'Campo'
+                                  : item.kind === 'tab'
+                                  ? 'Scheda'
+                                  : item.kind === 'menu'
+                                  ? 'Menu'
+                                  : item.kind === 'shortcut'
+                                  ? 'Scorciatoia'
+                                  : 'Flusso'}
+                              </span>
+                              {typeof item.x === 'number' && typeof item.y === 'number' && (
+                                <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                                  ({item.x},{item.y})
+                                  {typeof item.relX === 'number' ? ' · adattivo' : ''}
+                                </span>
+                              )}
+                              <span className="font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
+                                {item.confidence}% · {item.hits} usi
+                              </span>
+                            </div>
+                            {item.note && (
+                              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                                {item.note}
+                              </p>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              uiLearningMemory.deleteItem(profile.appKey, item.id);
+                              if (bridgeStatus.connected) {
+                                postBridgeAction('/ui/forget-location', {
+                                  appKey: profile.appKey,
+                                  label: item.label,
+                                }).catch(() => {});
+                              }
+                            }}
+                            title="Rimuovi elemento"
+                            className="rounded p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 shrink-0"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

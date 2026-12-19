@@ -40,14 +40,18 @@ import {
 import {
   DEFAULT_USER_SETTINGS,
   deleteAdeVault,
+  deleteCloudUiMemoryProfile,
   ensureUserProfileDoc,
   loadAdeVault,
   loadCloudAudits,
+  loadCloudUiMemory,
   loadUserSettings,
   saveAdeVault,
   saveCloudAudit,
+  saveCloudUiMemoryProfile,
   saveUserSettings,
 } from './services/userCloudStore';
+import { uiLearningMemory } from './services/uiLearningMemory';
 import { buildSampleBatchInvoices, DEFAULT_DITTE, DEFAULT_REGISTRY } from './data/sampleInvoices';
 import { importInvoiceFiles } from './utils/fatturaParser';
 import {
@@ -232,16 +236,21 @@ function PonteAppShell() {
     try {
       // Master Gate: ALWAYS ensure /users/{uid} exists before accessing subcollections
       await ensureUserProfileDoc(u);
-      const [remoteSettings, vault, remoteAudits] = await Promise.all([
+      const [remoteSettings, vault, remoteAudits, remoteUiMemory] = await Promise.all([
         loadUserSettings(u),
         loadAdeVault(u),
         loadCloudAudits(u),
+        loadCloudUiMemory(u).catch(() => []),
       ]);
       hydratedCloudRef.current = true;
       setSettings(remoteSettings);
       setAdeCredentials(vault.credentials);
       setAdeHint(vault.hint);
       setCloudAudits(remoteAudits);
+      uiLearningMemory.hydrateFromCloud(remoteUiMemory);
+      uiLearningMemory.setCloudSyncHandler(async (profile) => {
+        await saveCloudUiMemoryProfile(u, profile);
+      });
       setCloudSyncStatus('synced');
     } catch (err) {
       console.error('Firebase hydration error:', err);
@@ -265,6 +274,7 @@ function PonteAppShell() {
         hydrateFromFirebase(currentUser);
       } else {
         hydratedCloudRef.current = false;
+        uiLearningMemory.setCloudSyncHandler(null);
         setAdeCredentials(null);
         setAdeHint('');
         setCloudAudits([]);
@@ -944,6 +954,14 @@ function PonteAppShell() {
               onOpenSettings={() => setSection('settings')}
               onOpenTestLab={() => setSection('test_lab')}
               onOpenWindowsExe={() => setSection('windows_exe')}
+              adeCredentials={adeCredentials}
+              onDeleteLearnedApp={
+                user
+                  ? (appKey: string) => {
+                      deleteCloudUiMemoryProfile(user, appKey).catch(() => {});
+                    }
+                  : undefined
+              }
               onLiveOverlayChange={handleLiveOverlayChange}
               onRecordCompletedAudit={handleRecordCompletedAudit}
             />

@@ -320,7 +320,7 @@ export async function checkForAppUpdates(
   installedVersion: string,
   manifestUrlOverride?: string
 ): Promise<UpdateCheckResult> {
-  const targetUrl = (manifestUrlOverride || getStoredUpdateManifestUrl() || '').trim();
+  let targetUrl = (manifestUrlOverride || getStoredUpdateManifestUrl() || '').trim();
   if (!targetUrl) {
     return {
       ok: false,
@@ -330,11 +330,23 @@ export async function checkForAppUpdates(
     };
   }
 
+  // If the user pasted only the published server root (e.g. https://ponte-ebridge-xxx.run.app),
+  // automatically append /api/releases/latest so it doesn't hit index.html.
+  if (/^https?:\/\/[^/]+\/?$/i.test(targetUrl) && !targetUrl.toLowerCase().includes('api.github.com')) {
+    targetUrl = `${targetUrl.replace(/\/+$/, '')}/api/releases/latest`;
+  }
+
+  // Add cache-buster for our own manifest endpoint so proxies/WebView2 never return an older version.
+  const requestUrl =
+    targetUrl.includes('/api/releases/latest') && !targetUrl.includes('_t=')
+      ? `${targetUrl}${targetUrl.includes('?') ? '&' : '?'}_t=${Date.now()}`
+      : targetUrl;
+
   try {
     // When running inside the Windows .exe, proxy via /desktop/check-update to avoid CORS blocks on custom hosts
     const fetchUrl = isRunningInsideStandaloneExe()
-      ? `/desktop/check-update?url=${encodeURIComponent(targetUrl)}`
-      : targetUrl;
+      ? `/desktop/check-update?url=${encodeURIComponent(requestUrl)}`
+      : requestUrl;
 
     const resp = await fetch(fetchUrl, { cache: 'no-store' });
     if (!resp.ok) {

@@ -21,6 +21,11 @@ import {
   UserSettingsState,
 } from '../types/invoice';
 import { decryptAdeCredentials, encryptAdeCredentials } from '../utils/cryptoVault';
+import {
+  LearnedAppProfile,
+  LearnedUiItem,
+  sanitizeMemoryDocId,
+} from './uiLearningMemory';
 
 export const DEFAULT_USER_SETTINGS: UserSettingsState = {
   theme: 'light',
@@ -282,5 +287,124 @@ export async function saveCloudAudit(
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+const VALID_MEMORY_CATEGORIES = new Set([
+  'ade',
+  'ebridge',
+  'browser',
+  'google',
+  'windows',
+  'office',
+  'other',
+]);
+
+function sanitizeUiMemoryItemsForCloud(items: LearnedUiItem[]): Array<Record<string, unknown>> {
+  return items.slice(0, 35).map((it) => ({
+    id: String(it.id || '').slice(0, 80),
+    label: String(it.label || '').slice(0, 96),
+    kind: String(it.kind || 'button').slice(0, 24),
+    ...(typeof it.x === 'number' ? { x: Math.max(0, Math.min(1000, Math.round(it.x))) } : {}),
+    ...(typeof it.y === 'number' ? { y: Math.max(0, Math.min(1000, Math.round(it.y))) } : {}),
+    ...(typeof it.relX === 'number'
+      ? { relX: Math.max(0, Math.min(1000, Math.round(it.relX))) }
+      : {}),
+    ...(typeof it.relY === 'number'
+      ? { relY: Math.max(0, Math.min(1000, Math.round(it.relY))) }
+      : {}),
+    note: String(it.note || '').slice(0, 180),
+    hits: Math.max(0, Math.min(10000, Math.round(Number(it.hits || 0)))),
+    misses: Math.max(0, Math.min(100, Math.round(Number(it.misses || 0)))),
+    confidence: Math.max(10, Math.min(99, Math.round(Number(it.confidence || 70)))),
+    source: String(it.source || 'auto_action').slice(0, 24),
+    updatedAt: String(it.updatedAt || new Date().toISOString()).slice(0, 40),
+  }));
+}
+
+export async function loadCloudUiMemory(user: User): Promise<LearnedAppProfile[]> {
+  const memPath = `users/${user.uid}/uiMemory`;
+  try {
+    const q = query(
+      collection(db, 'users', user.uid, 'uiMemory'),
+      where('ownerId', '==', user.uid),
+      limit(36)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      const ts = data.updatedAt?.toDate
+        ? data.updatedAt.toDate().toISOString()
+        : new Date().toISOString();
+      const rawItems = Array.isArray(data.items) ? (data.items as LearnedUiItem[]) : [];
+      const cat = VALID_MEMORY_CATEGORIES.has(String(data.category))
+        ? (String(data.category) as LearnedAppProfile['category'])
+        : 'other';
+      return {
+        appKey: String(data.appKey || d.id),
+        displayName: String(data.displayName || d.id),
+        category: cat,
+        items: rawItems.slice(0, 35),
+        updatedAt: ts,
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, memPath);
+  }
+}
+
+export async function saveCloudUiMemoryProfile(
+  user: User,
+  profile: LearnedAppProfile
+): Promise<void> {
+  const docId = sanitizeMemoryDocId(profile.appKey);
+  const memRef = doc(db, 'users', user.uid, 'uiMemory', docId);
+  const path = `users/${user.uid}/uiMemory/${docId}`;
+
+  const cleanItems = sanitizeUiMemoryItemsForCloud(profile.items);
+  const totalHits = Math.min(
+    100000,
+    profile.items.reduce((acc, it) => acc + Math.max(0, Math.round(Number(it.hits || 0))), 0)
+  );
+  const category = VALID_MEMORY_CATEGORIES.has(profile.category) ? profile.category : 'other';
+  const displayName = (profile.displayName || docId).slice(0, 120);
+
+  try {
+    const snap = await getDoc(memRef);
+    if (!snap.exists()) {
+      await setDoc(memRef, {
+        ownerId: user.uid,
+        appKey: docId,
+        displayName,
+        category,
+        items: cleanItems,
+        itemCount: cleanItems.length,
+        totalHits,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(memRef, {
+        displayName,
+        category,
+        items: cleanItems,
+        itemCount: cleanItems.length,
+        totalHits,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteCloudUiMemoryProfile(user: User, appKey: string): Promise<void> {
+  const docId = sanitizeMemoryDocId(appKey);
+  const memRef = doc(db, 'users', user.uid, 'uiMemory', docId);
+  const path = `users/${user.uid}/uiMemory/${docId}`;
+  try {
+    await deleteDoc(memRef);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

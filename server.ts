@@ -647,6 +647,7 @@ async function createApp() {
     const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || '');
     const host = rawHost.split(',')[0].trim();
     const origin = host ? `${proto}://${host}` : '';
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({
       version: APP_VERSION,
       releasedAt: APP_RELEASE_DATE,
@@ -961,6 +962,20 @@ Regole FERREE:
         };
         foregroundControls?: ForegroundControlBox[];
         rememberedHints?: Array<{ label?: string; x?: number; y?: number; note?: string }>;
+        learnedKnowledge?: {
+          appKey?: string;
+          displayName?: string;
+          hints?: Array<{
+            label?: string;
+            kind?: string;
+            x?: number;
+            y?: number;
+            projectedFromWindow?: boolean;
+            confidence?: number;
+            hits?: number;
+            note?: string;
+          }>;
+        };
         queueState?: AgentQueueItem[];
         stuckCount?: number;
         episodicMemory?: string[];
@@ -1001,11 +1016,12 @@ Regole FERREE:
             }))
         : [];
 
-      // Speed-calibrated reasoning depth (2-6s per step) + Automatic Reflexion escalation:
-      // - fast: 'minimal' (~1.5-3s, batch up to 10)
-      // - normal: 'low' (~2.5-5s, batch up to 6)
-      // - safe: 'medium' on Step 1 / Reflexion, 'low' on verified single-action steps (~3-6s, 1 atomic action)
+      // Smart adaptive reasoning depth (1.2-4.5s per step) + Automatic Reflexion escalation:
+      // - fast: 'minimal' (~1.2-2.2s, batch up to 10)
+      // - normal: 'low' on Step 1 / stuck / fresh file comparison; 'minimal' on smooth routine continuation steps (~1.3-2.5s, batch up to 6)
+      // - safe: 'medium' on Step 1 / Reflexion, 'low' on verified single-action steps (~2.5-5s, 1 atomic action)
       // - stuckCount >= 2 (Reflexion): 'medium' + 1 surgical action (never 60s 'high'!)
+      const hasFreshFileContext = Boolean(body.lastFileContent && String(body.lastFileContent).trim().length > 0);
       const thinkingLevel: 'minimal' | 'low' | 'medium' =
         stuckCount >= 2
           ? 'medium'
@@ -1015,7 +1031,9 @@ Regole FERREE:
             : 'low'
           : speedMode === 'fast'
           ? 'minimal'
-          : 'low';
+          : stepNumber === 1 || stuckCount >= 1 || hasFreshFileContext
+          ? 'low'
+          : 'minimal';
       const maxBatchActions =
         stuckCount >= 2 || speedMode === 'safe' ? 1 : speedMode === 'fast' ? 10 : 6;
 
@@ -1042,8 +1060,23 @@ Regole FERREE:
               .join('\n')
           : '(Usa griglia 0..1000 o Micro-Zoom 4x)';
 
+      const learnedHints = Array.isArray(body.learnedKnowledge?.hints)
+        ? body.learnedKnowledge!.hints.slice(0, 24)
+        : [];
+      const learnedDisplayName = String(body.learnedKnowledge?.displayName || '').trim();
       const hintsText =
-        Array.isArray(body.rememberedHints) && body.rememberedHints.length > 0
+        learnedHints.length > 0
+          ? learnedHints
+              .map((h) => {
+                const coords =
+                  typeof h.x === 'number' && typeof h.y === 'number'
+                    ? ` -> (${h.x},${h.y})${h.projectedFromWindow ? ' [adattato finestra]' : ''}`
+                    : '';
+                const meta = ` [${h.kind || 'button'}, conf ${h.confidence ?? 75}%, usi ${h.hits ?? 1}]`;
+                return `- "${h.label || ''}"${coords}${meta}${h.note ? ` — ${h.note}` : ''}`;
+              })
+              .join('\n')
+          : Array.isArray(body.rememberedHints) && body.rememberedHints.length > 0
           ? body.rememberedHints
               .slice(0, 20)
               .map((h) => `- "${h.label || ''}" -> (${h.x},${h.y})${h.note ? ` (${h.note})` : ''}`)
@@ -1088,29 +1121,35 @@ Regole FERREE:
 ${skillSelection.promptBlock}
 
 [SICUREZZA & MODALITÀ]
-- MAI chiudere "Ponte e-Bridge" né premere Alt+F4 su Ponte e-Bridge.
-- Salvataggio: ${requireSaveConfirm ? 'chiedi conferma (needs_user_confirmation) SOLO prima del click finale su Salva in Buffetti e-Bridge; su Excel/file/spostamenti completa e verifica tutto fino a status="done".' : 'AUTOMATICO: salva e passa subito al file/fattura successivo.'}
+- MAI chiudere "Ponte e-Bridge" né premere Alt+F4 su Ponte e-Bridge né premere Win+L.
+- Salvataggio: ${
+        requireSaveConfirm
+          ? 'MODALITÀ CHIEDI CONFERMA: prima di premere Salva/Registra in Buffetti e-Bridge, NON cliccarlo! Esegui invece hover(x,y,label:"Pulsante Salva e-Bridge") per posizionare il cursore esattamente sopra Salva SENZA premere e imposta status="needs_user_confirmation" (puoi mettere l\'azione hover dentro actions nello stesso step di needs_user_confirmation!). Su Excel/file/spostamenti completa normalmente fino a status="done".'
+          : 'MODALITÀ PIENO CONTROLLO AUTONOMO: nessuna restrizione sui salvataggi! Clicca Salva/Registra in autonomia (usa zoom_click), attendi la conferma visiva con wait_until_settled, marca la fattura "done" in queueState e passa SUBITO alla fattura successiva in ciclo continuo!'
+      }
 - Controllo: ${controlMode}. ${modeRules}
 
 [JSON OUTPUT OBBLIGATORIO — SOLO JSON VALIDO]
-{"status":"continue"|"done"|"needs_user_confirmation"|"wait_and_retry"|"blocked","thought":"breve analisi + coordinate","progressSummary":"stato breve","scratchpad":"[DIFF]/[OK]/[TODO] compatto","queueState":[{"id":"1","name":"...","status":"active"|"pending"|"done"|"failed"}],"finalAuditPassed":false,"userMessage":"solo se done/needs_user_confirmation/blocked","actions":[...]}
+{"status":"continue"|"done"|"needs_user_confirmation"|"wait_and_retry"|"blocked","thought":"breve analisi + coordinate","progressSummary":"stato breve","scratchpad":"[DIFF]/[OK]/[TODO] compatto","queueState":[{"id":"1","name":"...","status":"active"|"pending"|"done"|"failed"}],"learnedInsights":[{"label":"Nome stabile tasto/campo/regola","kind":"button"|"field"|"tab"|"menu"|"shortcut"|"workflow","x":500,"y":300,"note":"Breve nota riutilizzabile"}],"finalAuditPassed":false,"userMessage":"solo se done/needs_user_confirmation/blocked","actions":[...]}
 
 [AZIONI DISPONIBILI]
 - list_local_files: {type,label,folder?:"desktop"|"downloads"|"documents"|path,pattern?}
-- read_local_file: {type,label,filePath,sheetName?} (legge nativamente .xlsx/.xml FatturaPA/.csv/.txt al 100%!)
+- read_local_file: {type,label,filePath,sheetName?} (legge nativamente .xlsx/.xml/.p7m FatturaPA/.csv/.txt al 100%!)
 - excel_com_read: {type,label} (legge tutte le celle del Microsoft Excel Desktop aperto!)
 - excel_com_write: {type,label,updates:[{cell:"B4",value:"..."}],save?:false} (scrive istantaneamente su Excel Desktop!)
 - tab_fill: {type,label,x?,y?,fields:[{text,tabsBefore?:0,confirmKey?:"tab"|"enter"|"down"|"none",replaceExisting?:true}]} (navigazione logica a TAB in e-Bridge/RDP!)
 - excel_set_cell: {type,label,x,y,text,cellRef?(SOLO Excel Desktop, MAI browser!),confirmKey?:"enter"|"tab"|"down"|"none",useUnicode?}
-- zoom_set_cell / zoom_click: {type,label(descrizione visiva!),x,y,text?,doubleClick?,rightClick?,confirmKey?,useUnicode?}
-- click_and_type: {type,label,x,y,text,replaceExisting?,pressEnter?,pressTabAfter?,useUnicode?}
-- click: {type,label,x,y,doubleClick?,rightClick?}
+- zoom_set_cell / zoom_click: {type,label(descrizione visiva!),x,y,text?,doubleClick?,tripleClick?,rightClick?,confirmKey?,useUnicode?} (Micro-Zoom 4x sub-pixel per tasti piccoli, icone, X, celle!)
+- hover: {type,label,x,y} (sposta il cursore in modo fluido SENZA cliccare: per menu a tendina hover o per posizionare il mouse sul tasto Salva in modalità Chiedi conferma!)
+- click_and_type: {type,label,x,y,text,replaceExisting?,tripleClick?:false,pressEnter?,pressTabAfter?,useUnicode?} (imposta tripleClick:true per selezionare SOLO il testo del campo in web/e-Bridge/RDP senza rischiare Ctrl+A sull'intera pagina!)
+- click: {type,label,x,y,doubleClick?,tripleClick?,rightClick?}
 - drag: {type,label,fromX,fromY,toX,toY,duration?:0.3}
 - read_selection: {type,label,x?,y?,doubleClick?}
 - wait_until_settled: {type,label,expectChange?:true,maxWaitMs?:12000}
 - type_text: {type,label,text,replaceExisting?,pressEnter?,pressTabAfter?,useUnicode?}
-- press_keys: {type,label,keys:["ctrl","f"],repeat?:1}
-- scroll: {type,label,x,y,direction:"down"|"up",amount?:5}
+- press_keys: {type,label,keys:["ctrl","f"],repeat?:1} (supporta tutte le scorciatoie Windows/Chrome/YouTube/Esplora File/e-Bridge: f, k, space, ctrl+l, alt+d, f1, f2, win+e, pagedown, home, end, f1..f12!)
+- key_sequence: {type,label,steps:[{keys?:["ctrl","l"],text?:string,repeat?:1,waitMs?:80}]} (TURBO: esegue una catena rapida di tasti e testi in UN SOLO passaggio senza round-trip AI! Es. Ctrl+L -> digita URL -> Invio, oppure F2 -> Down -> Invio in e-Bridge!)
+- scroll: {type,label,x,y,direction:"down"|"up"|"left"|"right",amount?:5} (passa SEMPRE x,y dentro il riquadro esatto da scorrere!)
 - manage_window: {type,label,windowAction:"focus"|"maximize"|"minimize"|"close"|"snap_left"|"snap_right",target,closeAll?:false} (snap_left/snap_right affiancano la finestra a META schermo — usali per confrontare AdE ed e-Bridge fianco a fianco!)
 - remember_location: {type,label,x,y,note?} (SALVA PERMANENTEMENTE su disco la posizione 0..1000 di un campo/pulsante appena trovato con successo, es. label:"pulsante salva fattura". La chiave dell'app viene rilevata automaticamente dalla finestra realmente in primo piano, non va indicata. La prossima volta che vedi "LIBRERIA POSIZIONI CONOSCIUTE" nel prompt con questo label, vacci DIRETTAMENTE invece di rifare vision da zero!)
 - open_app: {type,label,target} | wait: {type,label,waitMs:1000}
@@ -1129,7 +1168,7 @@ MAI status="done" finché esistono elementi pending/active in queueState o senza
       const userPrompt = `OBIETTIVO: ${goal}
 ${body.details ? `DETTAGLI: ${String(body.details).slice(0, 450)}\n` : ''}${body.userNote ? `NOTA UTENTE: ${String(body.userNote).slice(0, 350)}\n` : ''}STEP: ${stepNumber}/${maxSteps} (Stuck=${stuckCount}) | ${fgText}${cursorText}
 FINESTRE:\n${windowsText}
-${Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0 ? `CONTROLLI WIN32:\n${controlsText}\n` : ''}${hintsText ? `LIBRERIA POSIZIONI CONOSCIUTE (vacci diretto invece di rifare vision da zero!):\n${hintsText}\n` : ''}CODA:\n${queueText}
+${Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0 ? `CONTROLLI WIN32:\n${controlsText}\n` : ''}${hintsText ? `MEMORIA VISIVA & OPERATIVA APPRESA${learnedDisplayName ? ` PER "${learnedDisplayName}"` : ''} (più usi l'app più è precisa — usala subito verificando lo screenshot!):\n${hintsText}\n` : ''}CODA:\n${queueText}
 ${body.lastFileContent ? `DATI FILE/EXCEL LETTI NATIVAMENTE:\n${String(body.lastFileContent).slice(0, 2600)}\n` : ''}${body.lastReadBack ? `READ-BACK: "${String(body.lastReadBack).slice(0, 500)}"\n` : ''}SCRATCHPAD:\n${body.scratchpad ? String(body.scratchpad).slice(0, 1800) : '(Vuoto — Step 1: leggi file reali o confronta sorgente/destinazione, annota differenze e agisci subito!)'}
 STORICO:\n${historyText}
 ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 600) : 'Avvio.'}`;
@@ -1228,6 +1267,31 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
         progressSummary = `File completato — passo automaticamente al prossimo (${remainingQueueItems[0].name})`;
       }
 
+      const validKinds = new Set(['button', 'field', 'tab', 'menu', 'shortcut', 'workflow']);
+      const parsedInsights = Array.isArray(parsed.learnedInsights)
+        ? (parsed.learnedInsights as Array<Record<string, unknown>>)
+            .filter((ins) => ins && typeof ins === 'object' && typeof ins.label === 'string' && String(ins.label).trim().length >= 2)
+            .slice(0, 6)
+            .map((ins) => {
+              const kindStr = String(ins.kind || 'button');
+              const hasX = typeof ins.x === 'number' && Number.isFinite(ins.x) && ins.x >= 0 && ins.x <= 1000;
+              const hasY = typeof ins.y === 'number' && Number.isFinite(ins.y) && ins.y >= 0 && ins.y <= 1000;
+              return {
+                label: String(ins.label).trim().slice(0, 96),
+                kind: (validKinds.has(kindStr) ? kindStr : hasX && hasY ? 'button' : 'workflow') as
+                  | 'button'
+                  | 'field'
+                  | 'tab'
+                  | 'menu'
+                  | 'shortcut'
+                  | 'workflow',
+                ...(hasX ? { x: Math.round(ins.x as number) } : {}),
+                ...(hasY ? { y: Math.round(ins.y as number) } : {}),
+                note: String(ins.note || '').trim().slice(0, 180),
+              };
+            })
+        : [];
+
       return res.json({
         status,
         thought: String(parsed.thought || ''),
@@ -1235,6 +1299,7 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
         scratchpad: String(parsed.scratchpad || body.scratchpad || ''),
         queueState: parsedQueue,
         activeSkills: skillSelection.activeSkillIds,
+        learnedInsights: parsedInsights,
         finalAuditPassed: status === 'done' ? Boolean(parsed.finalAuditPassed) : false,
         userMessage: String(parsed.userMessage || ''),
         actions: clampedActions,
@@ -1285,6 +1350,7 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
         )
       );
       const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', `attachment; filename="Ponte_eBridge_Update_v${APP_VERSION}.zip"`);
       return res.send(buf);
