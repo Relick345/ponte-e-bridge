@@ -735,40 +735,53 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
     setContinuousMic((prev) => !prev);
   };
 
-  // Global Windows Ctrl+Space / F9 / ESC polling (65ms non-overlapping loop — instant PTT even from Remote Desktop / e-Bridge!)
+  // Global Windows Ctrl+Space / F9 / ESC detection — LONG-POLL, non setInterval! Chrome rallenta
+  // drasticamente i setInterval quando la finestra non e' in primo piano (es. mentre usi Chrome/e-Bridge),
+  // quindi Ctrl+Space smetteva di attivare il microfono appena si usciva dall'app. Un fetch "appeso" (il
+  // bridge risponde solo quando lo stato tasti cambia davvero, vedi /status lato Python) non viene
+  // rallentato allo stesso modo e richiama subito la prossima richiesta appena risponde: funziona anche
+  // a finestra non attiva, senza dover tenere cliccata l'app.
   useEffect(() => {
     if (!isScreenSharing || !bridgeStatus.connected) {
       remotePttWasHeldRef.current = false;
       return;
     }
     let cancelled = false;
-    let inFlight = false;
-    const poll = window.setInterval(async () => {
-      if (cancelled || inFlight) return;
-      inFlight = true;
-      try {
-        const st = await checkDesktopBridgeStatus(350, settings.pttShortcut);
-        if (cancelled || !st.connected) return;
-        if (st.escPressed) {
-          stopSessionRef.current();
-          return;
-        }
-        if (!continuousMic) {
-          if (st.pttHeld && !remotePttWasHeldRef.current) {
-            remotePttWasHeldRef.current = true;
-            startPtt(true);
-          } else if (!st.pttHeld && remotePttWasHeldRef.current) {
-            remotePttWasHeldRef.current = false;
-            stopPtt();
+    const loop = async () => {
+      while (!cancelled) {
+        try {
+          const st = await checkDesktopBridgeStatus(1500, settings.pttShortcut, {
+            waitSeconds: 1.1,
+            lastPtt: remotePttWasHeldRef.current,
+            lastEsc: false,
+          });
+          if (cancelled) break;
+          if (!st.connected) {
+            await new Promise((resolve) => window.setTimeout(resolve, 800));
+            continue;
           }
+          if (st.escPressed) {
+            stopSessionRef.current();
+            continue;
+          }
+          if (!continuousMic) {
+            if (st.pttHeld && !remotePttWasHeldRef.current) {
+              remotePttWasHeldRef.current = true;
+              startPtt(true);
+            } else if (!st.pttHeld && remotePttWasHeldRef.current) {
+              remotePttWasHeldRef.current = false;
+              stopPtt();
+            }
+          }
+        } catch {
+          if (cancelled) break;
+          await new Promise((resolve) => window.setTimeout(resolve, 800));
         }
-      } finally {
-        inFlight = false;
       }
-    }, 65);
+    };
+    loop();
     return () => {
       cancelled = true;
-      window.clearInterval(poll);
     };
   }, [isScreenSharing, bridgeStatus.connected, continuousMic, settings.pttShortcut, startPtt, stopPtt]);
 

@@ -3074,7 +3074,25 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                 _, _, w, h = api._get_primary_monitor_rect()
                 qs = urllib.parse.parse_qs(parsed.query)
                 shortcut = (qs.get("shortcut") or [api.cfg.get("ptt_shortcut", "Ctrl+Space")])[0]
+                # LONG-POLL (wait=secondi, lastPtt/lastEsc=stato gia' noto al client): il bridge resta
+                # "appeso" finche' lo stato tasti cambia davvero, invece di rispondere subito. Senza
+                # questo il browser doveva ripetere la richiesta con setInterval ogni ~65ms, e Chrome
+                # rallenta drasticamente i setInterval quando la finestra non e' in primo piano: risultato,
+                # Ctrl+Space smetteva di funzionare appena si passava a un'altra app (es. Chrome/e-Bridge).
+                # Il fetch del client invece non viene rallentato, quindi un singolo long-poll "sveglia"
+                # subito il browser anche a finestra non attiva.
+                try:
+                    wait_s = max(0.0, min(2.0, float((qs.get("wait") or ["0"])[0])))
+                except Exception:
+                    wait_s = 0.0
+                last_ptt = (qs.get("lastPtt") or ["0"])[0] == "1"
+                last_esc = (qs.get("lastEsc") or ["0"])[0] == "1"
                 hk = get_global_hotkey_state(shortcut)
+                if wait_s > 0:
+                    deadline = time.monotonic() + wait_s
+                    while hk["pttHeld"] == last_ptt and hk["escPressed"] == last_esc and time.monotonic() < deadline:
+                        time.sleep(0.015)
+                        hk = get_global_hotkey_state(shortcut)
                 self._send_json(
                     200,
                     {

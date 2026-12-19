@@ -341,12 +341,20 @@ async function locateElementWithHdVision(
 
 export async function checkDesktopBridgeStatus(
   timeoutMs = 1200,
-  shortcut?: string
+  shortcut?: string,
+  longPoll?: { waitSeconds: number; lastPtt: boolean; lastEsc: boolean }
 ): Promise<DesktopBridgeStatus> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const query = shortcut ? `?shortcut=${encodeURIComponent(shortcut)}` : '';
+    const params = new URLSearchParams();
+    if (shortcut) params.set('shortcut', shortcut);
+    if (longPoll) {
+      params.set('wait', String(longPoll.waitSeconds));
+      params.set('lastPtt', longPoll.lastPtt ? '1' : '0');
+      params.set('lastEsc', longPoll.lastEsc ? '1' : '0');
+    }
+    const query = params.toString() ? `?${params.toString()}` : '';
     const resp = await fetch(`${getDesktopBridgeBaseUrl()}/status${query}`, {
       method: 'GET',
       cache: 'no-store',
