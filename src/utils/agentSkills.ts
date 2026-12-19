@@ -51,6 +51,20 @@ export interface AgentSkillPlugin {
   prompt: string;
 }
 
+const SKILL_FOREGROUND_FIRST_PROTOCOL: AgentSkillPlugin = {
+  id: 'skill_foreground_first_protocol',
+  name: 'Protocollo Universale: Primo Piano Prima Di Tutto',
+  priority: 101,
+  alwaysOn: true,
+  match: () => true,
+  prompt: `[SKILL: PROTOCOLLO UNIVERSALE — STESSO SCHEMA PER QUALUNQUE COMPITO]
+Qualunque cosa ti venga chiesta, segui SEMPRE questo ordine fisso, poi riempilo con la libreria specifica dell'app (sotto) per il "come":
+1. PRIMO PIANO: l'app/finestra giusta per questo compito è già quella attiva e a fuoco nello screenshot? Se NO o se non sei sicuro (tante finestre/schede aperte, finestra sbagliata in primo piano), la TUA PRIMA AZIONE è manage_window(focus, target:"<nome app>") — MAI cliccare/scrivere/scorrere alla cieca sperando che il focus sia già giusto. Se è GIÀ in primo piano, salta questo passo.
+2. AZIONE SPECIFICA: ora fai l'azione per quel compito, usando la libreria [SKILL: ...] dell'app giusta qui sotto (es. browser, e-Bridge, AdE, Excel, Esplora File...).
+3. VERIFICA: controlla che sia successo davvero (screenshot dopo l'azione, o read_selection) prima di considerarlo fatto e passare oltre.
+Questo schema vale per OGNI step, non solo il primo del compito: ogni volta che cambi app/finestra/scheda a metà compito, rifai il passo 1 prima di agire su quella nuova app. Le librerie sotto ti dicono il dettaglio del "come", non cambiano mai quest'ordine.`,
+};
+
 const SKILL_COGNITIVE_ARCHITECT: AgentSkillPlugin = {
   id: 'skill_cognitive_architect',
   name: 'Cognitive Core',
@@ -364,6 +378,7 @@ const SKILL_SPREADSHEET_MASTER: AgentSkillPlugin = {
 };
 
 export const ENTERPRISE_SKILL_REGISTRY: AgentSkillPlugin[] = [
+  SKILL_FOREGROUND_FIRST_PROTOCOL,
   SKILL_COGNITIVE_ARCHITECT,
   SKILL_CONTINUOUS_LEARNING_MEMORY,
   SKILL_PRECISION_GROUNDING,
