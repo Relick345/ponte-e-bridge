@@ -907,7 +907,9 @@ async function executeSingleAgentAction(
     return {
       ok: tRes.ok,
       detail: tRes.ok
-        ? `Digitato "${String(action.text ?? '').slice(0, 36)}"`
+        ? tRes.focusLikelyMissed
+          ? `Digitato "${String(action.text ?? '').slice(0, 36)}" ma il focus non sembrava un campo di testo: il click precedente potrebbe aver mancato il bersaglio, verifica lo screenshot e riprova il click se serve!`
+          : `Digitato "${String(action.text ?? '').slice(0, 36)}"`
         : `Errore digitazione: ${tRes.error || ''}`,
     };
   }

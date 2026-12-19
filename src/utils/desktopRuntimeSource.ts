@@ -1334,6 +1334,26 @@ class DesktopBridgeApi:
         50000, 50002, 50003, 50004, 50005, 50007, 50011, 50013, 50015,
         50016, 50019, 50024, 50029, 50031,
     }
+    # Solo i controlli che accettano davvero testo digitato (Edit, ComboBox editabile).
+    # NON include Document: in Chrome/Edge la pagina intera puo' risultare "Document" quando
+    # nessun campo e' a fuoco, quindi trattarlo come sicuro farebbe comunque Ctrl+A sulla pagina.
+    _UIA_TEXT_INPUT_TYPE_IDS = {50003, 50004}
+
+    def _focused_control_type_id(self) -> int:
+        """ControlType UIA dell'elemento che ha ORA il focus (0 = sconosciuto/non disponibile, es. dentro
+        Remote Desktop dove UIA locale non vede il contenuto remoto). Serve per non premere Ctrl+A alla
+        cieca quando il click precedente non e' davvero atterrato su un campo di testo (es. bersaglio piccolo
+        mancato): in quel caso il focus resta sulla pagina/finestra e Ctrl+A selezionerebbe tutto."""
+        automation, _walker = self._ensure_uia()
+        if automation is None:
+            return 0
+        try:
+            elem = automation.GetFocusedElement()
+            if elem is None:
+                return 0
+            return int(elem.CurrentControlType or 0)
+        except Exception:
+            return 0
 
     def _ensure_uia(self):
         """Inizializza una sola volta (singleton di processo) il motore UI Automation via comtypes,
@@ -2251,7 +2271,12 @@ class DesktopBridgeApi:
 
                 # SICUREZZA GESTIONE ATTIVITA / ESPLORA FILE / IMPOSTAZIONI: MAI Ctrl+A alla cieca
                 # (selezionerebbe tutti i processi, tutti i file o tutte le voci della lista!).
-                if replace_existing and not is_list_heavy_app:
+                # SICUREZZA GENERALE: se il click precedente ha mancato il campo (bersaglio piccolo) il
+                # focus resta sulla pagina/finestra: verifica con UIA che il focus sia davvero un campo
+                # di testo prima di selezionare tutto, altrimenti rischi di selezionare l'intera pagina.
+                focus_type = self._focused_control_type_id()
+                focus_is_safe = focus_type == 0 or focus_type in self._UIA_TEXT_INPUT_TYPE_IDS
+                if replace_existing and not is_list_heavy_app and focus_is_safe:
                     pyautogui.hotkey("ctrl", "a")
                     time.sleep(prof["key_gap"])
                     pyautogui.press("backspace")
@@ -2270,7 +2295,12 @@ class DesktopBridgeApi:
                     pyautogui.press("enter")
                 elif press_tab_after:
                     pyautogui.press("tab")
-                return {"ok": True, "excelSafe": False, "usedUnicode": should_unicode}
+                return {
+                    "ok": True,
+                    "excelSafe": False,
+                    "usedUnicode": should_unicode,
+                    "focusLikelyMissed": bool(replace_existing and not is_list_heavy_app and not focus_is_safe),
+                }
             except pyautogui.FailSafeException:
                 self.stop_blue_border()
                 return {"ok": False, "error": "Arresto d'emergenza attivo."}
