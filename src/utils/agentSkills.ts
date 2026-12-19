@@ -343,7 +343,7 @@ const SKILL_FILE_OPS_AND_COMPARE: AgentSkillPlugin = {
 const SKILL_SPREADSHEET_MASTER: AgentSkillPlugin = {
   id: 'skill_spreadsheet_master',
   name: 'Spreadsheet Master (Excel/Sheets)',
-  priority: 83,
+  priority: 97,
   match: (h, ctx) =>
     Boolean(ctx.foregroundWindow?.isExcel || ctx.foregroundWindow?.isDesktopExcel) ||
     /(excel|foglio|cella|celle|tabella|calc|sheets|book |colonna|riga|csv|xlsx)/i.test(h),

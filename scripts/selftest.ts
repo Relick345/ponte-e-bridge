@@ -178,7 +178,7 @@ const skillSelectionExcel = selectActiveSkillPlugins({ goal: 'Confronta la fattu
 check('Skill Excel attivata per un obiettivo su Excel Desktop', skillSelectionExcel.activeSkillIds.includes('skill_spreadsheet_master'));
 
 const skillSelectionRdp = selectActiveSkillPlugins({ goal: 'Inserisci i dati in Buffetti e-Bridge via Remote Desktop' });
-check('Skill e-Bridge/RDP attivata per un obiettivo su Remote Desktop', skillSelectionRdp.activeSkillIds.includes('skill_erp_ebridge_rdp'));
+check('Skill e-Bridge/RDP attivata per un obiettivo su Remote Desktop', skillSelectionRdp.activeSkillIds.includes('skill_buffetti_ebridge_contabilita'));
 check('Il prompt composto non contiene mai un rifiuto pre-scritto', !skillSelectionRdp.promptBlock.toLowerCase().includes('non posso'));
 
 // ---------------------------------------------------------------------------------------
