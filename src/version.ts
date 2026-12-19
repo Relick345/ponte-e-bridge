@@ -1,7 +1,7 @@
-export const APP_VERSION = '2.5.8';
+export const APP_VERSION = '2.5.9';
 export const APP_RELEASE_DATE = '2026-12-19';
 export const APP_RELEASE_NOTES =
-  'Nuovo motore autonomo Full HD Dual-Brain: legge e modifica senza mai rifiutarsi fogli Excel, sessioni Remote Desktop e file contabili molto grandi (con inserimento sicuro per cella Excel e digitazione hardware Unicode di riserva su RDP). Tutte e 3 le modalità (Sicura 100%, Normale, Veloce) calibrate e selezionabili al volo, più memoria automatica con Pausa e Riprendi.';
+  'Risolto errore bloccante del motore autonomo AI, aggiunto auto-abbassamento automatico di Ponte e-Bridge dietro Excel/Remote Desktop prima di ogni clic (zero clic a vuoto!), playbook dedicato per Excel Online nel browser (Brave/Chrome/Edge) e Excel Desktop con digitazione Unicode pulita, e modalità Veloce fino a 10 celle in un solo passaggio con verifica finale Full HD.';
 
 /**
  * Compares two semantic version strings (e.g. "2.5.0" vs "2.4.0").

@@ -292,6 +292,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         ).catch(() => {});
       }
 
+      let lastCapturedFrame = '';
       try {
         const res = await runAutonomousDesktopLoop(
           checkpoint,
@@ -307,16 +308,20 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
             onActionLog: appendActionLog,
             onTargetLocated: (t) => showTargetMarker({ x: t.x, y: t.y, label: t.label }),
             onFrame: (afterDataUrl) => {
+              lastCapturedFrame = afterDataUrl;
               setNativeFrameUrl(afterDataUrl);
               setLastFrameUrl(afterDataUrl);
-              const rawB64 = afterDataUrl.includes(',') ? afterDataUrl.split(',')[1] : afterDataUrl;
-              if (rawB64) {
-                sendVideoFrameRef.current(rawB64, true);
-              }
             },
           },
           userNote
         );
+
+        if (lastCapturedFrame) {
+          const rawB64 = lastCapturedFrame.includes(',') ? lastCapturedFrame.split(',')[1] : lastCapturedFrame;
+          if (rawB64) {
+            sendVideoFrameRef.current(rawB64, true);
+          }
+        }
 
         if (res.status === 'completed') {
           setPhase('completed');
@@ -696,8 +701,9 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         liveAgent.sendVideoFrame(firstFrame);
         if (frameTimerRef.current) window.clearInterval(frameTimerRef.current);
         frameTimerRef.current = window.setInterval(async () => {
+          if (autonomousRunningRef.current) return;
           const shot = await fetchDesktopScreenshot(false, 900);
-          if (shot) {
+          if (shot && !autonomousRunningRef.current) {
             setNativeFrameUrl(shot);
             liveAgent.sendVideoFrame(shot);
           }
@@ -762,6 +768,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
 
       if (frameTimerRef.current) window.clearInterval(frameTimerRef.current);
       frameTimerRef.current = window.setInterval(() => {
+        if (autonomousRunningRef.current) return;
         const frame = captureCurrentVideoFrame(768, 0.62);
         if (frame) {
           liveAgent.sendVideoFrame(frame);

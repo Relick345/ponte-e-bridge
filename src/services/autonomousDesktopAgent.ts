@@ -380,6 +380,10 @@ export async function runAutonomousDesktopLoop(
 
   commit({ status: 'running', progressSummary: cp.progressSummary || 'Analisi schermo Full HD...' });
 
+  // Abbassa Ponte e-Bridge dietro Excel / Remote Desktop (senza ridurre a icona WebView2!)
+  // così i click e la digitazione colpiscono SEMPRE le finestre di lavoro reali!
+  await postBridgeAction('/windows/lower-self', {}, 1500).catch(() => {});
+
   const timings = getSpeedTimings(cp.speedMode);
 
   while (cp.stepCount < cp.maxSteps) {
@@ -458,7 +462,7 @@ export async function runAutonomousDesktopLoop(
     let plan: AgentStepApiResponse | null = null;
     try {
       const controller = new AbortController();
-      const timeoutMs = cp.speedMode === 'safe' ? 35000 : cp.speedMode === 'normal' ? 28000 : 22000;
+      const timeoutMs = cp.speedMode === 'safe' ? 55000 : cp.speedMode === 'normal' ? 40000 : 28000;
       const timer = window.setTimeout(() => controller.abort(), timeoutMs);
       try {
         const resp = await fetch(resolveApiUrl('/api/agent-step'), {
@@ -486,30 +490,48 @@ export async function runAutonomousDesktopLoop(
         if (resp.ok) {
           plan = (await resp.json()) as AgentStepApiResponse;
         } else {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          cp.lastStepFeedback = `Errore server pianificatore (${resp.status}): ${errJson.error || 'temporaneo'}`;
+          const rawBody = await resp.text().catch(() => '');
+          let errMsg = `HTTP ${resp.status}`;
+          try {
+            const errJson = JSON.parse(rawBody) as { error?: string };
+            if (errJson?.error) errMsg = `${resp.status}: ${errJson.error}`;
+          } catch {
+            if (rawBody.trim()) errMsg = `${resp.status}: ${rawBody.trim().slice(0, 140)}`;
+          }
+          cp.lastStepFeedback = `Errore server pianificatore (${errMsg})`;
+          callbacks.onActionLog({
+            ok: false,
+            toolName: 'agent_step',
+            label: `Tentativo ${consecutiveFailures + 1}/3 — ${cp.lastStepFeedback}`,
+          });
         }
       } finally {
         window.clearTimeout(timer);
       }
     } catch (err: unknown) {
-      cp.lastStepFeedback = `Timeout/rete pianificatore: ${err instanceof Error ? err.message : 'errore'}`;
+      cp.lastStepFeedback = `Timeout/rete pianificatore: ${err instanceof Error ? err.message : 'errore di rete'}`;
+      callbacks.onActionLog({
+        ok: false,
+        toolName: 'agent_step',
+        label: `Tentativo ${consecutiveFailures + 1}/3 — ${cp.lastStepFeedback}`,
+      });
     }
 
     if (!plan) {
       consecutiveFailures++;
       if (consecutiveFailures >= 3) {
-        commit({ status: 'paused', pauseReason: cp.lastStepFeedback || 'Errore di rete AI.' });
+        const reasonText = cp.lastStepFeedback || 'Errore di connessione al server AI.';
+        commit({ status: 'paused', pauseReason: reasonText, progressSummary: reasonText });
         return {
           ok: false,
           status: 'paused',
           stepsExecuted: stepsInThisBurst,
-          summary: cp.lastStepFeedback,
-          userMessage: 'Connessione AI interrotta temporaneamente, ma ho salvato il punto: dimmi "riprendi" tra un attimo.',
+          summary: reasonText,
+          userMessage: `Mi sono fermato perché il server AI ha risposto con un errore (${reasonText.slice(0, 110)}). Riprova tra un attimo o verifica che l'app sia pubblicata e aggiornata.`,
           checkpoint: { ...cp },
         };
       }
-      await sleep(700);
+      await sleep(750);
       continue;
     }
 

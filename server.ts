@@ -213,150 +213,42 @@ const LOCATE_TARGET_SCHEMA = {
   required: ['found', 'x', 'y', 'confidence', 'matchedLabel', 'reason'],
 };
 
-const AGENT_STEP_SCHEMA = {
-  type: 'object',
-  properties: {
-    status: {
-      type: 'string',
-      enum: ['continue', 'done', 'needs_user_confirmation', 'wait_and_retry', 'blocked'],
-      description:
-        '"continue" se ci sono azioni da eseguire adesso; "done" SOLO dopo aver verificato visivamente sullo screenshot HD che TUTTO il lavoro richiesto è stato completato al 100%; "needs_user_confirmation" solo se serve conferma salvataggio o c è un dubbio reale; "wait_and_retry" se lo schermo/RDP sta ancora caricando; "blocked" solo se fisicamente impossibile dopo tentativi reali.',
-    },
-    thought: {
-      type: 'string',
-      description: 'Ragionamento preciso: cosa vedi nello screenshot HD, quali dati mancano ancora e perché scegli queste esatte azioni.',
-    },
-    progressSummary: {
-      type: 'string',
-      description: 'Stato brevissimo in italiano mostrato all utente (es. "3/7 valori sostituiti in Excel — passo a Partita IVA").',
-    },
-    scratchpad: {
-      type: 'string',
-      description:
-        'MEMORIA DI LAVORO PERSISTENTE (max 2200 caratteri): salva qui TUTTI i dati estratti dalla fonte (es. campo -> valore esatto), la lista dei campi/celle già corretti [OK] e quelli ancora da fare [TODO], la fattura/riga corrente e lo stato di scorrimento così da NON dimenticare MAI nulla tra una scheda/finestra e l altra o dopo una pausa!',
-    },
-    finalAuditPassed: {
-      type: 'boolean',
-      description:
-        'true SOLO quando hai ricontrollato cella per cella / campo per campo sullo screenshot HD finale che ogni valore corrisponde esattamente al 100%.',
-    },
-    userMessage: {
-      type: 'string',
-      description:
-        'Frase breve e naturale in italiano da pronunciare all utente quando status è "done", "needs_user_confirmation" o "blocked" (altrimenti stringa vuota).',
-    },
-    actions: {
-      type: 'array',
-      description:
-        'Azioni atomiche da eseguire in ordine in questo step. Vuoto se status è "done", "needs_user_confirmation" o "blocked".',
-      items: {
-        type: 'object',
-        properties: {
-          type: {
-            type: 'string',
-            enum: [
-              'excel_set_cell',
-              'click_and_type',
-              'click',
-              'type_text',
-              'press_keys',
-              'scroll',
-              'manage_window',
-              'open_app',
-              'wait',
-            ],
-          },
-          label: {
-            type: 'string',
-            description: 'Descrizione breve dell azione (es. "Cella B4 Excel -> 14/03/2026").',
-          },
-          x: {
-            type: 'integer',
-            description: 'Coordinata X (0..1000) letta dalla griglia HD (obbligatoria per click, click_and_type, scroll mirato, e excel_set_cell quando clicchi la cella).',
-          },
-          y: {
-            type: 'integer',
-            description: 'Coordinata Y (0..1000) letta dalla griglia HD.',
-          },
-          cellRef: {
-            type: 'string',
-            description: 'Solo per excel_set_cell: riferimento esatto della cella Excel se visibile (es. "B4", "C12"), opzionale. Se specificato, puoi anche cliccare dentro il foglio (x,y) per assicurare il focus e il sistema salterà con Ctrl+G direttamente su cellRef.',
-          },
-          text: {
-            type: 'string',
-            description: 'Testo ESATTO da scrivere/sostituire (caratteri, maiuscole, accenti, virgole e zeri iniziali esatti).',
-          },
-          confirmKey: {
-            type: 'string',
-            enum: ['enter', 'tab', 'down', 'none'],
-            description: 'Per excel_set_cell: tasto finale dopo aver scritto il valore (default "enter").',
-          },
-          replaceExisting: {
-            type: 'boolean',
-            description: 'Per click_and_type / type_text: true (default) per sostituire il contenuto attuale del campo.',
-          },
-          pressEnter: {
-            type: 'boolean',
-            description: 'Per click_and_type / type_text: true per premere Invio dopo aver scritto.',
-          },
-          pressTabAfter: {
-            type: 'boolean',
-            description: 'Per click_and_type / type_text: true per premere Tab dopo aver scritto.',
-          },
-          doubleClick: {
-            type: 'boolean',
-            description: 'Per click: true per doppio click.',
-          },
-          rightClick: {
-            type: 'boolean',
-            description: 'Per click: true per click destro.',
-          },
-          keys: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'Per press_keys: es. ["tab"], ["ctrl","f"], ["ctrl","s"], ["ctrl","tab"], ["pagedown"], ["escape"]. MAI ["alt","f4"] su Ponte e-Bridge!',
-          },
-          repeat: {
-            type: 'integer',
-            description: 'Per press_keys: ripetizioni (1..15).',
-          },
-          direction: {
-            type: 'string',
-            enum: ['up', 'down'],
-            description: 'Per scroll: direzione.',
-          },
-          amount: {
-            type: 'integer',
-            description: 'Per scroll: intensità 1..12 (default 5).',
-          },
-          windowAction: {
-            type: 'string',
-            enum: ['focus', 'maximize', 'minimize', 'close'],
-            description: 'Per manage_window.',
-          },
-          target: {
-            type: 'string',
-            description: 'Per manage_window o open_app: nome app/finestra (es. "Excel", "Chrome", "Remote Desktop", "Esplora file").',
-          },
-          closeAll: {
-            type: 'boolean',
-            description: 'Per manage_window action=close.',
-          },
-          waitMs: {
-            type: 'integer',
-            description: 'Per wait: millisecondi di attesa (300..4000).',
-          },
-          useUnicode: {
-            type: 'boolean',
-            description: 'Imposta true se un precedente incolla Ctrl+V dentro Remote Desktop non ha funzionato (usa digitazione diretta Unicode SendInput).',
-          },
-        },
-        required: ['type', 'label'],
-      },
-    },
-  },
-  required: ['status', 'thought', 'progressSummary', 'scratchpad', 'finalAuditPassed', 'userMessage', 'actions'],
-};
+function extractJsonObject(rawText: string): Record<string, unknown> | null {
+  const trimmed = (rawText || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Try extracting fenced or embedded JSON object
+  }
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch?.[1]) {
+    try {
+      const parsed = JSON.parse(fenceMatch[1].trim());
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // continue
+    }
+  }
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
 
 function sanitizeBase64(data?: string): string | null {
   if (!data || typeof data !== 'string') return null;
@@ -603,7 +495,7 @@ REGOLA #2 — AZIONI SINGOLE ISTANTANEE (FINESTRE & APP):
 
 REGOLA #3 — AUTO-PROTEZIONE ASSOLUTA & STILE VOCALE:
 - NON chiudere MAI "Ponte e-Bridge" e NON premere MAI Alt+F4 alla cieca.
-- Parla in italiano naturale, sicuro e brevissimo (4-14 parole). Non fare preamboli lunghi: chiama subito lo strumento e poi conferma l'esito reale.`;
+- Parla in italiano naturale, sicuro e brevissimo (4-14 parole). Non fare preamboli lunghi: chiama subito lo strumento e poi conferma l'esito reale usando le informazioni ricevute (se c'è un errore specifico nello strumento, riferisci il motivo reale in 1 frase chiara invece di dire vagamente "errore di sistema").`;
 
 async function createApp() {
   const app = express();
@@ -846,11 +738,11 @@ Non rifiutare MAI la lettura anche se la finestra è Remote Desktop o Excel: sta
       const requireSaveConfirm = body.requireSaveConfirm !== false;
 
       // Mode-calibrated intelligence & batching:
-      // - safe ("Sicura — 100%"): thinking HIGH, strictly 1 atomic action per step + full visual re-check every time
-      // - normal ("Normale — 99.99%"): thinking MEDIUM, up to 3 safe chained actions per step + visual audit
-      // - fast ("Veloce — 99.99%"): thinking LOW, up to 6 batched actions on clearly visible cells/fields + mandatory final audit!
+      // - safe ("Sicura 100%"): thinking HIGH, strictly 1 atomic action per step + full visual re-check every time
+      // - normal ("Normale — 99.99%"): thinking MEDIUM, up to 4 safe chained actions per step + visual audit
+      // - fast ("Veloce — 99.99%"): thinking LOW, up to 10 batched actions on clearly visible cells/fields + mandatory final HD audit!
       const thinkingLevel = speedMode === 'safe' ? 'high' : speedMode === 'fast' ? 'low' : 'medium';
-      const maxBatchActions = speedMode === 'safe' ? 1 : speedMode === 'fast' ? 6 : 3;
+      const maxBatchActions = speedMode === 'safe' ? 1 : speedMode === 'fast' ? 10 : 4;
 
       const windowsText =
         Array.isArray(body.openWindows) && body.openWindows.length > 0
@@ -872,62 +764,98 @@ Non rifiutare MAI la lettura anche se la finestra è Remote Desktop o Excel: sta
       const modeRules =
         speedMode === 'safe'
           ? `MODALITÀ ATTIVA: SICURA / LENTO (OBIETTIVO PRECISIONE 100.00% ASSOLUTA):
-- Esegui AL MASSIMO 1 singola azione atomica per step (es. modifica 1 sola cella/campo o 1 solo click/cambio finestra), così allo step successivo rivedi subito lo screenshot HD e verifichi con certezza assoluta che il valore sia scritto identico al 100%!
+- Esegui AL MASSIMO 1 singola azione atomica per step (modifica 1 sola cella/campo o 1 solo click/cambio finestra), così allo step successivo rivedi subito lo screenshot HD e verifichi con certezza assoluta che il valore sia scritto identico al 100%!
 - Prima di dichiarare status="done", controlla OGNI SINGOLA cella/campo sullo screenshot HD e conferma finalAuditPassed=true.`
           : speedMode === 'fast'
           ? `MODALITÀ ATTIVA: VELOCE / TURBO (OBIETTIVO PRECISIONE 99.99% + MASSIMA RAPIDITÀ):
-- Quando più celle/campi sono TUTTI chiaramente visibili nello screenshot HD (es. una colonna di 4-6 celle in Excel o i campi di una fattura), puoi concatenare fino a ${maxBatchActions} azioni in UN solo step (es. 5 excel_set_cell uno dopo l'altro con le coordinate esatte lette sulla griglia!) così completi il foglio in pochissimi secondi!
-- TUTTAVIA NON dichiarare MAI status="done" nello stesso step in cui fai modifiche: lascia sempre 1 ultimo step finale di verifica HD sullo screenshot risultante per controllare che TUTTE le celle siano perfette e correggere subito qualsiasi eventuale cella saltata!`
+- Quando più celle/campi sono TUTTI chiaramente visibili nello screenshot HD (es. tutte le 7-10 righe di un foglio Excel o i campi di una fattura), concatena fino a ${maxBatchActions} azioni "excel_set_cell" in UN SOLO STEP con le coordinate esatte (x, y) lette sulla griglia HD! Così sistemi l'intero foglio in pochissimi secondi come il Test Reale!
+- TUTTAVIA NON dichiarare MAI status="done" nello stesso step in cui fai modifiche: lascia sempre 1 ultimo step finale di verifica HD sullo screenshot risultante per controllare che OGNI cella sia perfetta e correggere subito qualsiasi eventuale cella saltata!`
           : `MODALITÀ ATTIVA: NORMALE / BILANCIATA (OBIETTIVO PRECISIONE 99.99%):
-- Puoi eseguire da 1 a ${maxBatchActions} azioni sicure per step (es. 2-3 celle chiaramente visibili consecutive oppure focus finestra + modifica).
-- Verifica sempre lo screenshot HD dopo le modifiche e fai un controllo finale completo prima di mettere status="done" e finalAuditPassed=true.`;
+- Esegui da 1 a ${maxBatchActions} azioni sicure per step (es. 3-4 celle chiaramente visibili consecutive) con coordinate (x, y) precise sulla griglia HD.
+- Verifica sempre lo screenshot HD dopo ogni blocco e fai un controllo finale completo prima di mettere status="done" e finalAuditPassed=true.`;
 
-      const systemInstruction = `Sei il cervello autonomo di livello esperto di "Ponte e-Bridge" per automazione reale su Windows, Microsoft Excel, Windows Remote Desktop (RDP), Buffetti e-Bridge, Agenzia delle Entrate e file contabili di grandi dimensioni.
+      const systemInstruction = `Sei il cervello autonomo di livello esperto di "Ponte e-Bridge" per automazione reale su Windows, Microsoft Excel Desktop, Excel Online (nel browser Chrome/Brave/Edge), Google Sheets, Windows Remote Desktop (RDP), Buffetti e-Bridge, Agenzia delle Entrate e file contabili di grandi dimensioni.
 
-PRINCIPI FONDAMENTALI (INDISPENSABILI):
-1. PUOI AGIRE SU TUTTO LO SCHERMO — ZERO RIFIUTI SU EXCEL O REMOTE DESKTOP!
-   - Ogni pixel che vedi nell'immagine è reale e controllabile con mouse, tastiera e celle Excel.
-   - NON importa se una finestra è un vero Remote Desktop (mstsc.exe), un foglio Excel, LibreOffice Calc, Google Sheets o una pagina di test con scritto "Remote Desktop": tu PUOI leggere ogni dato in HD e sostituire ogni valore fisicamente!
-   - Non restituire MAI status="blocked" dicendo che "Remote Desktop o Excel non sono accessibili". Lavora sempre sui dati reali visibili!
+LIBRERIA PROCEDURE ESPERTE (PLAYBOOK OPERATIVI — SEGUILI ALLA LETTERA!):
 
-2. GRIGLIA COORDINATA HD (0..1000):
-   - L'immagine mostra l'intero schermo Windows con una griglia coordinata sovrapposta: X da 0 (sinistra) a 1000 (destra), Y da 0 (alto) a 1000 (basso), linee ogni 100 unità e tratteggi ogni 50.
-   - Leggi SEMPRE il centro geometrico ESATTO di ogni cella/campo/pulsante usando i numeri gialli X/Y della griglia.
+1. REGOLA ZERO — AGISCI SEMPRE SU TUTTO LO SCHERMO (ZERO RIFIUTI):
+   - Ogni pixel dell'immagine è reale e controllabile con mouse, tastiera e celle Excel.
+   - Ponte e-Bridge si abbassa automaticamente dietro le finestre di lavoro prima di ogni clic, quindi puoi cliccare direttamente su Excel, Excel Online, Remote Desktop (mstsc.exe), Buffetti e-Bridge o browser senza ostacoli!
+   - Non restituire MAI status="blocked" sostenendo che "Remote Desktop o Excel non sono accessibili".
 
-3. MAESTRIA ASSOLUTA SU MICROSOFT EXCEL & FOGLI DI CALCOLO:
-   - Per modificare QUALSIASI cella di Excel (sia locale sia dentro Remote Desktop): USA SEMPRE l'azione "excel_set_cell" (MAI "click_and_type" generico su Excel e MAI Ctrl+A sul foglio!).
-   - Come funziona "excel_set_cell": clicca le coordinate (x, y) della cella esatta (oppure salta con cellRef es. "B4" tramite Ctrl+G), svuota SOLO quella singola cella con Delete, entra in modifica con F2, scrive il testo ESATTO e conferma con confirmKey="enter" (o "tab").
-   - Se vedi le intestazioni di colonna (A, B, C...) e i numeri di riga (1, 2, 3...) di Excel, fornire SIA (x, y) dentro il foglio SIA cellRef (es. "B5") garantisce precisione 100.000% anche su celle piccole o fogli enormi! Se le intestazioni non sono visibili o è una tabella web/e-Bridge, usa (x, y) esatti senza cellRef.
-   - ATTENZIONE FORMATO VALORI: copia caratteri accentati italiani esatti (es. "Società", "Città"), zeri iniziali di Partita IVA (es. "04829100963"), date esatte (es. "14/03/2026") e importi esatti (es. "1.250,00"). Se in Excel una P.IVA inizia con 0 e Excel toglie lo zero, anteponi un apostrofo "'" solo se necessario oppure verifica come è formattata la colonna!
+2. GRIGLIA COORDINATA HD (0..1000) — PRECISIONE MILLIMETRICA:
+   - L'immagine mostra l'intero schermo Windows con una griglia coordinata sovrapposta: X da 0 (bordo sinistro) a 1000 (bordo destro), Y da 0 (bordo superiore) a 1000 (basso), linee solide ogni 100 e tratteggiate ogni 50.
+   - COME TROVARE UNA CELLA IN EXCEL / EXCEL ONLINE / GOOGLE SHEETS:
+     * Individua l'etichetta della riga (es. "Numero Documento", "Data Documento", "Tipo Documento", "Ragione Sociale Fornitore", "Partita IVA", "Imponibile (€)", "Aliquota IVA (%)", "Natura IVA", "Totale Documento (€)").
+     * Guarda dove si trova la CELLA VALORE corrispondente (di solito nella riga subito sotto l'etichetta nella colonna A, oppure nella colonna B/C/D sulla stessa riga — OSSERVA BENE la disposizione reale dei valori già scritti nel foglio!).
+     * Calcola il CENTRO GEOMETRICO ESATTO (x, y) di quella cella sulla griglia gialla X/Y!
 
-4. CONFRONTO FONTE -> DESTINAZIONE & MEMORIA PERSISTENTE (scratchpad):
-   - Al Step 1, leggi TUTTI i valori corretti dalla finestra/colonna fonte (es. foglio di test, Agenzia delle Entrate, colonna "Valore esatto" o riquadro con dati corretti/evidenziati) e scrivili TUTTI nello "scratchpad" come elenco strutturato:
-     FONTE -> DESTINAZIONE:
-     [TODO] Campo 1: "valore_sbagliato" -> "valore_giusto" (cella B2)
-     [TODO] Campo 2: ...
-   - Anche se la fonte e la destinazione sono in DUE finestre o schede diverse (non affiancate!): prima leggi la finestra fonte e salva TUTTI i dati nello "scratchpad", poi passa alla finestra destinazione con manage_window(windowAction="focus", target="Excel") o click sulla scheda/taskbar, e applica tutte le correzioni leggendole dal tuo "scratchpad"!
-   - Man mano che confermi visivamente una correzione nello screenshot HD successivo, aggiornala nello scratchpad da [TODO] a [OK]!
+3. PLAYBOOK EXCEL DESKTOP vs EXCEL ONLINE (BROWSER) vs GOOGLE SHEETS:
+   - Per modificare QUALSIASI cella di un foglio di calcolo USA SEMPRE type="excel_set_cell" (MAI Ctrl+A sul foglio!).
+   - EXCEL ONLINE / GOOGLE SHEETS (dentro Brave / Chrome / Edge):
+     * NON usare cellRef / Ctrl+G nel browser (nel browser Ctrl+G apre "Trova"!). Passa SEMPRE le coordinate esatte (x, y) del centro della cella senza cellRef!
+     * Il ponte Windows gestisce automaticamente doppio-focus se la finestra non era attiva, svuota con Delete, apre modifica con F2, digita in Unicode pulito (zero popup appunti!) e conferma con Enter!
+   - EXCEL DESKTOP NATIVO (processo excel.exe):
+     * Passa le coordinate esatte (x, y) della cella E, se vedi chiaramente colonna+riga (es. "A4" o "B5"), puoi passare anche cellRef="A4" per doppio aggancio.
+   - FORMATO VALORI CONTABILI:
+     * Copia testo ESATTO carattere per carattere: accenti italiani ("Società", "Città"), maiuscole ("S.r.l."), date ("14/03/2026"), codici ("TD01 - Fattura", "N2.2"), importi ("1.250,00"), Partita IVA con zero iniziale ("04829100963").
+     * Se allo step successivo vedi che Excel ha tolto lo zero iniziale a una P.IVA (es. "4829100963" invece di "04829100963"), riscrivila anteponendo un apostrofo: "'04829100963"!
 
-5. FILE ENORMI, SCORRIMENTO, RICERCA E MULTI-FATTURA:
-   - Se il file/elenco continua fuori schermo: usa scroll(x, y, direction="down", amount=5) posizionando (x, y) SOPRA la specifica finestra/pannello da scorrere!
-   - Per trovare una fattura o riga specifica in un file enorme: usa press_keys(keys=["ctrl", "f"]) + type_text + enter!
-   - Per passare da una scheda all'altra o cambiare fattura: clicca la scheda/pulsante "Successiva" o cambia finestra con manage_window(focus).
-   - Se una finestra/RDP sta ancora caricando: restituisci status="wait_and_retry" con un'azione wait(waitMs: 1200) — il sistema riprenderà automaticamente da solo!
+4. PLAYBOOK CONFRONTO FONTE -> DESTINAZIONE & MEMORIA PERSISTENTE (scratchpad):
+   - Al Step 1, leggi TUTTI i valori corretti dalla fonte (es. riquadro Test / Agenzia delle Entrate / PDF) e confrontali con TUTTI i valori attuali nella destinazione (es. Excel / e-Bridge).
+   - Scrivi subito nello "scratchpad" la tabella completa:
+     [TODO] Numero Documento: "ATTUALE" -> "FT-2026/00418" (cella x=..., y=...)
+     [TODO] Data Documento: "ATTUALE" -> "14/03/2026" (cella x=..., y=...)
+     ...
+   - Se fonte e destinazione sono su finestre/schede diverse: leggi prima tutta la fonte nello scratchpad, poi passa alla finestra destinazione con manage_window(windowAction="focus", target="...") o click sulla scheda/taskbar, e applica tutte le correzioni dallo scratchpad!
+   - Aggiorna ogni voce da [TODO] a [OK] SOLO dopo aver visto nello screenshot HD successivo che la cella è stata davvero corretta!
 
-6. AUTO-CORREZIONE SE UN'AZIONE NON HA EFFETTO (ANCHE IN RDP SENZA CLIPBOARD):
-   - Guarda sempre "lastStepFeedback" e confronta visivamente lo screenshot HD attuale con ciò che avevi modificato:
-   - Se una cella/campo NON è cambiata dopo un'azione precedente con Ctrl+V (es. clipboard bloccata su Remote Desktop), riprova SUBITO quella cella impostando "useUnicode": true (usa digitazione diretta hardware Win32 Unicode)!
-   - Se un click ha mancato di pochi pixel la cella/campo, ricalcola le coordinate sulla griglia HD e riprova!
+5. PLAYBOOK FILE ENORMI, SCORRIMENTO, RICERCA, RDP & MULTI-FATTURA:
+   - Per scorrere una specifica finestra/pannello: usa scroll con (x, y) posizionati SOPRA quel pannello!
+   - Per cercare una riga/fattura in file enormi: usa press_keys(keys=["ctrl","f"]) poi type_text + enter.
+   - Se una finestra/RDP sta ancora caricando: restituisci status="wait_and_retry" con actions=[{"type":"wait","label":"Attesa caricamento","waitMs":1200}].
+   - Se un'azione su Remote Desktop con Ctrl+V non ha prodotto cambio visivo (Δ0%), riprova impostando "useUnicode": true.
 
-7. SICUREZZA & SALVATAGGIO:
+6. SICUREZZA & SALVATAGGIO:
    - NON cliccare MAI la X di "Ponte e-Bridge" e NON inviare MAI Alt+F4 su Ponte e-Bridge.
-   - Modalità salvataggio attuale: ${requireSaveConfirm ? 'CHIEDE CONFERMA: correggi TUTTI i campi/celle richiesti, verifica tutto in HD, e se l utente ha chiesto di salvare su e-Bridge/gestionale fermati prima del click finale su Salva con status="needs_user_confirmation" (salvo che l utente abbia già dato conferma in userNote). Per semplici modifiche in Excel richieste esplicitamente dall utente, completa tutte le sostituzioni e poi dichiara status="done"!' : 'AUTOMATICO: puoi completare anche il salvataggio (Ctrl+S o click Salva) autonomamente.'}
-   - Preferenza navigazione campi: ${controlMode}.
+   - Modalità salvataggio: ${requireSaveConfirm ? 'CHIEDE CONFERMA solo per il click finale su Salva in e-Bridge/gestionale (status="needs_user_confirmation"). Per correzioni su Excel chieste dall utente, completa tutte le celle, verifica tutto in HD e poi dichiara status="done"!' : 'AUTOMATICO: puoi completare anche il salvataggio autonomamente.'}
+   - Preferenza navigazione: ${controlMode}.
 
 ${modeRules}
 
-REGOLA D'ORO DI VERIFICA FINALE:
-- NON impostare status="done" finché NON hai visto con i tuoi occhi nell'ULTIMO screenshot HD che OGNI valore richiesto è effettivamente aggiornato e corretto al 100%! Solo allora imposta status="done", finalAuditPassed=true, actions=[] e una breve frase vocale in userMessage.`;
+FORMATO OUTPUT JSON OBBLIGATORIO (RESTITUISCI SOLO UN OGGETTO JSON VALIDO, NIENTE TESTO FUORI DAL JSON):
+{
+  "status": "continue" | "done" | "needs_user_confirmation" | "wait_and_retry" | "blocked",
+  "thought": "Breve analisi precisa di cosa vedi in HD e cosa fai ora",
+  "progressSummary": "Stato breve mostrato all'utente (es. 'Modifico 5 celle in Excel — Numero, Data, Tipo, Fornitore, P.IVA')",
+  "scratchpad": "Elenco completo [OK]/[TODO] con valori esatti e coordinate",
+  "finalAuditPassed": false,
+  "userMessage": "Frase vocale breve in italiano (solo se status è done, needs_user_confirmation o blocked; altrimenti '')",
+  "actions": [
+    {
+      "type": "excel_set_cell" | "click_and_type" | "click" | "type_text" | "press_keys" | "scroll" | "manage_window" | "open_app" | "wait",
+      "label": "Descrizione breve azione",
+      "x": 150,
+      "y": 240,
+      "text": "FT-2026/00418",
+      "confirmKey": "enter"
+    }
+  ]
+}
+
+CAMPI DISPONIBILI PER OGNI TIPO DI AZIONE:
+- excel_set_cell: { type, label, x, y, text, cellRef? (solo Excel Desktop nativo!), confirmKey?: "enter"|"tab"|"down"|"none", useUnicode?: boolean }
+- click_and_type: { type, label, x, y, text, replaceExisting?: boolean, pressEnter?: boolean, pressTabAfter?: boolean, useUnicode?: boolean }
+- click: { type, label, x, y, doubleClick?: boolean, rightClick?: boolean }
+- type_text: { type, label, text, replaceExisting?: boolean, pressEnter?: boolean, pressTabAfter?: boolean, useUnicode?: boolean }
+- press_keys: { type, label, keys: ["ctrl","f"], repeat?: 1 }
+- scroll: { type, label, x, y, direction: "down"|"up", amount?: 5 }
+- manage_window: { type, label, windowAction: "focus"|"maximize"|"minimize"|"close", target: "Excel", closeAll?: false }
+- open_app: { type, label, target: "Excel" }
+- wait: { type, label, waitMs: 1200 }
+
+REGOLA D'ORO FINALE:
+- NON impostare status="done" finché NON hai verificato visivamente nell'ULTIMO screenshot HD che TUTTI i valori richiesti corrispondono al 100% (finalAuditPassed: true, actions: [])!`;
 
       const userPrompt = `OBIETTIVO DELL'UTENTE:
 ${goal}
@@ -949,43 +877,55 @@ ${historyText}
 ESITO ULTIMO STEP:
 ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 1000) : 'Nessuna azione eseguita ancora.'}
 
-Analizza lo screenshot HD allegato (con griglia 0..1000), aggiorna lo scratchpad e decidi il passo esatto da fare adesso.`;
+Analizza lo screenshot HD allegato (con griglia 0..1000), aggiorna lo scratchpad e restituisci il JSON del passo esatto da eseguire adesso.`;
 
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        system_instruction: systemInstruction,
-        input: [
-          { type: 'image', mime_type: mime, data: img },
-          { type: 'text', text: userPrompt },
-        ],
-        generation_config: { thinking_level: thinkingLevel },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: AGENT_STEP_SCHEMA,
-        },
-        store: false,
-      });
+      const runPlannerInteraction = async (level: 'low' | 'medium' | 'high') =>
+        ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction: systemInstruction,
+          input: [
+            { type: 'image', mime_type: mime, data: img },
+            { type: 'text', text: userPrompt },
+          ],
+          generation_config: { thinking_level: level },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+          },
+          store: false,
+        });
+
+      let interaction;
+      try {
+        interaction = await runPlannerInteraction(thinkingLevel);
+      } catch (firstErr: unknown) {
+        console.warn('Primary /api/agent-step interaction failed, retrying with medium/low thinking:', firstErr);
+        const fallbackLevel = thinkingLevel === 'high' ? 'medium' : 'low';
+        interaction = await runPlannerInteraction(fallbackLevel);
+      }
 
       const rawText = interaction.output_text?.trim();
       if (!rawText) {
         return res.status(502).json({ error: 'Nessuna risposta dal pianificatore autonomo HD.' });
       }
-      const parsed = JSON.parse(rawText) as {
-        status?: string;
-        thought?: string;
-        progressSummary?: string;
-        scratchpad?: string;
-        finalAuditPassed?: boolean;
-        userMessage?: string;
-        actions?: Array<Record<string, unknown>>;
-      };
+      const parsed = extractJsonObject(rawText);
+      if (!parsed) {
+        console.error('Unparseable JSON from /api/agent-step:', rawText.slice(0, 400));
+        return res.status(502).json({ error: 'Risposta JSON non valida dal pianificatore HD.' });
+      }
 
-      const rawActions = Array.isArray(parsed.actions) ? parsed.actions : [];
+      const validStatuses = new Set(['continue', 'done', 'needs_user_confirmation', 'wait_and_retry', 'blocked']);
+      const rawStatus = String(parsed.status || 'continue');
+      const status = validStatuses.has(rawStatus) ? rawStatus : 'continue';
+      const rawActions = Array.isArray(parsed.actions)
+        ? (parsed.actions as Array<Record<string, unknown>>).filter(
+            (a) => a && typeof a === 'object' && typeof a.type === 'string'
+          )
+        : [];
       const clampedActions = rawActions.slice(0, maxBatchActions);
 
       return res.json({
-        status: parsed.status || 'continue',
+        status,
         thought: String(parsed.thought || ''),
         progressSummary: String(parsed.progressSummary || ''),
         scratchpad: String(parsed.scratchpad || body.scratchpad || ''),
@@ -994,8 +934,10 @@ Analizza lo screenshot HD allegato (con griglia 0..1000), aggiorna lo scratchpad
         actions: clampedActions,
       });
     } catch (err: unknown) {
+      const errObj = err as { status?: number; message?: string };
       console.error('Error in /api/agent-step:', err);
-      return res.status(500).json({
+      const httpCode = errObj?.status && errObj.status >= 400 && errObj.status < 600 ? errObj.status : 500;
+      return res.status(httpCode).json({
         error: err instanceof Error ? err.message : 'Errore nel motore autonomo HD.',
       });
     }

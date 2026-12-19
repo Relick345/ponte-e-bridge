@@ -891,7 +891,15 @@ class DesktopBridgeApi:
             user32 = ctypes.windll.user32
             fg = int(user32.GetForegroundWindow() or 0)
             if not fg:
-                return {"hwnd": 0, "title": "", "processName": "", "isExcel": False, "isSelf": False}
+                return {
+                    "hwnd": 0,
+                    "title": "",
+                    "processName": "",
+                    "isExcel": False,
+                    "isDesktopExcel": False,
+                    "isBrowser": False,
+                    "isSelf": False,
+                }
             fg_pid = wintypes.DWORD(0)
             user32.GetWindowThreadProcessId(fg, ctypes.byref(fg_pid))
             t_len = user32.GetWindowTextLengthW(fg)
@@ -901,16 +909,100 @@ class DesktopBridgeApi:
             title = t_buf.value.strip()
             proc = self._get_process_name(fg_pid.value)
             t_low = title.lower()
-            is_excel = proc in ("excel.exe", "scalc.exe") or (" - excel" in t_low) or ("libreoffice calc" in t_low)
+            is_browser = proc in ("chrome.exe", "brave.exe", "msedge.exe", "firefox.exe", "opera.exe")
+            is_desktop_excel = proc in ("excel.exe", "scalc.exe")
+            is_excel = (
+                is_desktop_excel
+                or ("excel" in t_low)
+                or ("libreoffice calc" in t_low)
+                or ("google sheets" in t_low)
+                or ("fogli google" in t_low)
+                or (is_browser and (t_low.startswith("book ") or t_low.startswith("cartella") or "excel.cloud" in t_low))
+            )
             return {
                 "hwnd": fg,
                 "title": title,
                 "processName": proc,
                 "isExcel": is_excel,
+                "isDesktopExcel": is_desktop_excel,
+                "isBrowser": is_browser,
                 "isSelf": self._is_self_hwnd(fg, fg_pid.value, title, proc),
             }
         except Exception:
-            return {"hwnd": 0, "title": "", "processName": "", "isExcel": False, "isSelf": False}
+            return {
+                "hwnd": 0,
+                "title": "",
+                "processName": "",
+                "isExcel": False,
+                "isDesktopExcel": False,
+                "isBrowser": False,
+                "isSelf": False,
+            }
+
+    def lower_self_behind(self) -> dict:
+        """Abbassa Ponte e-Bridge dietro le finestre di lavoro (HWND_BOTTOM) SENZA ridurlo a icona,
+        cosi WebView2/microfono restano velocissimi e i click raggiungono sempre Excel/RDP dietro!"""
+        try:
+            user32 = ctypes.windll.user32
+            HWND_BOTTOM = 1
+            SWP_NOSIZE = 0x0001
+            SWP_NOMOVE = 0x0002
+            SWP_NOACTIVATE = 0x0010
+            hwnds = set()
+            if self.main_hwnd:
+                hwnds.add(int(self.main_hwnd))
+            for w in self.list_user_windows():
+                if w.get("isSelf") and w.get("hwnd"):
+                    hwnds.add(int(w["hwnd"]))
+            lowered = 0
+            for h in hwnds:
+                try:
+                    user32.SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                    lowered += 1
+                except Exception:
+                    pass
+            return {"ok": True, "lowered": lowered}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def _get_root_hwnd_at(self, px: int, py: int) -> int:
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            pt = wintypes.POINT(int(px), int(py))
+            child = int(user32.WindowFromPoint(pt) or 0)
+            if not child:
+                return 0
+            GA_ROOT = 2
+            root = int(user32.GetAncestor(child, GA_ROOT) or child)
+            return root
+        except Exception:
+            return 0
+
+    def _ensure_self_not_covering(self, px: int, py: int) -> bool:
+        """Se la finestra di Ponte e-Bridge sta fisicamente coprendo (px, py), la abbassa subito dietro!"""
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            root = self._get_root_hwnd_at(px, py)
+            if not root:
+                return False
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(root, ctypes.byref(pid))
+            t_len = user32.GetWindowTextLengthW(root)
+            t_buf = ctypes.create_unicode_buffer(max(1, t_len + 1))
+            if t_len > 0:
+                user32.GetWindowTextW(root, t_buf, t_len + 1)
+            proc = self._get_process_name(pid.value)
+            if self._is_self_hwnd(root, pid.value, t_buf.value, proc):
+                self.lower_self_behind()
+                time.sleep(0.09)
+                return True
+        except Exception:
+            pass
+        return False
 
     def _send_unicode_text(self, text: str, char_delay: float = 0.008) -> None:
         """Digita qualsiasi carattere Unicode/italiano (àèéìòù€) via Win32 SendInput KEYEVENTF_UNICODE.
@@ -992,6 +1084,7 @@ class DesktopBridgeApi:
                 screen_w, screen_h = pyautogui.size()
                 px = max(2, min(screen_w - 2, int((float(x_norm) / 1000.0) * screen_w)))
                 py = max(2, min(screen_h - 2, int((float(y_norm) / 1000.0) * screen_h)))
+                self._ensure_self_not_covering(px, py)
                 pyautogui.moveTo(px, py, duration=prof["move"])
                 if right_click:
                     pyautogui.rightClick(px, py)
@@ -1153,7 +1246,7 @@ class DesktopBridgeApi:
             (("browser",), ("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"), ()),
             (("blocco note", "notepad"), ("notepad.exe",), ("blocco note", "notepad")),
             (("calcolatrice", "calculator", "calc"), ("calculatorapp.exe", "calc.exe"), ("calcolatrice", "calculator")),
-            (("excel",), ("excel.exe",), ("excel",)),
+            (("excel", "foglio", "book"), ("excel.exe", "scalc.exe"), ("excel", "book ", "google sheets", "fogli google")),
             (("word",), ("winword.exe",), ("word",)),
             (("powerpoint",), ("powerpnt.exe",), ("powerpoint",)),
             (("remote desktop", "desktop remoto", "rdp", "mstsc"), ("mstsc.exe",), ("desktop remoto", "remote desktop")),
@@ -1511,11 +1604,14 @@ class DesktopBridgeApi:
         speed: str = "",
         use_unicode: bool = False,
     ) -> dict:
-        """Modifica una singola cella di Excel / Calc / Google Sheets (locale o dentro Remote Desktop) con precisione 100%!
-        Supporta sia il click diretto (x, y) sia il salto esatto tramite Ctrl+G (es. cellRef='B4').
-        NON usa MAI Ctrl+A sul foglio: usa Delete -> F2 -> Ctrl+V (o SendInput Unicode) -> Enter/Tab!"""
+        """Modifica una singola cella di Excel Desktop, Excel Online (browser), Google Sheets o Calc (locale o dentro RDP) al 100%!
+        1) Abbassa automaticamente Ponte e-Bridge se copre (x,y).
+        2) Se la finestra target non era attiva, fa focus-click + select-click per agganciare davvero la cella!
+        3) Usa Ctrl+G (cellRef) SOLO su Excel Desktop nativo (MAI nei browser dove Ctrl+G apre Trova!).
+        4) Usa Delete -> F2 -> digitazione Unicode pulita su Excel Online/browser (zero popup clipboard!) o Ctrl+V/Unicode su Desktop/RDP -> Enter!"""
         with self.action_lock:
             try:
+                user32 = ctypes.windll.user32
                 prof = self._get_speed_profile(speed)
                 screen_w, screen_h = pyautogui.size()
                 val = str(text if text is not None else "")
@@ -1525,27 +1621,51 @@ class DesktopBridgeApi:
                 if x_norm is not None and y_norm is not None:
                     px = max(2, min(screen_w - 2, int((float(x_norm) / 1000.0) * screen_w)))
                     py = max(2, min(screen_h - 2, int((float(y_norm) / 1000.0) * screen_h)))
+                    self._ensure_self_not_covering(px, py)
+                    fg_before = int(user32.GetForegroundWindow() or 0)
+                    target_root = self._get_root_hwnd_at(px, py)
+
                     pyautogui.moveTo(px, py, duration=prof["move"])
                     pyautogui.click(px, py)
-                    time.sleep(prof["settle"])
+                    time.sleep(max(0.09, prof["settle"]))
 
-                if ref and len(ref) <= 10 and any(c.isalpha() for c in ref) and any(c.isdigit() for c in ref):
-                    # Salto chirurgico alla cella esatta tramite finestra Vai a (Ctrl+G) — funziona anche in RDP!
+                    # Se la finestra sotto (px,py) NON era in primo piano, il primo click l'ha solo attivata:
+                    # un secondo click lento garantisce che la cella specifica sia davvero selezionata!
+                    if target_root and target_root != fg_before:
+                        time.sleep(max(0.10, prof["settle"]))
+                        pyautogui.click(px, py)
+                        time.sleep(max(0.09, prof["settle"]))
+
+                fg_after = self._get_foreground_info()
+                is_browser = bool(fg_after.get("isBrowser"))
+                is_desktop_excel = bool(fg_after.get("isDesktopExcel"))
+
+                # Ctrl+G SOLO su Excel Desktop nativo (MAI su Chrome/Brave/Edge dove Ctrl+G è "Trova successivo"!)
+                if (
+                    ref
+                    and len(ref) <= 10
+                    and any(c.isalpha() for c in ref)
+                    and any(c.isdigit() for c in ref)
+                    and (is_desktop_excel or (not is_browser and x_norm is None))
+                ):
                     pyautogui.hotkey("ctrl", "g")
                     time.sleep(max(0.14, prof["settle"] * 1.4))
-                    self._send_unicode_text(ref, char_delay=0.008)
+                    self._send_unicode_text(ref, char_delay=0.006)
                     time.sleep(prof["key_gap"])
                     pyautogui.press("enter")
                     time.sleep(max(0.10, prof["settle"]))
 
-                # Svuota SOLO questa singola cella ed entra in modifica interna
+                # Svuota SOLO questa singola cella ed entra in modifica interna (sicuro su Excel Desktop, Online, Sheets, RDP!)
                 pyautogui.press("delete")
                 time.sleep(prof["key_gap"])
                 pyautogui.press("f2")
-                time.sleep(prof["key_gap"])
+                time.sleep(max(0.05, prof["key_gap"]))
 
-                if use_unicode:
-                    self._send_unicode_text(val, char_delay=0.012 if prof["name"] == "safe" else 0.005)
+                # Su Excel Online / Google Sheets nel browser preferisce Unicode diretto (zero popup permessi appunti!)
+                should_unicode = bool(use_unicode or is_browser)
+                if should_unicode:
+                    char_gap = 0.008 if prof["name"] == "safe" else 0.003 if prof["name"] == "fast" else 0.005
+                    self._send_unicode_text(val, char_delay=char_gap)
                 else:
                     pyperclip.copy(val)
                     time.sleep(0.025)
@@ -1558,9 +1678,10 @@ class DesktopBridgeApi:
 
                 return {
                     "ok": True,
-                    "cellRef": ref,
+                    "cellRef": ref if is_desktop_excel else "",
                     "confirmKey": ck,
-                    "usedUnicode": bool(use_unicode),
+                    "usedUnicode": should_unicode,
+                    "isBrowser": is_browser,
                 }
             except pyautogui.FailSafeException:
                 self.stop_blue_border()
@@ -1575,6 +1696,7 @@ class DesktopBridgeApi:
                     screen_w, screen_h = pyautogui.size()
                     px = max(2, min(screen_w - 2, int((float(x_norm) / 1000.0) * screen_w)))
                     py = max(2, min(screen_h - 2, int((float(y_norm) / 1000.0) * screen_h)))
+                    self._ensure_self_not_covering(px, py)
                     pyautogui.moveTo(px, py, duration=0.025)
                     time.sleep(0.03)
                 steps = max(1, min(12, int(amount or 4))) * 140
@@ -1838,6 +1960,9 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
             elif route == "/desktop/window":
                 res = api.control_window(str(body.get("action") or ""))
                 self._send_json(200 if res.get("ok") else 400, res)
+            elif route == "/windows/lower-self":
+                res = api.lower_self_behind()
+                self._send_json(200, res)
             elif route == "/windows/manage":
                 res = api.manage_windows(
                     action=str(body.get("action") or "close"),
