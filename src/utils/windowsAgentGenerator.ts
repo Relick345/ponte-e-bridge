@@ -195,11 +195,16 @@ if (-not (Test-Path $VenvPython)) {
 Write-Host ""
 Write-Host "[3/5] Verifica librerie desktop e controllo PC (pywebview, pyautogui, mss, pillow)..." -ForegroundColor Yellow
 & $VenvPython -m pip install --upgrade pip --disable-pip-version-check --quiet
-& $VenvPython -m pip install --disable-pip-version-check pywebview pyautogui pyperclip mss pillow pyinstaller
+& $VenvPython -m pip install --disable-pip-version-check pywebview pyautogui pyperclip mss pillow pyinstaller comtypes
 if ($LASTEXITCODE -ne 0) {
   Write-Host "ERRORE durante l'installazione delle librerie Python." -ForegroundColor Red
   exit 1
 }
+
+# Pre-genera (una tantum) i binding comtypes di UI Automation PRIMA del freeze PyInstaller:
+# cosi il wrapper finisce gia dentro l'eseguibile .exe invece di doverlo generare al volo
+# (operazione che dentro un pacchetto congelato puo fallire per permessi/percorso).
+& $VenvPython -c "import comtypes.client; comtypes.client.GetModule('UIAutomationCore.dll')" 2>$null
 
 Write-Host ""
 Write-Host "[4/5] Compilazione eseguibile nativo Ponte_eBridge.exe (avvio istantaneo + icona ufficiale + auto-aggiornamento)..." -ForegroundColor Yellow
@@ -238,6 +243,7 @@ $PyInstallerArgs = @(
   "--collect-all", "clr_loader",
   "--collect-all", "bottle",
   "--collect-all", "proxy_tools",
+  "--collect-all", "comtypes",
   "--add-data", "app_desktop.py;.",
   "--add-data", "webapp;webapp",
   "--add-data", "config_studio.json;.",
@@ -249,7 +255,8 @@ $PyInstallerArgs = @(
   "--hidden-import=clr",
   "--hidden-import=mss",
   "--hidden-import=pyautogui",
-  "--hidden-import=pyperclip"
+  "--hidden-import=pyperclip",
+  "--hidden-import=comtypes.stream"
 )
 if (Test-Path $IconPath) {
   $PyInstallerArgs += @("--icon", $IconPath, "--add-data", "app_icon.ico;.")

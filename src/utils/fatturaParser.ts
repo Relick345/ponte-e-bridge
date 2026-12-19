@@ -39,6 +39,20 @@ export function extractXmlFromP7M(bytes: Uint8Array): { xml: string; decodedAsUt
     }
   }
 
+  // Clean embedded ASN.1 indefinite-length OCTET STRING chunk markers (\x04\x82.., \x04\x81..)
+  // and stray control bytes at the BYTE level, BEFORE any text decoding. Doing this on raw
+  // bytes (not on already-decoded text) matters: bytes 0x80-0x9F round-trip 1:1 through a
+  // latin1/binary-string view, but Windows-1252 — the fallback codec used below for files
+  // whose payload isn't valid UTF-8 — remaps that exact range to different code points
+  // (e.g. 0x82 -> U+201A), which would silently break these literal \x04\x82/\x04\x81
+  // marker matches if they ran on the decoded text instead.
+  const binaryStr = Array.from(workingBytes, (b) => String.fromCharCode(b)).join('');
+  const cleanedBinaryStr = binaryStr
+    .replace(/\x04\x82[\s\S]{2}/g, '')
+    .replace(/\x04\x81[\s\S]/g, '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
+  workingBytes = Uint8Array.from(cleanedBinaryStr, (c) => c.charCodeAt(0));
+
   // Try UTF-8 first, fall back to Windows-1252/latin1 if replacement chars appear
   let rawText = new TextDecoder('utf-8', { fatal: false }).decode(workingBytes);
   let decodedAsUtf8 = true;
@@ -60,13 +74,7 @@ export function extractXmlFromP7M(bytes: Uint8Array): { xml: string; decodedAsUt
     return { xml: rawText.trim(), decodedAsUtf8 };
   }
 
-  let extracted = rawText.slice(startMatch.index, lastEndMatch.index + lastEndMatch[0].length);
-
-  // Clean embedded ASN.1 indefinite-length OCTET STRING chunk markers (\x04\x82.., \x04\x81.)
-  extracted = extracted
-    .replace(/\x04\x82[\s\S]{2}/g, '')
-    .replace(/\x04\x81[\s\S]/g, '')
-    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
+  const extracted = rawText.slice(startMatch.index, lastEndMatch.index + lastEndMatch[0].length);
 
   return { xml: extracted.trim(), decodedAsUtf8 };
 }

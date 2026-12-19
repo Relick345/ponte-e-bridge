@@ -4,7 +4,7 @@ export function buildLauncherBootPy(): string {
   return `"""
 Ponte e-Bridge — Native Windows Executable Bootstrapper (Auto-Updating)
 Compilato in Ponte_eBridge.exe con icona ufficiale incorporata; esegue
-dinamicamente %LOCALAPPDATA%\\PonteEBridgeAI\\app_desktop.py cosi anche gli
+dinamicamente %LOCALAPPDATA%\\\\PonteEBridgeAI\\\\app_desktop.py cosi anche gli
 aggiornamenti OTA 1-clic possono aggiornare finestra, icona e scorciatoie!
 """
 import ctypes
@@ -110,7 +110,7 @@ Ponte e-Bridge — App Desktop Windows (.exe) Standalone + Auto-Updater + Contro
   e li apre su http://localhost:47821/ dentro Edge WebView2 (finestra moderna senza barra nera).
 - ZERO accesso Google/AI Studio richiesto: funziona su QUALSIASI PC Windows e per qualsiasi utente!
 - Icona ufficiale applicata nel costruttore WinForms PRIMA della comparsa della finestra (zero flash icona generica).
-- Profilo persistente in %LOCALAPPDATA%\\PonteEBridgeAI\\webview_profile (login Firebase sempre ricordato).
+- Profilo persistente in %LOCALAPPDATA%\\\\PonteEBridgeAI\\\\webview_profile (login Firebase sempre ricordato).
 - Auto-Updater completo (1 clic da Impostazioni -> Verifica aggiornamenti -> Scarica e Aggiorna Ora):
     GET  /desktop/config        -> versione installata + frameless + URL server AI + URL aggiornamenti
     POST /desktop/config        -> salva nuovi URL server AI / canale aggiornamenti
@@ -121,8 +121,9 @@ Ponte e-Bridge — App Desktop Windows (.exe) Standalone + Auto-Updater + Contro
 - Ponte Controllo Reale Windows (Per-Monitor DPI Aware 1:1 + Gestione Nativa Win32):
     GET  /status                -> stato ponte + rilevamento globale Ctrl+Space / F9 / ESC
     GET  /windows               -> elenco istantaneo di TUTTE le finestre aperte e ridotte a icona (con classe e processo)
-    POST /windows/manage        -> chiude/riduce/ingrandisce/porta in primo piano 1 o TUTTE le finestre (anche ridotte a icona, mai se stesso!)
+    POST /windows/manage        -> chiude/riduce/ingrandisce/porta in primo piano/affianca (snap_left/snap_right) 1 finestra o TUTTE (anche ridotte a icona, mai se stesso!)
     POST /apps/open             -> avvio istantaneo app Windows comuni senza attesa Menu Start
+    POST /ui/remember-location  -> salva su disco (persistente tra sessioni) la posizione di un elemento UI gia' trovato, per non doverlo ri-scoprire ogni volta
     GET  /screenshot            -> cattura schermo nativo Windows 1:1 senza popup browser
     POST /action/click          -> clic sinistro / doppio / destro ad alta precisione
     POST /action/keys           -> Tab, scorciatoie Windows / Remote Desktop (con blocco anti-autochiusura Alt+F4)
@@ -271,6 +272,7 @@ if "--overlay" in sys.argv:
     sys.exit(0)
 
 
+import re
 import mss
 import pyautogui
 import pyperclip
@@ -294,6 +296,8 @@ BUNDLED_WEBAPP_DIR = os.path.join(RESOURCE_DIR, "webapp")
 BUNDLED_CONFIG_PATH = os.path.join(RESOURCE_DIR, "config_studio.json")
 CONFIG_PATH = os.path.join(APP_DATA_DIR, "config_studio.json")
 STARTUP_LOG_PATH = os.path.join(APP_DATA_DIR, "startup.log")
+UI_MEMORY_PATH = os.path.join(APP_DATA_DIR, "ui_memory.json")
+UI_MEMORY_MAX_ENTRIES = 400
 
 os.makedirs(APP_DATA_DIR, exist_ok=True)
 os.makedirs(WEBVIEW_PROFILE_DIR, exist_ok=True)
@@ -328,6 +332,52 @@ def log_diag(msg: str) -> None:
             f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\\n")
     except Exception:
         pass
+
+
+def _extract_xml_from_p7m(raw_bytes: bytes) -> bytes:
+    """Estrae il payload XML reale da una busta CAdES-BES firmata (.p7m), DER binario o
+    Base64-DER, con la STESSA euristica gia collaudata nel parser lato browser
+    (extractXmlFromP7M in fatturaParser.ts): individua l'inizio vero dell'XML (dichiarazione
+    <?xml o tag radice FatturaElettronica) e l'ultimo tag di chiusura corrispondente, poi
+    ripulisce i marcatori residui ASN.1 (OCTET STRING chunk header) e i byte di controllo
+    non testuali rimasti nel mezzo. Non richiede alcuna libreria di crittografia esterna."""
+    working = raw_bytes
+
+    # Rileva P7M codificato in Base64 (inizia con ASCII "MII" seguito solo da caratteri Base64)
+    head_ascii = raw_bytes[:64].decode("latin-1", errors="replace").strip()
+    if head_ascii.startswith("MII") and re.match(r"^[A-Za-z0-9+/=\\s]+$", head_ascii):
+        try:
+            compact = re.sub(r"\\s+", "", raw_bytes.decode("latin-1", errors="replace"))
+            working = base64.b64decode(compact)
+        except Exception:
+            working = raw_bytes
+
+    # Rimuove i marcatori ASN.1 OCTET STRING (\\x04\\x82.., \\x04\\x81..) e i byte di controllo
+    # DIRETTAMENTE SUI BYTE GREZZI, PRIMA di decodificare in testo: cosi il risultato e corretto
+    # indipendentemente dal codec poi usato (UTF-8 o il fallback cp1252, che rimapperebbe altrimenti
+    # i byte 0x80-0x9F su altri code point, rompendo silenziosamente questi stessi marcatori se la
+    # pulizia girasse sul testo gia decodificato invece che sui byte).
+    working = re.sub(rb"\\x04\\x82[\\s\\S]{2}", b"", working, flags=re.DOTALL)
+    working = re.sub(rb"\\x04\\x81[\\s\\S]", b"", working, flags=re.DOTALL)
+    working = re.sub(rb"[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]", b"", working)
+
+    try:
+        text = working.decode("utf-8")
+    except Exception:
+        text = working.decode("cp1252", errors="replace")
+
+    start_match = re.search(
+        r"(<\\?xml[\\s\\S]*?<([a-zA-Z0-9_-]+:)?FatturaElettronica\\b|<([a-zA-Z0-9_-]+:)?FatturaElettronica\\b)",
+        text,
+        re.IGNORECASE,
+    )
+    end_matches = list(re.finditer(r"</([a-zA-Z0-9_-]+:)?FatturaElettronica>", text, re.IGNORECASE))
+    if not start_match or not end_matches:
+        return text.strip().encode("utf-8", errors="replace")
+
+    last_end = end_matches[-1]
+    extracted = text[start_match.start():last_end.end()]
+    return extracted.strip().encode("utf-8", errors="replace")
 
 
 def parse_semver(raw: str) -> tuple:
@@ -488,6 +538,84 @@ class DesktopBridgeApi:
         self.window = None
         self.main_hwnd = None
         self.servers = []
+        self._ui_memory_cache = None
+
+    def _load_ui_memory(self) -> dict:
+        """Carica (con cache in RAM) la libreria persistente di posizioni UI imparate su disco,
+        cosi' l'IA non deve ri-scoprire da zero ogni volta dove si trova un pulsante/campo gia' visto."""
+        if self._ui_memory_cache is not None:
+            return self._ui_memory_cache
+        data = {}
+        try:
+            if os.path.isfile(UI_MEMORY_PATH):
+                with open(UI_MEMORY_PATH, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                    if isinstance(loaded, dict):
+                        data = loaded
+        except Exception:
+            data = {}
+        self._ui_memory_cache = data
+        return data
+
+    def _save_ui_memory(self) -> None:
+        try:
+            with open(UI_MEMORY_PATH, "w", encoding="utf-8") as fh:
+                json.dump(self._ui_memory_cache or {}, fh, ensure_ascii=False, indent=0)
+        except Exception:
+            pass
+
+    def _foreground_app_key(self) -> str:
+        """Deriva la stessa chiave app usata da get_foreground_controls per recall_ui_hints, cosi'
+        remember_location salva sotto l'identico identificatore che verra' poi usato per il recupero
+        (mai fidarsi di una stringa inventata dal modello: finestre diverse o nomi processo diversi
+        da quelli immaginati dall'IA renderebbero i salvataggi irrecuperabili in silenzio)."""
+        fg = self._get_foreground_info()
+        return str(fg.get("processName") or (fg.get("title") or "").split(" ")[0] or "generico")
+
+    def remember_location(
+        self,
+        label: str = "",
+        x: int = -1,
+        y: int = -1,
+        note: str = "",
+    ) -> dict:
+        """Salva in modo permanente (tra una sessione e l'altra) la posizione normalizzata 0..1000 di un
+        elemento UI gia' individuato con successo (es. 'e-bridge::Salva fattura' -> x,y), cosi' la prossima
+        volta l'IA puo' andarci direttamente invece di dover rifare vision/zoom da zero. La chiave app e'
+        sempre derivata dalla finestra realmente in primo piano in questo momento, MAI da un nome inventato
+        dal modello, cosi' combacia sempre con quella usata da get_foreground_controls per il recupero."""
+        key_app = str(self._foreground_app_key() or "generico").strip().lower()[:80]
+        key_label = str(label or "").strip().lower()[:120]
+        if not key_label or x < 0 or y < 0:
+            return {"ok": False, "error": "label, x e y sono obbligatori per ricordare una posizione."}
+
+        memory = self._load_ui_memory()
+        bucket = memory.setdefault(key_app, {})
+        bucket[key_label] = {
+            "x": int(max(0, min(1000, x))),
+            "y": int(max(0, min(1000, y))),
+            "note": str(note or "")[:200],
+            "savedAt": time.time(),
+        }
+        # Evita crescita infinita: tiene solo le voci piu' recenti per app.
+        if len(bucket) > UI_MEMORY_MAX_ENTRIES:
+            ordered = sorted(bucket.items(), key=lambda kv: kv[1].get("savedAt", 0), reverse=True)
+            memory[key_app] = dict(ordered[:UI_MEMORY_MAX_ENTRIES])
+        self._save_ui_memory()
+        return {"ok": True, "appKey": key_app, "label": key_label, "x": x, "y": y}
+
+    def recall_ui_hints(self, app_key: str = "", max_hints: int = 20) -> list:
+        """Ritorna le posizioni gia' imparate per questa app/schermata (vuoto se non ancora vista)."""
+        key_app = str(app_key or "generico").strip().lower()[:80]
+        memory = self._load_ui_memory()
+        bucket = memory.get(key_app) or {}
+        hints = [
+            {"label": label, "x": entry.get("x"), "y": entry.get("y"), "note": entry.get("note", "")}
+            for label, entry in bucket.items()
+            if isinstance(entry, dict)
+        ]
+        hints.sort(key=lambda h: bucket.get(h["label"], {}).get("savedAt", 0), reverse=True)
+        return hints[:max_hints]
 
     def start_desktop_google_auth(self) -> dict:
         with self.auth_lock:
@@ -1108,13 +1236,223 @@ class DesktopBridgeApi:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def get_foreground_controls(self, max_controls: int = 45) -> dict:
-        """Ispezione nativa Win32 (EnumChildWindows) dei controlli della finestra in primo piano
-        calibrata sui PIXEL FISICI REALI del monitor 2K/4K!"""
-        try:
-            from ctypes import wintypes
+    def _win32_child_controls(self, fg_hwnd: int, mon_l: int, mon_t: int, screen_w: int, screen_h: int, max_controls: int) -> list:
+        """Ispezione nativa Win32 (EnumChildWindows): velocissima e accurata su app classiche
+        (Excel, e-Bridge, RDP, browser), ma CIECA sulle app moderne XAML/WinUI (Gestione attività,
+        Impostazioni) che non espongono HWND figli per ogni controllo."""
+        from ctypes import wintypes
 
-            user32 = ctypes.windll.user32
+        user32 = ctypes.windll.user32
+        controls: list = []
+        seen_keys = set()
+        ENUM_CHILD_CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(child_hwnd, _lparam):
+            if len(controls) >= max_controls:
+                return False
+            try:
+                if not user32.IsWindowVisible(child_hwnd):
+                    return True
+                rect = wintypes.RECT()
+                if not user32.GetWindowRect(child_hwnd, ctypes.byref(rect)):
+                    return True
+                w_px = rect.right - rect.left
+                h_px = rect.bottom - rect.top
+                rel_l = rect.left - mon_l
+                rel_t = rect.top - mon_t
+                rel_r = rect.right - mon_l
+                rel_b = rect.bottom - mon_t
+                if w_px < 10 or h_px < 10 or rel_r <= 0 or rel_b <= 0:
+                    return True
+                if rel_l >= screen_w or rel_t >= screen_h:
+                    return True
+
+                cls_buf = ctypes.create_unicode_buffer(128)
+                user32.GetClassNameW(child_hwnd, cls_buf, 128)
+                cls_name = cls_buf.value.strip()
+
+                t_len = user32.GetWindowTextLengthW(child_hwnd)
+                text_val = ""
+                if 0 < t_len <= 180:
+                    t_buf = ctypes.create_unicode_buffer(t_len + 1)
+                    user32.GetWindowTextW(child_hwnd, t_buf, t_len + 1)
+                    text_val = t_buf.value.strip().replace("\\r", " ").replace("\\n", " ")[:120]
+
+                cls_low = cls_name.lower()
+                is_interactive = any(
+                    tok in cls_low
+                    for tok in ("edit", "button", "combo", "list", "tree", "tab", "grid", "toolbar", "menu")
+                )
+                if not is_interactive and not text_val:
+                    return True
+
+                cx = int(round(((rel_l + rel_r) / 2.0 / screen_w) * 1000.0))
+                cy = int(round(((rel_t + rel_b) / 2.0 / screen_h) * 1000.0))
+                nw = max(1, int(round((w_px / float(screen_w)) * 1000.0)))
+                nh = max(1, int(round((h_px / float(screen_h)) * 1000.0)))
+                if cx < 0 or cx > 1000 or cy < 0 or cy > 1000:
+                    return True
+
+                dedupe = (cls_name, text_val, cx // 4, cy // 4)
+                if dedupe in seen_keys:
+                    return True
+                seen_keys.add(dedupe)
+
+                controls.append(
+                    {
+                        "id": f"c{len(controls) + 1}",
+                        "className": cls_name,
+                        "text": text_val,
+                        "x": cx,
+                        "y": cy,
+                        "w": nw,
+                        "h": nh,
+                        "enabled": bool(user32.IsWindowEnabled(child_hwnd)),
+                    }
+                )
+            except Exception:
+                pass
+            return True
+
+        user32.EnumChildWindows(fg_hwnd, ENUM_CHILD_CB(_cb), 0)
+        return controls
+
+    # Costanti stabili del namespace pubblico UI Automation (Microsoft, invariate da Windows 7):
+    # usate per riconoscere i control-type SENZA dipendere dai binding generati da comtypes.
+    _UIA_CONTROL_TYPE_NAMES = {
+        50000: "Button", 50001: "Calendar", 50002: "CheckBox", 50003: "ComboBox",
+        50004: "Edit", 50005: "Hyperlink", 50006: "Image", 50007: "ListItem",
+        50008: "List", 50009: "Menu", 50010: "MenuBar", 50011: "MenuItem",
+        50012: "ProgressBar", 50013: "RadioButton", 50014: "ScrollBar", 50015: "Slider",
+        50016: "Spinner", 50017: "StatusBar", 50018: "Tab", 50019: "TabItem",
+        50020: "Text", 50021: "ToolBar", 50022: "ToolTip", 50023: "Tree",
+        50024: "TreeItem", 50026: "Group", 50028: "DataGrid", 50029: "DataItem",
+        50030: "Document", 50031: "SplitButton", 50033: "Pane", 50034: "Header",
+        50035: "HeaderItem", 50036: "Table", 50037: "TitleBar",
+    }
+    _UIA_INTERACTIVE_TYPE_IDS = {
+        50000, 50002, 50003, 50004, 50005, 50007, 50011, 50013, 50015,
+        50016, 50019, 50024, 50029, 50031,
+    }
+
+    def _ensure_uia(self):
+        """Inizializza una sola volta (singleton di processo) il motore UI Automation via comtypes,
+        cosi le chiamate successive sono quasi gratuite. Ritorna (automation, walker) o (None, None)."""
+        if getattr(self, "_uia_init_done", False):
+            return getattr(self, "_uia_automation", None), getattr(self, "_uia_walker", None)
+        self._uia_init_done = True
+        self._uia_automation = None
+        self._uia_walker = None
+        try:
+            import comtypes.client
+
+            comtypes.client.GetModule("UIAutomationCore.dll")
+            from comtypes.gen import UIAutomationClient as UIA  # type: ignore
+
+            automation = comtypes.client.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation)
+            self._uia_automation = automation
+            self._uia_walker = automation.ControlViewWalker
+            self._uia_module = UIA
+        except Exception as exc:
+            log_diag(f"UI Automation (comtypes) non disponibile, uso solo EnumChildWindows: {exc}")
+        return self._uia_automation, self._uia_walker
+
+    def _uia_controls(self, fg_hwnd: int, mon_l: int, mon_t: int, screen_w: int, screen_h: int, max_controls: int, time_budget_s: float = 1.1) -> list:
+        """Cammina l'albero UI Automation reale della finestra in primo piano: UNICO modo affidabile
+        di vedere i controlli delle app moderne XAML/WinUI di Windows 11 (Gestione attivita, Impostazioni,
+        Esplora file nuovo stile) che EnumChildWindows non vede affatto."""
+        automation, walker = self._ensure_uia()
+        if automation is None or walker is None:
+            return []
+        try:
+            root = automation.ElementFromHandle(fg_hwnd)
+        except Exception:
+            return []
+        if root is None:
+            return []
+
+        controls: list = []
+        seen_keys = set()
+        deadline = time.monotonic() + max(0.3, time_budget_s)
+        visited_budget = 500
+        stack = [(root, 0)]
+
+        while stack and len(controls) < max_controls and visited_budget > 0:
+            if time.monotonic() > deadline:
+                break
+            node, depth = stack.pop()
+            visited_budget -= 1
+            try:
+                if depth > 12:
+                    continue
+                children = []
+                child = walker.GetFirstChildElement(node)
+                while child is not None:
+                    children.append(child)
+                    if len(children) >= 60:
+                        break
+                    child = walker.GetNextSiblingElement(child)
+                for c in reversed(children):
+                    stack.append((c, depth + 1))
+
+                ctrl_type_id = int(node.CurrentControlType or 0)
+                name_val = str(node.CurrentName or "").strip().replace("\\r", " ").replace("\\n", " ")[:120]
+                is_interactive = ctrl_type_id in self._UIA_INTERACTIVE_TYPE_IDS
+                if not is_interactive and not name_val:
+                    continue
+                if not bool(node.CurrentIsOffscreen) is False:
+                    # CurrentIsOffscreen True => fuori schermo/non visibile, salta.
+                    if bool(node.CurrentIsOffscreen):
+                        continue
+
+                rect = node.CurrentBoundingRectangle
+                w_px = int(rect.right - rect.left)
+                h_px = int(rect.bottom - rect.top)
+                if w_px < 6 or h_px < 6:
+                    continue
+                rel_l = rect.left - mon_l
+                rel_t = rect.top - mon_t
+                rel_r = rect.right - mon_l
+                rel_b = rect.bottom - mon_t
+                if rel_r <= 0 or rel_b <= 0 or rel_l >= screen_w or rel_t >= screen_h:
+                    continue
+
+                cx = int(round(((rel_l + rel_r) / 2.0 / screen_w) * 1000.0))
+                cy = int(round(((rel_t + rel_b) / 2.0 / screen_h) * 1000.0))
+                nw = max(1, int(round((w_px / float(screen_w)) * 1000.0)))
+                nh = max(1, int(round((h_px / float(screen_h)) * 1000.0)))
+                if cx < 0 or cx > 1000 or cy < 0 or cy > 1000:
+                    continue
+
+                type_name = self._UIA_CONTROL_TYPE_NAMES.get(ctrl_type_id, "Control")
+                dedupe = (type_name, name_val, cx // 3, cy // 3)
+                if dedupe in seen_keys:
+                    continue
+                seen_keys.add(dedupe)
+
+                controls.append(
+                    {
+                        "id": f"u{len(controls) + 1}",
+                        "className": type_name,
+                        "text": name_val,
+                        "x": cx,
+                        "y": cy,
+                        "w": nw,
+                        "h": nh,
+                        "enabled": bool(node.CurrentIsEnabled),
+                    }
+                )
+            except Exception:
+                continue
+        return controls
+
+    def get_foreground_controls(self, max_controls: int = 45) -> dict:
+        """Ispezione dei controlli della finestra in primo piano, calibrata sui PIXEL FISICI REALI
+        del monitor 2K/4K. Usa EnumChildWindows Win32 (velocissimo) per le app classiche; se questo
+        non trova praticamente nulla (tipico delle app moderne XAML/WinUI di Windows 11 come Gestione
+        attivita o Impostazioni), passa automaticamente a UI Automation reale (comtypes) cosi l'AI
+        vede SEMPRE i controlli veri invece di tirare a indovinare sulla griglia."""
+        try:
             fg = self._get_foreground_info()
             fg_hwnd = int(fg.get("hwnd") or 0)
             if not fg_hwnd or fg.get("isSelf"):
@@ -1124,79 +1462,22 @@ class DesktopBridgeApi:
             if screen_w <= 0 or screen_h <= 0:
                 return {"ok": True, "controls": [], "foreground": fg}
 
-            controls = []
-            seen_keys = set()
-            ENUM_CHILD_CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-
-            def _cb(child_hwnd, _lparam):
-                if len(controls) >= max_controls:
-                    return False
-                try:
-                    if not user32.IsWindowVisible(child_hwnd):
-                        return True
-                    rect = wintypes.RECT()
-                    if not user32.GetWindowRect(child_hwnd, ctypes.byref(rect)):
-                        return True
-                    w_px = rect.right - rect.left
-                    h_px = rect.bottom - rect.top
-                    rel_l = rect.left - mon_l
-                    rel_t = rect.top - mon_t
-                    rel_r = rect.right - mon_l
-                    rel_b = rect.bottom - mon_t
-                    if w_px < 10 or h_px < 10 or rel_r <= 0 or rel_b <= 0:
-                        return True
-                    if rel_l >= screen_w or rel_t >= screen_h:
-                        return True
-
-                    cls_buf = ctypes.create_unicode_buffer(128)
-                    user32.GetClassNameW(child_hwnd, cls_buf, 128)
-                    cls_name = cls_buf.value.strip()
-
-                    t_len = user32.GetWindowTextLengthW(child_hwnd)
-                    text_val = ""
-                    if 0 < t_len <= 180:
-                        t_buf = ctypes.create_unicode_buffer(t_len + 1)
-                        user32.GetWindowTextW(child_hwnd, t_buf, t_len + 1)
-                        text_val = t_buf.value.strip().replace("\\r", " ").replace("\\n", " ")[:120]
-
-                    cls_low = cls_name.lower()
-                    is_interactive = any(
-                        tok in cls_low
-                        for tok in ("edit", "button", "combo", "list", "tree", "tab", "grid", "toolbar", "menu")
-                    )
-                    if not is_interactive and not text_val:
-                        return True
-
-                    cx = int(round(((rel_l + rel_r) / 2.0 / screen_w) * 1000.0))
-                    cy = int(round(((rel_t + rel_b) / 2.0 / screen_h) * 1000.0))
-                    nw = max(1, int(round((w_px / float(screen_w)) * 1000.0)))
-                    nh = max(1, int(round((h_px / float(screen_h)) * 1000.0)))
-                    if cx < 0 or cx > 1000 or cy < 0 or cy > 1000:
-                        return True
-
-                    dedupe = (cls_name, text_val, cx // 4, cy // 4)
-                    if dedupe in seen_keys:
-                        return True
-                    seen_keys.add(dedupe)
-
-                    controls.append(
-                        {
-                            "id": f"c{len(controls) + 1}",
-                            "className": cls_name,
-                            "text": text_val,
-                            "x": cx,
-                            "y": cy,
-                            "w": nw,
-                            "h": nh,
-                            "enabled": bool(user32.IsWindowEnabled(child_hwnd)),
-                        }
-                    )
-                except Exception:
-                    pass
-                return True
-
-            user32.EnumChildWindows(fg_hwnd, ENUM_CHILD_CB(_cb), 0)
-            return {"ok": True, "controls": controls, "foreground": fg}
+            controls = self._win32_child_controls(fg_hwnd, mon_l, mon_t, screen_w, screen_h, max_controls)
+            source = "win32"
+            if len(controls) < 3:
+                uia_controls = self._uia_controls(fg_hwnd, mon_l, mon_t, screen_w, screen_h, max_controls)
+                if len(uia_controls) > len(controls):
+                    controls = uia_controls
+                    source = "uia"
+            app_key = str(fg.get("processName") or (fg.get("title") or "").split(" ")[0] or "generico")  # stessa logica di _foreground_app_key, su fg gia' letto qui
+            remembered_hints = self.recall_ui_hints(app_key)
+            return {
+                "ok": True,
+                "controls": controls,
+                "foreground": fg,
+                "controlsSource": source,
+                "rememberedHints": remembered_hints,
+            }
         except Exception as exc:
             return {"ok": False, "controls": [], "error": str(exc)}
 
@@ -1781,6 +2062,55 @@ class DesktopBridgeApi:
                 "titles": [selected[0]["title"]],
             }
 
+        if act in ("snap_left", "snap_right"):
+            from ctypes import wintypes
+
+            hwnd = int(selected[0]["hwnd"])
+            try:
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.SetForegroundWindow(hwnd)
+
+                class _MonitorInfo(ctypes.Structure):
+                    _fields_ = [
+                        ("cbSize", ctypes.c_ulong),
+                        ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT),
+                        ("dwFlags", ctypes.c_ulong),
+                    ]
+
+                MONITOR_DEFAULTTONEAREST = 2
+                user32.MonitorFromWindow.restype = wintypes.HANDLE
+                monitor_handle = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                if not monitor_handle:
+                    raise RuntimeError("MonitorFromWindow ha restituito un handle nullo")
+                info = _MonitorInfo()
+                info.cbSize = ctypes.sizeof(_MonitorInfo)
+                user32.GetMonitorInfoW.restype = wintypes.BOOL
+                if not user32.GetMonitorInfoW(monitor_handle, ctypes.byref(info)):
+                    raise RuntimeError("GetMonitorInfoW fallito, impossibile leggere l'area di lavoro del monitor")
+                work = info.rcWork
+                work_w = int(work.right - work.left)
+                work_h = int(work.bottom - work.top)
+                if work_w <= 0 or work_h <= 0:
+                    raise RuntimeError(f"Area di lavoro del monitor non valida ({work_w}x{work_h})")
+                half_w = work_w // 2
+                new_x = int(work.left) if act == "snap_left" else int(work.left) + half_w
+                SWP_NOZORDER = 0x0004
+                user32.SetWindowPos(hwnd, 0, new_x, int(work.top), half_w, work_h, SWP_NOZORDER)
+            except Exception as snap_exc:
+                return {
+                    "ok": False,
+                    "action": act,
+                    "error": f"Impossibile affiancare la finestra '{selected[0]['title']}': {snap_exc}",
+                }
+            return {
+                "ok": True,
+                "action": act,
+                "actedCount": 1,
+                "titles": [selected[0]["title"]],
+            }
+
         return {"ok": False, "error": f"Azione finestra non supportata: {act}"}
 
     def open_direct_app(self, app_name: str) -> dict:
@@ -1889,7 +2219,10 @@ class DesktopBridgeApi:
                 is_excel = bool(excel_safe and fg.get("isExcel"))
                 is_browser = bool(fg.get("isBrowser"))
                 fg_proc = str(fg.get("processName") or "").lower()
-                is_list_heavy_app = fg_proc in ("taskmgr.exe",)
+                # SICUREZZA: queste app XAML/WinUI (Gestione attivita, Esplora file, Impostazioni)
+                # interpretano Ctrl+A come "seleziona tutto" sulla LISTA/GRIGLIA in primo piano,
+                # non sul campo di testo: alla cieca selezionerebbe tutti i processi/file/app!
+                is_list_heavy_app = fg_proc in ("taskmgr.exe", "explorer.exe", "systemsettings.exe")
                 val = str(text if text is not None else "")
 
                 if is_excel:
@@ -1916,16 +2249,15 @@ class DesktopBridgeApi:
                         pyautogui.press("tab")
                     return {"ok": True, "excelSafe": True, "usedUnicode": should_unicode}
 
-                # SICUREZZA TASK MANAGER / XAML: MAI inviare Ctrl+A in Gestione attivita (selezionerebbe tutti i processi!).
+                # SICUREZZA GESTIONE ATTIVITA / ESPLORA FILE / IMPOSTAZIONI: MAI Ctrl+A alla cieca
+                # (selezionerebbe tutti i processi, tutti i file o tutte le voci della lista!).
                 if replace_existing and not is_list_heavy_app:
                     pyautogui.hotkey("ctrl", "a")
                     time.sleep(prof["key_gap"])
                     pyautogui.press("backspace")
                     time.sleep(max(0.02, prof["key_gap"] * 0.6))
 
-                should_unicode = bool(
-                    use_unicode or is_browser or fg_proc in ("taskmgr.exe", "systemsettings.exe")
-                )
+                should_unicode = bool(use_unicode or is_browser or is_list_heavy_app)
                 if should_unicode:
                     self._send_unicode_text(val, char_delay=0.010 if prof["name"] == "safe" else 0.005)
                 else:
@@ -2346,6 +2678,30 @@ class DesktopBridgeApi:
             text_xml = raw_bytes.decode("utf-8")
         except Exception:
             text_xml = raw_bytes.decode("cp1252", errors="replace")
+        return self._parse_xml_fatturapa_text(text_xml, path)
+
+    def _parse_p7m_fatturapa(self, path: str) -> dict:
+        """Estrae il payload XML reale da una busta CAdES-BES (.xml.p7m) firmata digitalmente
+        e la interpreta come FatturaPA, cosi l'agente legge anche le fatture firmate dai
+        commercialisti senza doverle prima convertire manualmente in .xml!"""
+        raw_bytes = open(path, "rb").read()
+        xml_bytes = _extract_xml_from_p7m(raw_bytes)
+        try:
+            text_xml = xml_bytes.decode("utf-8")
+        except Exception:
+            text_xml = xml_bytes.decode("cp1252", errors="replace")
+        if "fatturaelettronica" not in text_xml.lower():
+            return {
+                "ok": False,
+                "error": "Payload XML FatturaPA non individuato nella busta .p7m (file non firmato CAdES o corrotto).",
+            }
+        result = self._parse_xml_fatturapa_text(text_xml, path)
+        if isinstance(result, dict) and result.get("ok"):
+            result["format"] = f"{result.get('format', 'xml')}_p7m"
+            result["extractedFromP7m"] = True
+        return result
+
+    def _parse_xml_fatturapa_text(self, text_xml: str, path: str) -> dict:
         root = ET.fromstring(text_xml.encode("utf-8"))
 
         def _local(tag: str) -> str:
@@ -2812,6 +3168,14 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
             elif route == "/apps/open":
                 res = api.open_direct_app(str(body.get("appName") or ""))
                 self._send_json(200, res)
+            elif route == "/ui/remember-location":
+                res = api.remember_location(
+                    label=str(body.get("label") or ""),
+                    x=int(body.get("x", -1)),
+                    y=int(body.get("y", -1)),
+                    note=str(body.get("note") or ""),
+                )
+                self._send_json(200, res)
             elif route == "/action/click":
                 res = api.execute_click(
                     body.get("x", 0),
@@ -2884,27 +3248,6 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     str(body.get("speed") or ""),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
-            elif route == "/files/list":
-                res = api.list_local_files(
-                    folder=str(body.get("folder") or ""),
-                    pattern=str(body.get("pattern") or ""),
-                    max_items=int(body.get("maxItems", 60)),
-                )
-                self._send_json(200 if res.get("ok") else 400, res)
-            elif route == "/files/read":
-                res = api.read_local_file(
-                    file_path=str(body.get("filePath") or body.get("path") or ""),
-                    sheet_name=str(body.get("sheetName") or ""),
-                    max_rows=int(body.get("maxRows", 120)),
-                )
-                self._send_json(200 if res.get("ok") else 400, res)
-            elif route == "/excel/com":
-                res = api.excel_com_action(
-                    action=str(body.get("action") or "read"),
-                    updates=body.get("updates", []),
-                    save=bool(body.get("save", False)),
-                )
-                self._send_json(200 if res.get("ok") else 400, res)
             elif route == "/files/list":
                 res = api.list_local_files(
                     folder=str(body.get("folder") or ""),

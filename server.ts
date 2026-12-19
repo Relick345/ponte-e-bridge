@@ -14,6 +14,7 @@ import {
   Type,
 } from '@google/genai';
 import type { FunctionDeclaration, LiveServerMessage } from '@google/genai';
+import Anthropic from '@anthropic-ai/sdk';
 import { APP_RELEASE_DATE, APP_RELEASE_NOTES, APP_VERSION } from './src/version.ts';
 import { buildAppDesktopPy } from './src/utils/desktopRuntimeSource.ts';
 import { selectActiveSkillPlugins } from './src/utils/agentSkills.ts';
@@ -39,6 +40,67 @@ const liveAi = new GoogleGenAI({
   apiVersion: 'v1beta',
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
+
+// Secondary planner provider (opt-in): used ONLY as an automatic fallback for /api/agent-step
+// when Gemini fails or times out twice in a row. Absent ANTHROPIC_API_KEY, behavior is 100%
+// identical to the Gemini-only path (no new failure modes introduced).
+// ANTHROPIC_BASE_URL is optional: it lets this same client talk to ANY Anthropic-Messages-API
+// compatible local proxy/router (e.g. a self-hosted multi-model gateway) instead of api.anthropic.com —
+// just point it at the proxy's host root (no trailing "/v1", the SDK appends "/v1/messages" itself).
+const anthropicClient = process.env.ANTHROPIC_API_KEY
+  ? new Anthropic({
+      apiKey: process.env.ANTHROPIC_API_KEY,
+      ...(process.env.ANTHROPIC_BASE_URL ? { baseURL: process.env.ANTHROPIC_BASE_URL } : {}),
+    })
+  : null;
+const CLAUDE_PLANNER_MODEL = process.env.CLAUDE_PLANNER_MODEL || 'claude-sonnet-5-5';
+
+/**
+ * Runs one autonomous-agent planning step on Claude, used as a fallback when the Gemini
+ * planner fails or times out. Mirrors the Gemini call's inputs/outputs so the caller can
+ * treat both providers interchangeably (same `{ output_text }` shape, same JSON contract
+ * enforced purely via the shared system/user prompt).
+ */
+async function runClaudeAgentStep(
+  systemInstruction: string,
+  userPrompt: string,
+  imgBase64: string,
+  mimeType: string
+): Promise<{ output_text: string }> {
+  if (!anthropicClient) {
+    throw new Error('Claude non configurato (ANTHROPIC_API_KEY mancante sul server).');
+  }
+  const safeMediaType = (
+    ['image/jpeg', 'image/png', 'image/webp'] as const
+  ).includes(mimeType as 'image/jpeg' | 'image/png' | 'image/webp')
+    ? (mimeType as 'image/jpeg' | 'image/png' | 'image/webp')
+    : 'image/jpeg';
+
+  const response = await anthropicClient.messages.create({
+    model: CLAUDE_PLANNER_MODEL,
+    max_tokens: 1500,
+    system: systemInstruction,
+    messages: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'image',
+            source: { type: 'base64', media_type: safeMediaType, data: imgBase64 },
+          },
+          {
+            type: 'text',
+            text: `${userPrompt}\n\nRispondi ESCLUSIVAMENTE con un oggetto JSON valido (nessun markdown, nessun testo fuori dal JSON).`,
+          },
+        ],
+      },
+    ],
+  });
+
+  const textBlock = response.content.find((block) => block.type === 'text');
+  const output_text = textBlock && 'text' in textBlock ? textBlock.text : '';
+  return { output_text };
+}
 
 interface CompareScreenRequest {
   mode: 'split_single' | 'dual_images' | 'image_and_xml';
@@ -362,14 +424,14 @@ const DESKTOP_CONTROL_TOOLS: FunctionDeclaration[] = [
   {
     name: 'close_or_manage_window',
     description:
-      'Strumento istantaneo (Win32 nativo in ~20ms) per chiudere ("close"), ridurre a icona ("minimize"), ingrandire ("maximize"), portare in primo piano ("focus"), chiudere scheda browser ("close_tab"), mostrare Desktop ("show_desktop") o cambiare finestra ("switch_window"). Funziona anche sulle finestre ridotte a icona, può chiuderle TUTTE in un colpo solo con closeAll=true e NON chiude MAI Ponte e-Bridge.',
+      'Strumento istantaneo (Win32 nativo in ~20ms) per chiudere ("close"), ridurre a icona ("minimize"), ingrandire ("maximize"), portare in primo piano ("focus"), affiancare a META schermo a sinistra ("snap_left") o a destra ("snap_right") per confrontare due finestre fianco a fianco (es. Agenzia delle Entrate a sinistra ed e-Bridge a destra), chiudere scheda browser ("close_tab"), mostrare Desktop ("show_desktop") o cambiare finestra ("switch_window"). Funziona anche sulle finestre ridotte a icona, può chiuderle TUTTE in un colpo solo con closeAll=true e NON chiude MAI Ponte e-Bridge.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         action: {
           type: Type.STRING,
           description:
-            'Una tra: "close", "minimize", "maximize", "focus", "close_tab", "show_desktop", "switch_window".',
+            'Una tra: "close", "minimize", "maximize", "focus", "snap_left", "snap_right", "close_tab", "show_desktop", "switch_window". Per confrontare 2 finestre: chiama 2 volte, una con "snap_left" sulla prima finestra e una con "snap_right" sulla seconda.',
         },
         windowDescription: {
           type: Type.STRING,
@@ -885,6 +947,7 @@ Regole FERREE:
           isBrowser?: boolean;
         };
         foregroundControls?: ForegroundControlBox[];
+        rememberedHints?: Array<{ label?: string; x?: number; y?: number; note?: string }>;
         queueState?: AgentQueueItem[];
         stuckCount?: number;
         episodicMemory?: string[];
@@ -966,6 +1029,14 @@ Regole FERREE:
               .join('\n')
           : '(Usa griglia 0..1000 o Micro-Zoom 4x)';
 
+      const hintsText =
+        Array.isArray(body.rememberedHints) && body.rememberedHints.length > 0
+          ? body.rememberedHints
+              .slice(0, 20)
+              .map((h) => `- "${h.label || ''}" -> (${h.x},${h.y})${h.note ? ` (${h.note})` : ''}`)
+              .join('\n')
+          : '';
+
       const queueText =
         incomingQueue.length > 0
           ? incomingQueue
@@ -1027,7 +1098,8 @@ ${skillSelection.promptBlock}
 - type_text: {type,label,text,replaceExisting?,pressEnter?,pressTabAfter?,useUnicode?}
 - press_keys: {type,label,keys:["ctrl","f"],repeat?:1}
 - scroll: {type,label,x,y,direction:"down"|"up",amount?:5}
-- manage_window: {type,label,windowAction:"focus"|"maximize"|"minimize"|"close",target,closeAll?:false}
+- manage_window: {type,label,windowAction:"focus"|"maximize"|"minimize"|"close"|"snap_left"|"snap_right",target,closeAll?:false} (snap_left/snap_right affiancano la finestra a META schermo — usali per confrontare AdE ed e-Bridge fianco a fianco!)
+- remember_location: {type,label,x,y,note?} (SALVA PERMANENTEMENTE su disco la posizione 0..1000 di un campo/pulsante appena trovato con successo, es. label:"pulsante salva fattura". La chiave dell'app viene rilevata automaticamente dalla finestra realmente in primo piano, non va indicata. La prossima volta che vedi "LIBRERIA POSIZIONI CONOSCIUTE" nel prompt con questo label, vacci DIRETTAMENTE invece di rifare vision da zero!)
 - open_app: {type,label,target} | wait: {type,label,waitMs:1000}
 
 MAI status="done" finché esistono elementi pending/active in queueState o senza verifica visiva finale (finalAuditPassed:true, actions:[]).`;
@@ -1044,7 +1116,7 @@ MAI status="done" finché esistono elementi pending/active in queueState o senza
       const userPrompt = `OBIETTIVO: ${goal}
 ${body.details ? `DETTAGLI: ${String(body.details).slice(0, 450)}\n` : ''}${body.userNote ? `NOTA UTENTE: ${String(body.userNote).slice(0, 350)}\n` : ''}STEP: ${stepNumber}/${maxSteps} (Stuck=${stuckCount}) | ${fgText}${cursorText}
 FINESTRE:\n${windowsText}
-${Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0 ? `CONTROLLI WIN32:\n${controlsText}\n` : ''}CODA:\n${queueText}
+${Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0 ? `CONTROLLI WIN32:\n${controlsText}\n` : ''}${hintsText ? `LIBRERIA POSIZIONI CONOSCIUTE (vacci diretto invece di rifare vision da zero!):\n${hintsText}\n` : ''}CODA:\n${queueText}
 ${body.lastFileContent ? `DATI FILE/EXCEL LETTI NATIVAMENTE:\n${String(body.lastFileContent).slice(0, 2600)}\n` : ''}${body.lastReadBack ? `READ-BACK: "${String(body.lastReadBack).slice(0, 500)}"\n` : ''}SCRATCHPAD:\n${body.scratchpad ? String(body.scratchpad).slice(0, 1800) : '(Vuoto — Step 1: leggi file reali o confronta sorgente/destinazione, annota differenze e agisci subito!)'}
 STORICO:\n${historyText}
 ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 600) : 'Avvio.'}`;
@@ -1065,7 +1137,8 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
           store: false,
         });
 
-      let interaction;
+      let interaction: { output_text?: string };
+      let plannerProvider: 'gemini' | 'claude' = 'gemini';
       try {
         const primaryBudgetMs = thinkingLevel === 'minimal' ? 24000 : 18000;
         interaction = await withTimeout(
@@ -1078,11 +1151,25 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
           `Primary /api/agent-step (${thinkingLevel}) failed or timed out, falling back immediately to minimal:`,
           firstErr instanceof Error ? firstErr.message : firstErr
         );
-        interaction = await withTimeout(
-          runPlannerInteraction('minimal'),
-          24000,
-          'agent-step(minimal-fallback)'
-        );
+        try {
+          interaction = await withTimeout(
+            runPlannerInteraction('minimal'),
+            24000,
+            'agent-step(minimal-fallback)'
+          );
+        } catch (secondErr: unknown) {
+          if (!anthropicClient) throw secondErr;
+          console.warn(
+            'Gemini planner failed twice in /api/agent-step, falling back to Claude:',
+            secondErr instanceof Error ? secondErr.message : secondErr
+          );
+          interaction = await withTimeout(
+            runClaudeAgentStep(systemInstruction, userPrompt, img, mime),
+            30000,
+            'agent-step(claude-fallback)'
+          );
+          plannerProvider = 'claude';
+        }
       }
 
       const rawText = interaction.output_text?.trim();
@@ -1138,6 +1225,7 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
         finalAuditPassed: status === 'done' ? Boolean(parsed.finalAuditPassed) : false,
         userMessage: String(parsed.userMessage || ''),
         actions: clampedActions,
+        plannerProvider,
       });
     } catch (err: unknown) {
       const errObj = err as { status?: number; message?: string };

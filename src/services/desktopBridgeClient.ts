@@ -730,7 +730,7 @@ export async function executeDesktopToolCall(
     // FAST PATH: Native Win32 window control (close / minimize / maximize / focus) in ~20ms!
     // Handles BOTH visible AND minimized windows, supports closing ALL matching windows at once,
     // and NEVER closes Ponte e-Bridge itself!
-    if (['close', 'minimize', 'maximize', 'focus', 'restore'].includes(action)) {
+    if (['close', 'minimize', 'maximize', 'focus', 'restore', 'snap_left', 'snap_right'].includes(action)) {
       const nativeRes = await postBridgeAction('/windows/manage', {
         action,
         target: winDesc,
@@ -780,6 +780,12 @@ export async function executeDesktopToolCall(
             ? 'Ridotta a icona'
             : action === 'maximize'
             ? 'Ingrandita'
+            : action === 'snap_left'
+            ? 'Affiancata a sinistra'
+            : action === 'snap_right'
+            ? 'Affiancata a destra'
+            : action === 'restore'
+            ? 'Ripristinata'
             : 'Portata in primo piano';
         return {
           ok: true,

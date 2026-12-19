@@ -4,6 +4,7 @@ import {
   NumberingGap,
   ParsedInvoice,
   RegistryContact,
+  VatSummaryLine,
 } from '../types/invoice';
 
 const MOJIBAKE_MAP: [RegExp, string][] = [
@@ -46,6 +47,44 @@ export function fixMojibake(str: string): string {
     out = out.replace(pattern, replacement);
   }
   return out.replace(/\s{2,}/g, ' ').trim();
+}
+
+/** Keyword → Natura IVA code map, checked in order against RiferimentoNormativo text (Italian). */
+const NATURA_KEYWORD_RULES: [RegExp, string][] = [
+  [/san\s*marino/i, 'N3.3'],
+  [/intracomunitari/i, 'N3.2'],
+  [/esportazion/i, 'N3.1'],
+  [/dichiarazion[ei]\s+d['’]?\s*intento|plafond/i, 'N3.5'],
+  [/regime\s+del\s+margine/i, 'N5'],
+  [/invers(ione)?\s+contabile|revers[e]?\s*charge/i, 'N6.1'],
+  [/art\.?\s*15|escluse/i, 'N1'],
+  [/art\.?\s*10|esente/i, 'N4'],
+  [/regime\s+forfettari|regime\s+dei\s+minimi/i, 'N2.2'],
+];
+
+/**
+ * Infers which Natura IVA code a 0%-rate summary row is missing, instead of always
+ * defaulting to N2.2. Prefers a matching line-level Natura already present on the invoice
+ * (strong signal), then keyword matches in RiferimentoNormativo (medium signal), and only
+ * falls back to a generic default when neither clue is available (flagged as not confident).
+ */
+export function inferNaturaIva(
+  invoice: ParsedInvoice,
+  summary: VatSummaryLine
+): { code: string; confident: boolean; reason: string } {
+  const lineMatch = invoice.linee.find((l) => l.natura && l.aliquotaIVA === summary.aliquotaIVA);
+  if (lineMatch?.natura) {
+    return { code: lineMatch.natura, confident: true, reason: `una riga analoga (${lineMatch.descrizione.slice(0, 40)})` };
+  }
+
+  const normativo = summary.riferimentoNormativo || '';
+  for (const [pattern, code] of NATURA_KEYWORD_RULES) {
+    if (pattern.test(normativo)) {
+      return { code, confident: true, reason: `il riferimento normativo "${normativo.slice(0, 60)}"` };
+    }
+  }
+
+  return { code: 'N2.2', confident: false, reason: 'nessun indizio disponibile' };
 }
 
 /**
@@ -299,19 +338,25 @@ export function analyzeInvoiceAnomalies(
     });
   }
 
-  // 8. Missing Natura IVA on 0% rate
-  const missingNatura = invoice.riepilogoIva.some((r) => r.aliquotaIVA === 0 && !r.natura);
-  if (missingNatura) {
+  // 8. Missing Natura IVA on 0% rate — try to infer the real code from available clues
+  // (a matching line-level Natura, or keywords in RiferimentoNormativo) before ever
+  // falling back to a blind guess, and mark low-confidence guesses as NOT auto-fixable
+  // so an accountant reviews them instead of a wrong code being bulk-applied.
+  const zeroRateSummaries = invoice.riepilogoIva.filter((r) => r.aliquotaIVA === 0 && !r.natura);
+  if (zeroRateSummaries.length > 0) {
+    const inferred = inferNaturaIva(invoice, zeroRateSummaries[0]);
     anomalies.push({
       id: `${invoice.id}_natura`,
       code: 'MISSING_NATURA_IVA',
       severity: 'warning',
       field: 'riepilogoIva',
       title: 'Codice Natura IVA mancante per aliquota 0%',
-      description: 'Presente un riepilogo con aliquota 0,00% senza codice Natura (es. N2.2, N4, N6.7). Necessario per la registrazione nei registri IVA e-Bridge.',
+      description: inferred.confident
+        ? `Codice Natura mancante sul riepilogo 0,00% — dedotto "${inferred.code}" da ${inferred.reason}.`
+        : `Presente un riepilogo con aliquota 0,00% senza codice Natura (es. N2.2, N4, N6.1). Nessun riferimento normativo o riga analoga trovati: "${inferred.code}" è solo un'ipotesi di partenza, verificare manualmente prima di confermare.`,
       originalValue: 'Nessuna Natura',
-      suggestedValue: 'N2.2',
-      autoFixable: true,
+      suggestedValue: inferred.code,
+      autoFixable: inferred.confident,
       resolved: false,
     });
   }

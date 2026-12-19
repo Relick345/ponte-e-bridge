@@ -1,0 +1,254 @@
+#!/usr/bin/env -S npx tsx
+/**
+ * Lightweight end-to-end self-test for Ponte e-Bridge.
+ *
+ * There is no test framework in this repo (no vitest/jest). This script exercises the
+ * highest-risk, hardest-to-verify-by-eye pieces of the autonomous desktop agent without
+ * needing a real Windows machine: CAdES .p7m extraction (TS vs the generated Python port
+ * must agree byte-for-byte), anomaly detection (Natura IVA inference), the generated
+ * Windows runtime source (DPI awareness, UIA, Ctrl+A guards, no dead code), and that the
+ * Express server still boots and answers requests after the provider-abstraction changes.
+ *
+ * Run with: npm run selftest
+ */
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { extractXmlFromP7M } from '../src/utils/fatturaParser.ts';
+import { analyzeInvoiceAnomalies, inferNaturaIva } from '../src/utils/anomalyEngine.ts';
+import type { ParsedInvoice, VatSummaryLine } from '../src/types/invoice.ts';
+import { buildAppDesktopPy, buildLauncherBootPy } from '../src/utils/desktopRuntimeSource.ts';
+import { selectActiveSkillPlugins } from '../src/utils/agentSkills.ts';
+
+let failures = 0;
+let passed = 0;
+
+function check(label: string, cond: boolean, detail?: string): void {
+  if (cond) {
+    passed++;
+    console.log(`  OK  ${label}`);
+  } else {
+    failures++;
+    console.error(`  FAIL ${label}${detail ? ` — ${detail}` : ''}`);
+  }
+}
+
+function section(title: string): void {
+  console.log(`\n== ${title} ==`);
+}
+
+// ---------------------------------------------------------------------------------------
+section('1. Estrazione CAdES .p7m (TS vs porting Python)');
+// ---------------------------------------------------------------------------------------
+
+const XML_START = '<?xml version="1.0" encoding="UTF-8"?><p:FatturaElettronica versione="FPR12">';
+const XML_MIDDLE =
+  '<FatturaElettronicaHeader><CedentePrestatore><DatiAnagrafici><IdFiscaleIVA><IdPaese>IT</IdPaese><IdCodice>01234567890</IdCodice></IdFiscaleIVA></DatiAnagrafici></CedentePrestatore></FatturaElettronicaHeader>';
+const XML_END = '</p:FatturaElettronica>';
+const EXPECTED_CLEAN_XML = (XML_START + XML_MIDDLE + XML_END).trim();
+
+function buildSyntheticP7mBytes(): Uint8Array {
+  const junkPrefix = Uint8Array.from([0x30, 0x82, 0x01, 0x02, 0x06, 0x09, 0x2a]);
+  const octetMarker82 = Uint8Array.from([0x04, 0x82, 0x12, 0x34]); // "\x04\x82xx" chunk header
+  const octetMarker81 = Uint8Array.from([0x04, 0x81, 0x56]); // "\x04\x81x" chunk header
+  const strayControlByte = Uint8Array.from([0x02]);
+  const trailingJunk = Uint8Array.from([0x30, 0x00]);
+
+  const enc = new TextEncoder();
+  return Uint8Array.from([
+    ...junkPrefix,
+    ...enc.encode(XML_START),
+    ...octetMarker82,
+    ...enc.encode(XML_MIDDLE),
+    ...octetMarker81,
+    ...strayControlByte,
+    ...enc.encode(XML_END),
+    ...trailingJunk,
+  ]);
+}
+
+const syntheticBytes = buildSyntheticP7mBytes();
+const tsResult = extractXmlFromP7M(syntheticBytes);
+check('TS extractXmlFromP7M rimuove i marcatori ASN.1 e i byte di controllo', tsResult.xml === EXPECTED_CLEAN_XML, `got: ${tsResult.xml.slice(0, 120)}`);
+
+// Extract the standalone Python function from the generated runtime and run it under
+// python3 in isolation (the full app_desktop.py imports ctypes.windll at module scope,
+// which does not exist off Windows, so it cannot be imported directly on this machine).
+const generatedPy = buildAppDesktopPy('2.11.0');
+const funcMatch = generatedPy.match(/def _extract_xml_from_p7m\(raw_bytes: bytes\) -> bytes:[\s\S]*?\n\n\n/);
+check('Python _extract_xml_from_p7m trovata nel runtime generato', Boolean(funcMatch));
+
+let pyResultXml = '';
+if (funcMatch) {
+  const tmpDir = mkdtempSync(path.join(tmpdir(), 'pebridge-selftest-'));
+  try {
+    const driverPath = path.join(tmpDir, 'p7m_driver.py');
+    const inputPath = path.join(tmpDir, 'input.bin');
+    writeFileSync(
+      driverPath,
+      `import re\nimport base64\nimport sys\n\n${funcMatch[0]}\nwith open(sys.argv[1], 'rb') as f:\n    data = f.read()\nsys.stdout.buffer.write(_extract_xml_from_p7m(data))\n`
+    );
+    writeFileSync(inputPath, Buffer.from(syntheticBytes));
+    const proc = spawnSync('python3', [driverPath, inputPath], { encoding: 'utf-8' });
+    check('Script driver Python eseguito senza errori', proc.status === 0, proc.stderr?.slice(0, 400));
+    pyResultXml = (proc.stdout || '').trim();
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+check('Python _extract_xml_from_p7m produce lo stesso XML pulito atteso', pyResultXml === EXPECTED_CLEAN_XML, `got: ${pyResultXml.slice(0, 120)}`);
+check('TS e Python concordano byte-per-byte sullo stesso input', tsResult.xml === pyResultXml);
+
+// ---------------------------------------------------------------------------------------
+section('2. Disambiguazione Natura IVA (anomalyEngine)');
+// ---------------------------------------------------------------------------------------
+
+function makeInvoiceStub(overrides: Partial<ParsedInvoice>): ParsedInvoice {
+  const base: ParsedInvoice = {
+    id: 'test-1',
+    fileName: 'test.xml',
+    direction: 'passiva',
+    numero: '1',
+    data: '2026-01-01',
+    tipoDocumento: 'TD01',
+    cedente: { denominazione: 'ACME SRL', partitaIva: '01234567890', codiceFiscale: '' } as any,
+    cessionario: { denominazione: 'STUDIO', partitaIva: '09876543210', codiceFiscale: '' } as any,
+    linee: [],
+    riepilogoIva: [],
+    totaleDocumento: 0,
+    anomalie: [],
+    changeLog: [],
+  } as unknown as ParsedInvoice;
+  return { ...base, ...overrides };
+}
+
+// 2a. Line-level Natura match should be a confident, auto-fixable suggestion.
+const invoiceWithLineHint = makeInvoiceStub({
+  linee: [{ numeroLinea: 1, descrizione: 'Esportazione merce extra-UE', quantita: 1, unitaMisura: 'NR', natura: 'N3.1', aliquotaIVA: 0 } as any],
+  riepilogoIva: [{ aliquotaIVA: 0, imponibile: 1000, imposta: 0 } as VatSummaryLine],
+});
+const inferredFromLine = inferNaturaIva(invoiceWithLineHint, invoiceWithLineHint.riepilogoIva[0]);
+check('inferNaturaIva usa la Natura di una riga analoga (N3.1) invece del default fisso', inferredFromLine.code === 'N3.1' && inferredFromLine.confident === true, JSON.stringify(inferredFromLine));
+
+// 2b. RiferimentoNormativo keyword match.
+const invoiceWithNormativo = makeInvoiceStub({
+  riepilogoIva: [{ aliquotaIVA: 0, imponibile: 1000, imposta: 0, riferimentoNormativo: 'Operazione di cessione intracomunitaria ai sensi art. 41' } as VatSummaryLine],
+});
+const inferredFromNormativo = inferNaturaIva(invoiceWithNormativo, invoiceWithNormativo.riepilogoIva[0]);
+check('inferNaturaIva riconosce "intracomunitaria" nel riferimento normativo (N3.2)', inferredFromNormativo.code === 'N3.2' && inferredFromNormativo.confident === true, JSON.stringify(inferredFromNormativo));
+
+// 2c. No clue at all: must fall back AND be flagged as not auto-fixable.
+const invoiceNoHint = makeInvoiceStub({
+  riepilogoIva: [{ aliquotaIVA: 0, imponibile: 1000, imposta: 0 } as VatSummaryLine],
+});
+const inferredNone = inferNaturaIva(invoiceNoHint, invoiceNoHint.riepilogoIva[0]);
+check('inferNaturaIva senza indizi resta un default esplicitamente NON affidabile', inferredNone.code === 'N2.2' && inferredNone.confident === false, JSON.stringify(inferredNone));
+
+const anomaliesNoHint = analyzeInvoiceAnomalies(invoiceNoHint, [], []);
+const natAnomaly = anomaliesNoHint.find((a) => a.code === 'MISSING_NATURA_IVA');
+check('L\'anomalia MISSING_NATURA_IVA a bassa confidenza non è autoFixable', Boolean(natAnomaly) && natAnomaly?.autoFixable === false);
+
+const anomaliesWithLineHint = analyzeInvoiceAnomalies(invoiceWithLineHint, [], []);
+const natAnomaly2 = anomaliesWithLineHint.find((a) => a.code === 'MISSING_NATURA_IVA');
+check('L\'anomalia MISSING_NATURA_IVA ad alta confidenza (riga analoga) È autoFixable', Boolean(natAnomaly2) && natAnomaly2?.autoFixable === true);
+
+// ---------------------------------------------------------------------------------------
+section('3. Runtime Windows generato (desktopRuntimeSource.ts)');
+// ---------------------------------------------------------------------------------------
+
+check('DPI Per-Monitor-V2 impostato (SetProcessDpiAwarenessContext -4)', generatedPy.includes('SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))'));
+check('Bordo blu invisibile alle catture (WDA_EXCLUDEFROMCAPTURE)', generatedPy.includes('WDA_EXCLUDEFROMCAPTURE'));
+check('Click fisico via Win32 SetCursorPos/SendInput (non pyautogui.moveTo)', generatedPy.includes('SetCursorPos') && generatedPy.includes('SendInput'));
+check('Guardia Ctrl+A copre Gestione attività, Esplora File e Impostazioni', /is_list_heavy_app = fg_proc in \("taskmgr\.exe", "explorer\.exe", "systemsettings\.exe"\)/.test(generatedPy));
+check('Ispezione UI Automation reale presente (comtypes)', generatedPy.includes('_uia_controls') && generatedPy.includes('comtypes.client'));
+check('EnumChildWindows resta il percorso veloce per le app classiche', generatedPy.includes('_win32_child_controls') && generatedPy.includes('EnumChildWindows'));
+check('Estrazione .p7m presente nel runtime Python', generatedPy.includes('_extract_xml_from_p7m') && generatedPy.includes('_parse_p7m_fatturapa'));
+check('Scrittura Excel COM preserva gli zeri iniziali (NumberFormat testo)', generatedPy.includes("NumberFormat = '@'"));
+check('Nessun handler di route duplicato nel router do_POST', (generatedPy.match(/elif route == "\/files\/read":/g) || []).length === 1);
+
+const generatedLauncher = buildLauncherBootPy();
+check('launcher_boot.py generato correttamente', generatedLauncher.includes('app_desktop.py') && generatedLauncher.length > 500);
+
+// ---------------------------------------------------------------------------------------
+section('4. Composizione prompt agente (agentSkills.ts)');
+// ---------------------------------------------------------------------------------------
+
+const skillSelectionExcel = selectActiveSkillPlugins({ goal: 'Confronta la fattura con il foglio Excel aperto', foregroundWindow: { isDesktopExcel: true } });
+check('Skill Excel attivata per un obiettivo su Excel Desktop', skillSelectionExcel.activeSkillIds.includes('skill_spreadsheet_master'));
+
+const skillSelectionRdp = selectActiveSkillPlugins({ goal: 'Inserisci i dati in Buffetti e-Bridge via Remote Desktop' });
+check('Skill e-Bridge/RDP attivata per un obiettivo su Remote Desktop', skillSelectionRdp.activeSkillIds.includes('skill_erp_ebridge_rdp'));
+check('Il prompt composto non contiene mai un rifiuto pre-scritto', !skillSelectionRdp.promptBlock.toLowerCase().includes('non posso'));
+
+// ---------------------------------------------------------------------------------------
+section('5. Compilazione Python (py_compile) senza warning');
+// ---------------------------------------------------------------------------------------
+
+{
+  const tmpDir = mkdtempSync(path.join(tmpdir(), 'pebridge-pycompile-'));
+  try {
+    writeFileSync(path.join(tmpDir, 'app_desktop.py'), generatedPy);
+    writeFileSync(path.join(tmpDir, 'launcher_boot.py'), generatedLauncher);
+    const proc = spawnSync('python3', ['-W', 'error', '-m', 'py_compile', 'app_desktop.py', 'launcher_boot.py'], {
+      cwd: tmpDir,
+      encoding: 'utf-8',
+    });
+    check('app_desktop.py e launcher_boot.py compilano senza SyntaxWarning/errori', proc.status === 0, proc.stderr?.slice(0, 600));
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------------------
+section('6. Avvio reale del server Express (/api/health)');
+// ---------------------------------------------------------------------------------------
+
+await new Promise<void>((resolve) => {
+  const repoRoot = path.resolve(import.meta.dirname, '..');
+  const port = 38213 + Math.floor(Math.random() * 500);
+  // Spawn the local tsx binary directly (not via `npx`, which forks its own child process
+  // that SIGTERM/SIGKILL on the npx process itself would not reliably reach, leaving an
+  // orphaned server listening on the port behind).
+  const child = spawn(path.join(repoRoot, 'node_modules', '.bin', 'tsx'), ['server.ts'], {
+    cwd: repoRoot,
+    env: { ...process.env, PORT: String(port), NODE_ENV: 'production' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let settled = false;
+  const finish = (ok: boolean, detail?: string) => {
+    if (settled) return;
+    settled = true;
+    check('Il server si avvia e risponde su /api/health', ok, detail);
+    child.kill('SIGKILL');
+    resolve();
+  };
+
+  const timeout = setTimeout(() => finish(false, 'timeout dopo 15s'), 15000);
+
+  child.stdout?.on('data', async (chunk: Buffer) => {
+    if (chunk.toString().includes('listening on')) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+        const body = (await res.json()) as { ok?: boolean; version?: string };
+        clearTimeout(timeout);
+        finish(res.ok && body.ok === true, JSON.stringify(body));
+      } catch (err) {
+        clearTimeout(timeout);
+        finish(false, err instanceof Error ? err.message : String(err));
+      }
+    }
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    const text = chunk.toString();
+    if (/Error|ERR_/.test(text) && !settled) {
+      clearTimeout(timeout);
+      finish(false, text.slice(0, 400));
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+console.log(`\n${passed} ok, ${failures} falliti.`);
+process.exit(failures > 0 ? 1 : 0);

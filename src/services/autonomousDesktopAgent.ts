@@ -66,6 +66,7 @@ export interface AgentActionItem {
     | 'press_keys'
     | 'scroll'
     | 'manage_window'
+    | 'remember_location'
     | 'open_app'
     | 'wait';
   label: string;
@@ -89,9 +90,10 @@ export interface AgentActionItem {
   repeat?: number;
   direction?: 'up' | 'down';
   amount?: number;
-  windowAction?: 'focus' | 'maximize' | 'minimize' | 'close';
+  windowAction?: 'focus' | 'maximize' | 'minimize' | 'close' | 'snap_left' | 'snap_right';
   target?: string;
   closeAll?: boolean;
+  note?: string;
   waitMs?: number;
   maxWaitMs?: number;
   expectChange?: boolean;
@@ -120,6 +122,8 @@ export interface AgentStepApiResponse {
   finalAuditPassed: boolean;
   userMessage: string;
   actions: AgentActionItem[];
+  /** Which AI provider actually answered this step ('gemini' normally, 'claude' only on automatic fallback). */
+  plannerProvider?: 'gemini' | 'claude';
 }
 
 export interface AutonomousRunCallbacks {
@@ -146,11 +150,6 @@ export interface AutonomousEngineDeps {
     timeoutMs?: number,
     opts?: { maxSide?: number; quality?: number }
   ) => Promise<string | null>;
-  fetchScreenshotWithMeta?: (
-    hd?: boolean,
-    timeoutMs?: number,
-    opts?: { maxSide?: number; quality?: number }
-  ) => Promise<DesktopScreenshotMeta | null>;
   fetchScreenshotWithMeta?: (
     hd?: boolean,
     timeoutMs?: number,
@@ -728,6 +727,25 @@ async function executeSingleAgentAction(
     return { ok: false, detail: `Finestra "${action.target || ''}" non trovata: ${res.error || 'errore'}` };
   }
 
+  if (action.type === 'remember_location') {
+    const res = await deps.postBridgeAction(
+      '/ui/remember-location',
+      {
+        label: String(action.label || ''),
+        x: Number(action.x ?? -1),
+        y: Number(action.y ?? -1),
+        note: String(action.note || ''),
+      },
+      4000
+    );
+    return {
+      ok: Boolean(res.ok),
+      detail: res.ok
+        ? `Posizione "${action.label || ''}" salvata in libreria permanente`
+        : `Errore memorizzazione posizione: ${res.error || ''}`,
+    };
+  }
+
   if (action.type === 'open_app') {
     const appName = String(action.target || '').trim();
     const res = await deps.postBridgeAction('/apps/open', { appName });
@@ -998,7 +1016,9 @@ export async function runAutonomousDesktopLoop(
         ? deps.fetchScreenshotWithMeta!(true, 4500, { maxSide: timings.maxSide, quality: timings.quality })
         : deps.fetchScreenshot(true, 4500, { maxSide: timings.maxSide, quality: timings.quality }),
       deps.getBridgeJson('/windows', 1800),
-      deps.getBridgeJson('/windows/controls', 1200).catch(() => ({ ok: false, controls: [] })),
+      deps
+        .getBridgeJson('/windows/controls', 1200)
+        .catch(() => ({ ok: false, controls: [], rememberedHints: [] })),
     ]);
 
     const shotMeta: DesktopScreenshotMeta | null =
@@ -1073,6 +1093,11 @@ export async function runAutonomousDesktopLoop(
     const foregroundControls: ForegroundControlBox[] = Array.isArray(ctrlRes.controls)
       ? (ctrlRes.controls as ForegroundControlBox[]).slice(0, 40)
       : [];
+    const rememberedHints: Array<{ label?: string; x?: number; y?: number; note?: string }> = Array.isArray(
+      ctrlRes.rememberedHints
+    )
+      ? (ctrlRes.rememberedHints as Array<{ label?: string; x?: number; y?: number; note?: string }>).slice(0, 20)
+      : [];
 
     // 3. Query Enterprise HD Step Planner (/api/agent-step)
     const nextStepNum = cp.stepCount + 1;
@@ -1095,6 +1120,7 @@ export async function runAutonomousDesktopLoop(
         openWindows,
         foregroundWindow,
         foregroundControls,
+        rememberedHints,
         queueState: cp.queueState || [],
         stuckCount: consecutiveNoChange,
         episodicMemory: cp.episodicMemory || [],
