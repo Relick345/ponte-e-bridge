@@ -130,14 +130,43 @@ const SKILL_WINDOWS_ORCHESTRATOR: AgentSkillPlugin = {
 - Finestre (anche minimizzate): manage_window(focus|maximize|minimize|close, target, closeAll). App: open_app + wait_until_settled. In Gestione attività clicca la barra ricerca in alto (mai Ctrl+A sulla lista!).`,
 };
 
+const SKILL_BROWSER_MASTER: AgentSkillPlugin = {
+  id: 'skill_browser_master',
+  name: 'Browser & Siti Web (Chrome/Edge, YouTube, Google)',
+  priority: 80,
+  match: (h, ctx) =>
+    Boolean(ctx.foregroundWindow?.isBrowser) ||
+    /(chrome|edge|browser|youtube|google|sito|url|indirizzo|nuova scheda|ricerca web)/i.test(h),
+  prompt: `[SKILL: BROWSER E SITI WEB]
+- Barra indirizzi: Ctrl+L (o F6) la seleziona SEMPRE pronta per scrivere, anche senza sapere dov'è sullo schermo: più affidabile di un click a occhio.
+- Nuova scheda Ctrl+T, chiudi scheda Ctrl+W, cambia scheda Ctrl+Tab o Ctrl+1..8, trova nella pagina Ctrl+F, ricarica F5.
+- Per scrivere in un campo di un sito (es. box "Cerca" di YouTube): clicca ESATTAMENTE sul campo e verifica (screenshot o focusLikelyMissed) prima di digitare. Se il click manca il campo il focus resta sulla pagina: Ctrl+A selezionerebbe tutto il contenuto della pagina, non il campo.
+- YouTube: Spazio o K = play/pausa, F = schermo intero, M = muto, J/L = indietro/avanti 10s, frecce sinistra/destra = salta 5s, frecce su/giù = volume, / = metti a fuoco la ricerca del sito.
+- Siti non standard (gestionali web proprietari, portali PA): non esiste un layout da "ricordare" a memoria, guarda SEMPRE lo screenshot reale prima di cliccare.`,
+};
+
+const SKILL_UNIVERSAL_APP_CONVENTIONS: AgentSkillPlugin = {
+  id: 'skill_universal_app_conventions',
+  name: 'Convenzioni universali app Windows',
+  priority: 90,
+  alwaysOn: true,
+  match: () => true,
+  prompt: `[SKILL: CONVENZIONI UNIVERSALI APP WINDOWS]
+- Quasi ogni app Windows rispetta: Ctrl+S salva, Ctrl+Z annulla, Ctrl+C/Ctrl+V copia/incolla, Esc chiude un popup/dialog senza salvare, Invio conferma il dialog attivo, Alt+Tab cambia finestra, Win+D mostra il desktop.
+- Dialog standard (Salva con nome, Apri file, conferma): quasi sempre OK/Salva è a destra o in basso a destra, Annulla/Cancel accanto. Non inventare pulsanti che non vedi: guarda lo screenshot reale.
+- App mai vista prima: open_app o click per aprirla -> wait_until_settled -> guarda i CONTROLLI WIN32/UIA reali (get_foreground_controls), MAI un layout immaginato dal training: ogni programma può essere diverso da quello che ti aspetti.`,
+};
+
 export const ENTERPRISE_SKILL_REGISTRY: AgentSkillPlugin[] = [
   SKILL_COGNITIVE_ARCHITECT,
   SKILL_PRECISION_GROUNDING,
   SKILL_WAIT_AND_MULTIFILE_QUEUE,
+  SKILL_UNIVERSAL_APP_CONVENTIONS,
   SKILL_ERP_EBRIDGE_RDP,
   SKILL_FILE_OPS_AND_COMPARE,
   SKILL_SPREADSHEET_MASTER,
   SKILL_WINDOWS_ORCHESTRATOR,
+  SKILL_BROWSER_MASTER,
 ];
 
 export function buildReflexionDirective(
