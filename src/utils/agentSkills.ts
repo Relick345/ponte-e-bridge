@@ -61,10 +61,9 @@ const SKILL_PRECISION_GROUNDING: AgentSkillPlugin = {
   priority: 95,
   alwaysOn: true,
   match: () => true,
-  prompt: `[SKILL: PRECISIONE 0..1000 + MICRO-ZOOM 4x + READ-BACK]
-- Griglia 0..1000 (X sx->dx, Y alto->basso; linee 100, tratteggiate 50, tacche 25): punta al CENTRO cliccabile.
-- Bersaglio piccolo/mancato: usa zoom_click o zoom_set_cell con label precisa (zoom 4x sub-pixel).
-- Verifica esatta (zeri P.IVA, accenti, celle strette): read_selection. Se presenti CONTROLLI WIN32 NATIVI, usa le loro coordinate (0px errore).`,
+  prompt: `[SKILL: PRECISIONE 0..1000, CURSORE & MICRO-ZOOM]
+- Griglia 0..1000 ai 4 bordi (X sx->dx, Y alto->basso). Il cerchio rosso+freccia bianca mostra il CURSORE REALE del mouse (e cursorPos).
+- Bersaglio piccolo/mancato: zoom_click o zoom_set_cell (4x sub-pixel). Se presenti CONTROLLI WIN32, usa le loro coordinate. Verifica esatta: read_selection.`,
 };
 
 const SKILL_WAIT_AND_MULTIFILE_QUEUE: AgentSkillPlugin = {
@@ -74,7 +73,7 @@ const SKILL_WAIT_AND_MULTIFILE_QUEUE: AgentSkillPlugin = {
   alwaysOn: true,
   match: () => true,
   prompt: `[SKILL: ATTESA & CODA MULTI-FILE]
-- Spinner/caricamento/RDP: chiama wait_until_settled(expectChange=true/false, maxWaitMs=12000) -> riparte da solo appena stabile.
+- Spinner/caricamento/RDP: wait_until_settled(expectChange=true/false, maxWaitMs=12000) -> riparte da solo appena stabile.
 - Più file/fatture: popola "queueState" al Step 1 (1 active + pending). Finito #1, segnalo "done", promuovi #2 "active" e aprilo subito. MAI "done" con elementi pending/active!`,
 };
 
@@ -83,12 +82,12 @@ const SKILL_FILE_OPS_AND_COMPARE: AgentSkillPlugin = {
   name: 'File Ops & Document Compare',
   priority: 85,
   match: (h) =>
-    /(file|cartell|spost|muov|trascin|drag|copia|incoll|rinomin|confront|compar|diff|identic|document|pdf|esplora|desktop|download|archivi|cerca)/i.test(
+    /(file|cartell|spost|muov|trascin|drag|copia|incoll|rinomin|confront|compar|diff|identic|document|pdf|xml|esplora|desktop|download|archivi|cerca)/i.test(
       h
     ),
-  prompt: `[SKILL: FILE, SPOSTAMENTO & CONFRONTO]
-- Sposta file: drag(fromX,fromY,toX,toY) oppure click -> Ctrl+X -> focus destinazione -> Ctrl+V. Rinomina: F2 -> type_text+Enter. Apri: doubleClick + wait_until_settled.
-- Confronto: affiancati -> mappa differenze al Step 1; finestre diverse -> leggi A nello scratchpad, passa a B e correggi. File enormi: Ctrl+F per saltare subito al dato.`,
+  prompt: `[SKILL: FILE REALI & CONFRONTO]
+- Lettura 100% ESATTA da disco (zero errori OCR!): usa list_local_files(folder:"desktop"|"downloads"|"documents") e read_local_file(filePath) per leggere nativamente .xlsx, .xml FatturaPA, .csv, .txt!
+- Sposta file su schermo: drag(fromX,fromY,toX,toY) o Ctrl+X/Ctrl+V. File lunghi a schermo: Ctrl+F.`,
 };
 
 const SKILL_SPREADSHEET_MASTER: AgentSkillPlugin = {
@@ -98,10 +97,9 @@ const SKILL_SPREADSHEET_MASTER: AgentSkillPlugin = {
   match: (h, ctx) =>
     Boolean(ctx.foregroundWindow?.isExcel || ctx.foregroundWindow?.isDesktopExcel) ||
     /(excel|foglio|cella|celle|tabella|calc|sheets|book |colonna|riga|csv|xlsx)/i.test(h),
-  prompt: `[SKILL: EXCEL / SHEETS]
-- Controlla intestazioni A,B,C e layout (scheda verticale vs tabella orizzontale). In colonne larghe clicca al CENTRO orizzontale della colonna alla Y della riga valore.
-- Usa excel_set_cell (o zoom_set_cell se righe strette). Nel browser MAI cellRef, Ctrl+G o Ctrl+A. Su Excel Desktop puoi usare cellRef ("B14").
-- Zeri iniziali (P.IVA): anteponi "'04829100963". Fogli: click linguetta o Ctrl+PageDown.`,
+  prompt: `[SKILL: EXCEL DESKTOP COM & EXCEL ONLINE]
+- Se Excel Desktop è aperto (excel.exe): usa SUBITO excel_com_read (legge TUTTE le celle) e excel_com_write(updates:[{cell:"B4",value:"..."}]) -> 100% precisione zero errori pixel, preserva zeri P.IVA!
+- Se Excel Online/Sheets nel browser: usa excel_set_cell / zoom_set_cell (MAI cellRef/Ctrl+G/Ctrl+A nel browser). Zeri P.IVA: anteponi "'04829100963".`,
 };
 
 const SKILL_ERP_EBRIDGE_RDP: AgentSkillPlugin = {
@@ -112,10 +110,10 @@ const SKILL_ERP_EBRIDGE_RDP: AgentSkillPlugin = {
     /(remote desktop|desktop remoto|mstsc|e-bridge|ebridge|buffetti|contabil|gestionale|test reale|rdp|fattur|agenzia|entrate|ade|corrispettiv|partita iva|p\.iva|natura iva|imponibil|aliquota)/i.test(
       h
     ),
-  prompt: `[SKILL: e-BRIDGE, RDP & AGENZIA ENTRATE]
-- RDP cliccabile come Windows locale: se Ctrl+V dà Δ0% usa useUnicode=true; su caricamenti usa wait_until_settled.
-- FatturaPA: accenti UTF-8 ("SocietÃ"->"Società"), date UTC -1g (GG/MM/AAAA), prefissi numero, TD01/04/24, P.IVA 11 cifre con zero iniziale, Natura IVA se Aliquota=0%, Imponibile+IVA=Totale.
-- Se requireSaveConfirm=true fermati prima di "Salva" in e-Bridge (needs_user_confirmation); altrimenti salva e apri la prossima.`,
+  prompt: `[SKILL: e-BRIDGE, RDP & LOGICA TAB]
+- In Buffetti e-Bridge / moduli RDP: clicca il PRIMO campo e poi muoviti di LOGICA con TAB usando tab_fill(x,y,fields:[{text,tabsBefore,confirmKey:"tab"}])! Meno click = zero errori pixel.
+- FatturaPA: leggi XML reale con read_local_file se su disco; correggi accenti UTF-8 ("SocietÃ"->"Società"), date GG/MM/AAAA, P.IVA 11 cifre, Natura IVA su 0%.
+- Se requireSaveConfirm=true fermati prima di "Salva" in e-Bridge (needs_user_confirmation).`,
 };
 
 const SKILL_WINDOWS_ORCHESTRATOR: AgentSkillPlugin = {
@@ -124,9 +122,9 @@ const SKILL_WINDOWS_ORCHESTRATOR: AgentSkillPlugin = {
   priority: 70,
   match: (h, ctx) =>
     (ctx.openWindows?.length || 0) >= 3 ||
-    /(finestr|scheda|tab|chiudi|apri|riduc|ingrand|browser|chrome|edge|esplora|popup|dialog)/i.test(h),
+    /(finestr|scheda|tab|chiudi|apri|riduc|ingrand|browser|chrome|edge|esplora|gestione|task|impostazion|popup|dialog)/i.test(h),
   prompt: `[SKILL: WINDOWS]
-- Finestre (anche minimizzate): manage_window(focus|maximize|minimize|close, target, closeAll). App: open_app + wait_until_settled. Tab: Ctrl+Tab/Ctrl+W. Popup: Escape.`,
+- Finestre (anche minimizzate): manage_window(focus|maximize|minimize|close, target, closeAll). App: open_app + wait_until_settled. In Gestione attività clicca la barra ricerca in alto (mai Ctrl+A sulla lista!).`,
 };
 
 export const ENTERPRISE_SKILL_REGISTRY: AgentSkillPlugin[] = [

@@ -889,6 +889,8 @@ Regole FERREE:
         stuckCount?: number;
         episodicMemory?: string[];
         lastReadBack?: string;
+        lastFileContent?: string;
+        cursorPos?: { x?: number; y?: number; screenW?: number; screenH?: number };
         recentHistory?: string[];
         lastStepFeedback?: string;
         userNote?: string;
@@ -1010,6 +1012,11 @@ ${skillSelection.promptBlock}
 {"status":"continue"|"done"|"needs_user_confirmation"|"wait_and_retry"|"blocked","thought":"breve analisi + coordinate","progressSummary":"stato breve","scratchpad":"[DIFF]/[OK]/[TODO] compatto","queueState":[{"id":"1","name":"...","status":"active"|"pending"|"done"|"failed"}],"finalAuditPassed":false,"userMessage":"solo se done/needs_user_confirmation/blocked","actions":[...]}
 
 [AZIONI DISPONIBILI]
+- list_local_files: {type,label,folder?:"desktop"|"downloads"|"documents"|path,pattern?}
+- read_local_file: {type,label,filePath,sheetName?} (legge nativamente .xlsx/.xml FatturaPA/.csv/.txt al 100%!)
+- excel_com_read: {type,label} (legge tutte le celle del Microsoft Excel Desktop aperto!)
+- excel_com_write: {type,label,updates:[{cell:"B4",value:"..."}],save?:false} (scrive istantaneamente su Excel Desktop!)
+- tab_fill: {type,label,x?,y?,fields:[{text,tabsBefore?:0,confirmKey?:"tab"|"enter"|"down"|"none",replaceExisting?:true}]} (navigazione logica a TAB in e-Bridge/RDP!)
 - excel_set_cell: {type,label,x,y,text,cellRef?(SOLO Excel Desktop, MAI browser!),confirmKey?:"enter"|"tab"|"down"|"none",useUnicode?}
 - zoom_set_cell / zoom_click: {type,label(descrizione visiva!),x,y,text?,doubleClick?,rightClick?,confirmKey?,useUnicode?}
 - click_and_type: {type,label,x,y,text,replaceExisting?,pressEnter?,pressTabAfter?,useUnicode?}
@@ -1025,11 +1032,20 @@ ${skillSelection.promptBlock}
 
 MAI status="done" finché esistono elementi pending/active in queueState o senza verifica visiva finale (finalAuditPassed:true, actions:[]).`;
 
+      const cursorText =
+        body.cursorPos && typeof body.cursorPos.x === 'number' && typeof body.cursorPos.y === 'number'
+          ? ` | CURSORE REALE: (${Math.round(body.cursorPos.x)},${Math.round(body.cursorPos.y)})${
+              body.cursorPos.screenW && body.cursorPos.screenH
+                ? ` su schermo ${body.cursorPos.screenW}x${body.cursorPos.screenH}`
+                : ''
+            }`
+          : '';
+
       const userPrompt = `OBIETTIVO: ${goal}
-${body.details ? `DETTAGLI: ${String(body.details).slice(0, 450)}\n` : ''}${body.userNote ? `NOTA UTENTE: ${String(body.userNote).slice(0, 350)}\n` : ''}STEP: ${stepNumber}/${maxSteps} (Stuck=${stuckCount}) | ${fgText}
+${body.details ? `DETTAGLI: ${String(body.details).slice(0, 450)}\n` : ''}${body.userNote ? `NOTA UTENTE: ${String(body.userNote).slice(0, 350)}\n` : ''}STEP: ${stepNumber}/${maxSteps} (Stuck=${stuckCount}) | ${fgText}${cursorText}
 FINESTRE:\n${windowsText}
 ${Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0 ? `CONTROLLI WIN32:\n${controlsText}\n` : ''}CODA:\n${queueText}
-${body.lastReadBack ? `READ-BACK: "${String(body.lastReadBack).slice(0, 500)}"\n` : ''}SCRATCHPAD:\n${body.scratchpad ? String(body.scratchpad).slice(0, 1800) : '(Vuoto — Step 1: confronta sorgente e destinazione, annota le differenze e agisci subito!)'}
+${body.lastFileContent ? `DATI FILE/EXCEL LETTI NATIVAMENTE:\n${String(body.lastFileContent).slice(0, 2600)}\n` : ''}${body.lastReadBack ? `READ-BACK: "${String(body.lastReadBack).slice(0, 500)}"\n` : ''}SCRATCHPAD:\n${body.scratchpad ? String(body.scratchpad).slice(0, 1800) : '(Vuoto — Step 1: leggi file reali o confronta sorgente/destinazione, annota differenze e agisci subito!)'}
 STORICO:\n${historyText}
 ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 600) : 'Avvio.'}`;
 

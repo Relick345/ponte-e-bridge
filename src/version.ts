@@ -1,7 +1,7 @@
-export const APP_VERSION = '2.9.0';
+export const APP_VERSION = '2.10.0';
 export const APP_RELEASE_DATE = '2026-12-19';
 export const APP_RELEASE_NOTES =
-  'Motore AI Autonomo fino a 5x più veloce (risposta in 2-5 secondi per passo invece di 40s), eliminazione definitiva del timeout pianificatore grazie al paracadute istantaneo lato server, compressione ultra-efficiente delle Skill Enterprise, immagini HD ottimizzate con Micro-Zoom 4x e massima reattività su Excel, Remote Desktop e Buffetti e-Bridge.';
+  'Precisione 1:1 al singolo pixel su monitor 2K/4K con DPI scaling (SetCursorPos + SendInput Win32 Per-Monitor V2), bordo blu invisibile negli screenshot AI (WDA_EXCLUDEFROMCAPTURE), cursore reale del mouse sempre visibile all AI, griglia pulita solo sui bordi esterni, protezione Ctrl+A in Gestione attività, lettura nativa di file reali (.xlsx, .xml FatturaPA, .csv), scrittura diretta COM su Excel Desktop e navigazione logica a TAB per Buffetti e-Bridge.';
 
 /**
  * Compares two semantic version strings (e.g. "2.5.0" vs "2.4.0").

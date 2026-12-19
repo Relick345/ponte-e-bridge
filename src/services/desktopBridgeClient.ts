@@ -80,11 +80,11 @@ export async function renderCoordinateGridOnImage(dataUrl: string): Promise<stri
 
   ctx.drawImage(img, 0, 0, w, h);
 
-  // Minor 50-unit dashed lines
+  // Minor 50-unit subtle dashed lines (never obscures Excel cells or fine text)
   ctx.save();
-  ctx.strokeStyle = 'rgba(14, 165, 233, 0.22)';
+  ctx.strokeStyle = 'rgba(14, 165, 233, 0.11)';
   ctx.lineWidth = 1;
-  ctx.setLineDash([4, 6]);
+  ctx.setLineDash([4, 8]);
   for (let v = 50; v < 1000; v += 100) {
     const px = Math.round((v / 1000) * w) + 0.5;
     const py = Math.round((v / 1000) * h) + 0.5;
@@ -100,9 +100,9 @@ export async function renderCoordinateGridOnImage(dataUrl: string): Promise<stri
   }
   ctx.restore();
 
-  // Major 100-unit solid lines
+  // Major 100-unit subtle solid lines
   ctx.save();
-  ctx.strokeStyle = 'rgba(14, 165, 233, 0.48)';
+  ctx.strokeStyle = 'rgba(14, 165, 233, 0.24)';
   ctx.lineWidth = 1;
   for (let v = 100; v < 1000; v += 100) {
     const px = Math.round((v / 1000) * w) + 0.5;
@@ -118,21 +118,19 @@ export async function renderCoordinateGridOnImage(dataUrl: string): Promise<stri
     ctx.stroke();
   }
 
-  // Tiny non-intrusive 25-unit ticks on all 4 outer edges (X top/bottom + Y left/right) for ±3-unit precision
-  ctx.strokeStyle = 'rgba(250, 204, 21, 0.9)';
+  // Crisp 25-unit ticks strictly on the 4 outer edges (X top/bottom + Y left/right)
+  ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
   ctx.lineWidth = 1.5;
   for (let v = 25; v < 1000; v += 25) {
     const px = Math.round((v / 1000) * w) + 0.5;
     const py = Math.round((v / 1000) * h) + 0.5;
-    const tickLen = v % 100 === 0 ? 11 : v % 50 === 0 ? 8 : 4;
-    // Top & bottom X ticks
+    const tickLen = v % 100 === 0 ? 10 : v % 50 === 0 ? 7 : 4;
     ctx.beginPath();
     ctx.moveTo(px, 0);
     ctx.lineTo(px, tickLen);
     ctx.moveTo(px, h - tickLen);
     ctx.lineTo(px, h);
     ctx.stroke();
-    // Left & right Y ticks
     ctx.beginPath();
     ctx.moveTo(0, py);
     ctx.lineTo(tickLen, py);
@@ -141,53 +139,52 @@ export async function renderCoordinateGridOnImage(dataUrl: string): Promise<stri
     ctx.stroke();
   }
 
-  // High-contrast coordinate badges (positioned at safe zones so no Excel cell or button is obscured)
-  const fontSize = Math.max(11, Math.round(w * 0.0085));
-  const smallFontSize = Math.max(9, Math.round(w * 0.0068));
+  // Edge-only coordinate badges (strictly along outer margins — NEVER covering center Excel cells or buttons!)
+  const fontSize = Math.max(10, Math.round(w * 0.0075));
+  const smallFontSize = Math.max(8, Math.round(w * 0.006));
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
   const drawLabel = (text: string, cx: number, cy: number, small = false) => {
     const fs = small ? smallFontSize : fontSize;
     ctx.font = `700 ${fs}px ui-monospace, Consolas, monospace`;
-    const padX = small ? 3 : 4;
+    const padX = small ? 2.5 : 3.5;
     const tw = ctx.measureText(text).width + padX * 2;
-    const th = fs + 4;
-    ctx.fillStyle = small ? 'rgba(2, 6, 23, 0.72)' : 'rgba(2, 6, 23, 0.86)';
+    const th = fs + 3;
+    ctx.fillStyle = small ? 'rgba(2, 6, 23, 0.68)' : 'rgba(2, 6, 23, 0.82)';
     ctx.fillRect(cx - tw / 2, cy - th / 2, tw, th);
     ctx.fillStyle = small ? '#7dd3fc' : '#fde047';
     ctx.fillText(text, cx, cy + 0.5);
   };
 
-  // X coordinate labels at y=50% and y=93% (major every 100 + minor every 50 at bottom safe band)
-  const yBand1 = Math.round(h * 0.5);
-  const yBand2 = Math.round(h * 0.93);
+  // X coordinate labels strictly at top & bottom outer edges (avoiding top-right X/- controls at x>=900)
+  const yTop = Math.max(10, Math.round(h * 0.012));
+  const yBottom = Math.min(h - 10, Math.round(h * 0.945));
   for (let x = 50; x <= 950; x += 50) {
     const px = Math.round((x / 1000) * w);
     if (x % 100 === 0) {
-      drawLabel(`X${x}`, px, yBand1, false);
-      drawLabel(`X${x}`, px, yBand2, false);
+      if (x <= 850) drawLabel(`X${x}`, px, yTop, false);
+      drawLabel(`X${x}`, px, yBottom, false);
     } else {
-      drawLabel(`${x}`, px, yBand2, true);
+      drawLabel(`${x}`, px, yBottom, true);
     }
   }
 
-  // Y coordinate labels at left margin (x=1.8%) and center (x=50%) — every 50 units along center & left edge!
-  const xBand1 = Math.max(20, Math.round(w * 0.018));
-  const xBand2 = Math.round(w * 0.5);
+  // Y coordinate labels strictly at far left & far right outer edges (NEVER across x=50%!)
+  const xLeft = Math.max(18, Math.round(w * 0.014));
+  const xRight = Math.min(w - 18, Math.round(w * 0.986));
   for (let y = 50; y <= 950; y += 50) {
     const py = Math.round((y / 1000) * h);
     if (y % 100 === 0) {
-      drawLabel(`Y${y}`, xBand1, py, false);
-      drawLabel(`Y${y}`, xBand2, py, false);
+      drawLabel(`Y${y}`, xLeft, py, false);
+      if (y >= 100) drawLabel(`Y${y}`, xRight, py, false);
     } else {
-      drawLabel(`${y}`, xBand1, py, true);
-      drawLabel(`Y${y}`, xBand2, py, true);
+      drawLabel(`${y}`, xLeft, py, true);
     }
   }
 
   ctx.restore();
-  return canvas.toDataURL('image/jpeg', 0.82);
+  return canvas.toDataURL('image/jpeg', 0.84);
 }
 
 /**
@@ -376,11 +373,19 @@ export async function checkDesktopBridgeStatus(
   }
 }
 
-export async function fetchDesktopScreenshot(
+export interface DesktopScreenshotMeta {
+  dataUrl: string;
+  width?: number;
+  height?: number;
+  cursorX?: number;
+  cursorY?: number;
+}
+
+export async function fetchDesktopScreenshotWithMeta(
   hd = false,
   timeoutMs = 2800,
   opts?: { maxSide?: number; quality?: number }
-): Promise<string | null> {
+): Promise<DesktopScreenshotMeta | null> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -394,13 +399,36 @@ export async function fetchDesktopScreenshot(
       signal: controller.signal,
     });
     if (!resp.ok) return null;
-    const data = (await resp.json()) as { ok?: boolean; dataUrl?: string };
-    return data.ok && data.dataUrl ? data.dataUrl : null;
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      dataUrl?: string;
+      width?: number;
+      height?: number;
+      cursorX?: number;
+      cursorY?: number;
+    };
+    if (!data.ok || !data.dataUrl) return null;
+    return {
+      dataUrl: data.dataUrl,
+      width: typeof data.width === 'number' ? data.width : undefined,
+      height: typeof data.height === 'number' ? data.height : undefined,
+      cursorX: typeof data.cursorX === 'number' ? data.cursorX : undefined,
+      cursorY: typeof data.cursorY === 'number' ? data.cursorY : undefined,
+    };
   } catch {
     return null;
   } finally {
     window.clearTimeout(timer);
   }
+}
+
+export async function fetchDesktopScreenshot(
+  hd = false,
+  timeoutMs = 2800,
+  opts?: { maxSide?: number; quality?: number }
+): Promise<string | null> {
+  const meta = await fetchDesktopScreenshotWithMeta(hd, timeoutMs, opts);
+  return meta?.dataUrl || null;
 }
 
 export async function syncDesktopSpeed(rdpSpeed: 'safe' | 'normal' | 'fast'): Promise<boolean> {

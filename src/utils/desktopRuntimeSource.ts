@@ -14,14 +14,17 @@ import shutil
 import sys
 import traceback
 
-# 1. DPI Awareness + AppUserModelID dedicato PRIMA di qualunque finestra Win32/WinForms
+# 1. DPI Awareness PER_MONITOR_AWARE_V2 (-4) + AppUserModelID PRIMA di qualunque finestra Win32/WinForms
 try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 except Exception:
     try:
-        ctypes.windll.user32.SetProcessDPIAware()
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
-        pass
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
 try:
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PonteEBridge.Desktop.v4")
@@ -49,7 +52,7 @@ import mss  # noqa: F401
 import pyautogui  # noqa: F401
 import pyperclip  # noqa: F401
 import webview  # noqa: F401
-from PIL import Image  # noqa: F401
+from PIL import Image, ImageDraw  # noqa: F401
 
 RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 APP_DATA_DIR = os.path.join(
@@ -148,14 +151,18 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# 1. Abilita Per-Monitor DPI Awareness PRIMA di importare pyautogui / tkinter / mss
+# 1. Abilita Per-Monitor DPI Awareness V2 (-4) PRIMA di importare pyautogui / tkinter / mss
+# Garantisce coordinate fisiche 1:1 perfette su monitor 2K (2560x1440), 4K e scaling 125%/150%/200%!
 try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 except Exception:
     try:
-        ctypes.windll.user32.SetProcessDPIAware()
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
-        pass
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
 # 1b. Identita app dedicata per la barra delle applicazioni Windows 10/11
 try:
@@ -179,18 +186,41 @@ mimetypes.add_type("image/x-icon", ".ico")
 
 
 def run_border_overlay(status_text: str) -> None:
-    """Processo figlio (--overlay): illumina di blu tutto il monitor Windows senza bloccare i clic."""
+    """Processo figlio (--overlay): cornice blu sottile sui bordi fisici reali del monitor 2K/4K,
+    click-through e ESCLUSA dalle catture schermo AI (WDA_EXCLUDEFROMCAPTURE) cosi non disturba mai la visione!"""
     import tkinter as tk
+
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            pass
 
     GWL_EXSTYLE = -20
     WS_EX_LAYERED = 0x00080000
     WS_EX_TRANSPARENT = 0x00000020
     WS_EX_TOPMOST = 0x00000008
     WS_EX_TOOLWINDOW = 0x00000080
+    WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
     CHROMA_KEY = "#00ff00"
     BORDER_COLOR = "#0ea5e9"
-    BORDER_PX = 6
+    BORDER_PX = 4
+
+    mon_left, mon_top = 0, 0
+    mon_w, mon_h = 0, 0
+    try:
+        import mss as _mss_ov
+        with _mss_ov.mss() as _sct:
+            m = _sct.monitors[1]
+            mon_left = int(m.get("left", 0))
+            mon_top = int(m.get("top", 0))
+            mon_w = int(m.get("width", 0))
+            mon_h = int(m.get("height", 0))
+    except Exception:
+        pass
 
     root = tk.Tk()
     root.overrideredirect(True)
@@ -198,43 +228,35 @@ def run_border_overlay(status_text: str) -> None:
     root.configure(bg=CHROMA_KEY)
     root.wm_attributes("-transparentcolor", CHROMA_KEY)
 
-    w = root.winfo_screenwidth()
-    h = root.winfo_screenheight()
-    root.geometry(f"{w}x{h}+0+0")
+    w = mon_w if mon_w >= 640 else root.winfo_screenwidth()
+    h = mon_h if mon_h >= 480 else root.winfo_screenheight()
+    root.geometry(f"{w}x{h}+{mon_left}+{mon_top}")
 
     canvas = tk.Canvas(root, width=w, height=h, bg=CHROMA_KEY, highlightthickness=0)
     canvas.pack(fill="both", expand=True)
 
+    # Solo sottile bordo blu esterno (nessuna barra/riquadro che copra Excel, Task Manager o barra applicazioni!)
     canvas.create_rectangle(0, 0, w, BORDER_PX, fill=BORDER_COLOR, outline="")
     canvas.create_rectangle(0, h - BORDER_PX, w, h, fill=BORDER_COLOR, outline="")
     canvas.create_rectangle(0, 0, BORDER_PX, h, fill=BORDER_COLOR, outline="")
     canvas.create_rectangle(w - BORDER_PX, 0, w, h, fill=BORDER_COLOR, outline="")
 
-    pill_w = 410
-    pill_h = 28
-    px1 = w - pill_w - 18
-    py1 = h - pill_h - 54
-    canvas.create_rectangle(
-        px1, py1, px1 + pill_w, py1 + pill_h, fill="#020617", outline=BORDER_COLOR, width=2
-    )
-    canvas.create_text(
-        px1 + pill_w // 2,
-        py1 + pill_h // 2,
-        text=status_text,
-        fill="#e0f2fe",
-        font=("Segoe UI", 9, "bold"),
-    )
-
     root.update_idletasks()
     try:
         user32 = ctypes.windll.user32
-        hwnd = user32.GetParent(root.winfo_id())
+        hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
         style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         user32.SetWindowLongW(
             hwnd,
             GWL_EXSTYLE,
             style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         )
+        # Forza posizionamento fisico esatto e nasconde completamente l'overlay agli screenshot AI!
+        user32.SetWindowPos(hwnd, -1, mon_left, mon_top, w, h, 0x0010 | 0x0040)
+        try:
+            user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -253,7 +275,8 @@ import mss
 import pyautogui
 import pyperclip
 import webview
-from PIL import Image
+import xml.etree.ElementTree as ET
+from PIL import Image, ImageDraw
 
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.015
@@ -835,22 +858,179 @@ class DesktopBridgeApi:
             self.overlay_proc = None
         return {"ok": True}
 
+    def _get_primary_monitor_rect(self) -> tuple:
+        """Restituisce (left, top, width, height) in PIXEL FISICI REALI del monitor primario (2K/4K/DPI-safe).
+        Unica fonte di verita condivisa tra cattura schermo, cursore, click Win32 e controlli Win32!"""
+        try:
+            with mss.mss() as sct:
+                mon = sct.monitors[1]
+                return (
+                    int(mon.get("left", 0)),
+                    int(mon.get("top", 0)),
+                    max(1, int(mon.get("width", 1920))),
+                    max(1, int(mon.get("height", 1080))),
+                )
+        except Exception:
+            w, h = pyautogui.size()
+            return (0, 0, max(1, int(w)), max(1, int(h)))
+
+    def _norm_to_px(self, x_norm: float, y_norm: float) -> tuple:
+        """Converte coordinate normalizzate 0..1000 nei PIXEL FISICI REALI esatti su monitor 2K/4K/DPI."""
+        mon_l, mon_t, mon_w, mon_h = self._get_primary_monitor_rect()
+        nx = max(0.0, min(1000.0, float(x_norm)))
+        ny = max(0.0, min(1000.0, float(y_norm)))
+        px = mon_l + max(2, min(mon_w - 2, int(round((nx / 1000.0) * mon_w))))
+        py = mon_t + max(2, min(mon_h - 2, int(round((ny / 1000.0) * mon_h))))
+        return (px, py)
+
+    def _get_cursor_pos(self) -> tuple:
+        try:
+            from ctypes import wintypes
+
+            pt = wintypes.POINT()
+            if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                return (int(pt.x), int(pt.y))
+        except Exception:
+            pass
+        try:
+            p = pyautogui.position()
+            return (int(p.x), int(p.y))
+        except Exception:
+            return (-1, -1)
+
+    def _win32_move_physical(self, target_x: int, target_y: int, duration: float = 0.03) -> None:
+        """Sposta il cursore ai PIXEL FISICI REALI usando SetCursorPos (zero distorsioni DPI su monitor 2K/4K!)."""
+        user32 = ctypes.windll.user32
+        sx, sy = self._get_cursor_pos()
+        if duration and duration > 0.01 and sx >= 0 and sy >= 0:
+            steps = max(2, min(12, int(duration / 0.012)))
+            for i in range(1, steps + 1):
+                t = i / float(steps)
+                ix = int(round(sx + (target_x - sx) * t))
+                iy = int(round(sy + (target_y - sy) * t))
+                user32.SetCursorPos(ix, iy)
+                time.sleep(duration / float(steps))
+        user32.SetCursorPos(int(target_x), int(target_y))
+
+    def _win32_mouse_event(self, flags: int) -> None:
+        from ctypes import wintypes
+
+        INPUT_MOUSE = 0
+
+        class MOUSEINPUT(ctypes.Structure):
+            _fields_ = [
+                ("dx", wintypes.LONG),
+                ("dy", wintypes.LONG),
+                ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        class KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", wintypes.WORD),
+                ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        class HARDWAREINPUT(ctypes.Structure):
+            _fields_ = [
+                ("uMsg", wintypes.DWORD),
+                ("wParamL", wintypes.WORD),
+                ("wParamH", wintypes.WORD),
+            ]
+
+        class INPUT_UNION(ctypes.Union):
+            _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+        class INPUT(ctypes.Structure):
+            _fields_ = [("type", wintypes.DWORD), ("union", INPUT_UNION)]
+
+        inp = INPUT(type=INPUT_MOUSE)
+        inp.union.mi = MOUSEINPUT(0, 0, 0, flags, 0, 0)
+        ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+    def _win32_click_at(
+        self,
+        px: int,
+        py: int,
+        double_click: bool = False,
+        right_click: bool = False,
+        move_duration: float = 0.03,
+    ) -> None:
+        """Click fisico Win32 diretto su (px, py) — precisione 1:1 al singolo pixel su schermi 2K/4K con DPI scaling."""
+        MOUSEEVENTF_LEFTDOWN = 0x0002
+        MOUSEEVENTF_LEFTUP = 0x0004
+        MOUSEEVENTF_RIGHTDOWN = 0x0008
+        MOUSEEVENTF_RIGHTUP = 0x0010
+
+        self._win32_move_physical(px, py, duration=move_duration)
+        time.sleep(0.015)
+        if right_click:
+            self._win32_mouse_event(MOUSEEVENTF_RIGHTDOWN)
+            time.sleep(0.015)
+            self._win32_mouse_event(MOUSEEVENTF_RIGHTUP)
+        elif double_click:
+            self._win32_mouse_event(MOUSEEVENTF_LEFTDOWN)
+            time.sleep(0.012)
+            self._win32_mouse_event(MOUSEEVENTF_LEFTUP)
+            time.sleep(0.045)
+            self._win32_mouse_event(MOUSEEVENTF_LEFTDOWN)
+            time.sleep(0.012)
+            self._win32_mouse_event(MOUSEEVENTF_LEFTUP)
+        else:
+            self._win32_mouse_event(MOUSEEVENTF_LEFTDOWN)
+            time.sleep(0.015)
+            self._win32_mouse_event(MOUSEEVENTF_LEFTUP)
+
+    def _draw_cursor_on_image(self, img, mon_left: int, mon_top: int, mon_w: int, mon_h: int) -> tuple:
+        """Disegna il cursore reale di Windows sullo screenshot cosi l'AI vede SEMPRE dov'e il mouse!"""
+        cx_phys, cy_phys = self._get_cursor_pos()
+        rel_x = cx_phys - mon_left
+        rel_y = cy_phys - mon_top
+        if rel_x < 0 or rel_y < 0 or rel_x >= mon_w or rel_y >= mon_h:
+            return (-1, -1)
+        try:
+            draw = ImageDraw.Draw(img)
+            scale = max(1.0, mon_w / 1600.0)
+            r = int(round(10 * scale))
+            # Piccolo cerchio rosso nitido attorno alla punta del cursore + freccia bianca/nera
+            draw.ellipse((rel_x - r, rel_y - r, rel_x + r, rel_y + r), outline=(239, 68, 68), width=max(2, int(round(2.5 * scale))))
+            arrow = [
+                (rel_x, rel_y),
+                (rel_x, rel_y + int(round(20 * scale))),
+                (rel_x + int(round(6 * scale)), rel_y + int(round(15 * scale))),
+                (rel_x + int(round(14 * scale)), rel_y + int(round(15 * scale))),
+            ]
+            draw.polygon(arrow, fill=(255, 255, 255), outline=(15, 23, 42))
+        except Exception:
+            pass
+        norm_x = int(round((rel_x / float(mon_w)) * 1000.0))
+        norm_y = int(round((rel_y / float(mon_h)) * 1000.0))
+        return (max(0, min(1000, norm_x)), max(0, min(1000, norm_y)))
+
     def capture_screen_jpeg(self, hd: bool = False, max_side_override: int = 0, quality_override: int = 0) -> dict:
         try:
             with mss.mss() as sct:
                 monitor = sct.monitors[1]
                 shot = sct.grab(monitor)
                 img = Image.frombytes("RGB", shot.size, shot.rgb)
+                mon_l = int(monitor.get("left", 0))
+                mon_t = int(monitor.get("top", 0))
 
             orig_w, orig_h = img.size
+            cursor_x, cursor_y = self._draw_cursor_on_image(img, mon_l, mon_t, orig_w, orig_h)
             if max_side_override and max_side_override >= 640:
                 max_side = min(2560, int(max_side_override))
             else:
-                max_side = 1920 if hd else 1024
+                max_side = 1600 if hd else 1024
             if quality_override and 40 <= quality_override <= 96:
                 quality = int(quality_override)
             else:
-                quality = 88 if hd else 68
+                quality = 84 if hd else 68
             if orig_w > max_side or orig_h > max_side:
                 img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
@@ -861,6 +1041,8 @@ class DesktopBridgeApi:
                 "dataUrl": f"data:image/jpeg;base64,{b64}",
                 "width": orig_w,
                 "height": orig_h,
+                "cursorX": cursor_x,
+                "cursorY": cursor_y,
             }
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -877,7 +1059,6 @@ class DesktopBridgeApi:
             ymin = max(0.0, cy - rad)
             ymax = min(1000.0, cy + rad)
 
-            # Mantieni finestra di zoom ampia anche vicino ai bordi dello schermo
             if xmax - xmin < rad * 1.4:
                 if xmin <= 0.1:
                     xmax = min(1000.0, rad * 2.0)
@@ -929,7 +1110,7 @@ class DesktopBridgeApi:
 
     def get_foreground_controls(self, max_controls: int = 45) -> dict:
         """Ispezione nativa Win32 (EnumChildWindows) dei controlli della finestra in primo piano
-        (pulsanti, caselle di testo, combobox, elenchi su Buffetti e-Bridge, Esplora File e dialoghi Windows)."""
+        calibrata sui PIXEL FISICI REALI del monitor 2K/4K!"""
         try:
             from ctypes import wintypes
 
@@ -939,7 +1120,7 @@ class DesktopBridgeApi:
             if not fg_hwnd or fg.get("isSelf"):
                 return {"ok": True, "controls": [], "foreground": fg}
 
-            screen_w, screen_h = pyautogui.size()
+            mon_l, mon_t, screen_w, screen_h = self._get_primary_monitor_rect()
             if screen_w <= 0 or screen_h <= 0:
                 return {"ok": True, "controls": [], "foreground": fg}
 
@@ -958,9 +1139,13 @@ class DesktopBridgeApi:
                         return True
                     w_px = rect.right - rect.left
                     h_px = rect.bottom - rect.top
-                    if w_px < 10 or h_px < 10 or rect.right <= 0 or rect.bottom <= 0:
+                    rel_l = rect.left - mon_l
+                    rel_t = rect.top - mon_t
+                    rel_r = rect.right - mon_l
+                    rel_b = rect.bottom - mon_t
+                    if w_px < 10 or h_px < 10 or rel_r <= 0 or rel_b <= 0:
                         return True
-                    if rect.left >= screen_w or rect.top >= screen_h:
+                    if rel_l >= screen_w or rel_t >= screen_h:
                         return True
 
                     cls_buf = ctypes.create_unicode_buffer(128)
@@ -982,8 +1167,8 @@ class DesktopBridgeApi:
                     if not is_interactive and not text_val:
                         return True
 
-                    cx = int(round(((rect.left + rect.right) / 2.0 / screen_w) * 1000.0))
-                    cy = int(round(((rect.top + rect.bottom) / 2.0 / screen_h) * 1000.0))
+                    cx = int(round(((rel_l + rel_r) / 2.0 / screen_w) * 1000.0))
+                    cy = int(round(((rel_t + rel_b) / 2.0 / screen_h) * 1000.0))
                     nw = max(1, int(round((w_px / float(screen_w)) * 1000.0)))
                     nh = max(1, int(round((h_px / float(screen_h)) * 1000.0)))
                     if cx < 0 or cx > 1000 or cy < 0 or cy > 1000:
@@ -1231,17 +1416,15 @@ class DesktopBridgeApi:
         with self.action_lock:
             try:
                 prof = self._get_speed_profile(speed)
-                screen_w, screen_h = pyautogui.size()
-                px = max(2, min(screen_w - 2, int((float(x_norm) / 1000.0) * screen_w)))
-                py = max(2, min(screen_h - 2, int((float(y_norm) / 1000.0) * screen_h)))
+                px, py = self._norm_to_px(x_norm, y_norm)
                 self._ensure_self_not_covering(px, py)
-                pyautogui.moveTo(px, py, duration=prof["move"])
-                if right_click:
-                    pyautogui.rightClick(px, py)
-                elif double_click:
-                    pyautogui.doubleClick(px, py)
-                else:
-                    pyautogui.click(px, py)
+                self._win32_click_at(
+                    px,
+                    py,
+                    double_click=double_click,
+                    right_click=right_click,
+                    move_duration=prof["move"],
+                )
                 return {"ok": True, "px": px, "py": py}
             except pyautogui.FailSafeException:
                 self.stop_blue_border()
@@ -1407,6 +1590,7 @@ class DesktopBridgeApi:
             (("teams",), ("ms-teams.exe", "teams.exe"), ("teams",)),
             (("paint",), ("mspaint.exe",), ("paint",)),
             (("impostazioni", "settings"), ("systemsettings.exe",), ("impostazioni", "settings")),
+            (("gestione attivita", "gestione attività", "task manager", "taskmgr"), ("taskmgr.exe",), ("gestione attività", "task manager")),
             (("acrobat", "pdf", "adobe"), ("acrobat.exe", "acrord32.exe"), ("acrobat", ".pdf")),
             (("spotify",), ("spotify.exe",), ("spotify",)),
             (("terminale", "powershell", "prompt", "cmd"), ("windowsterminal.exe", "cmd.exe", "powershell.exe"), ("powershell", "prompt dei comandi", "terminale")),
@@ -1628,6 +1812,9 @@ class DesktopBridgeApi:
             "excel": ["cmd", "/c", "start", "", "excel"],
             "word": ["cmd", "/c", "start", "", "winword"],
             "impostazioni": ["cmd", "/c", "start", "", "ms-settings:"],
+            "gestione attività": ["taskmgr.exe"],
+            "gestione attivita": ["taskmgr.exe"],
+            "task manager": ["taskmgr.exe"],
         }
         cmd = direct_map.get(low)
         if not cmd:
@@ -1701,6 +1888,8 @@ class DesktopBridgeApi:
                     fg = self._get_foreground_info()
                 is_excel = bool(excel_safe and fg.get("isExcel"))
                 is_browser = bool(fg.get("isBrowser"))
+                fg_proc = str(fg.get("processName") or "").lower()
+                is_list_heavy_app = fg_proc in ("taskmgr.exe",)
                 val = str(text if text is not None else "")
 
                 if is_excel:
@@ -1711,8 +1900,9 @@ class DesktopBridgeApi:
                         time.sleep(prof["key_gap"])
                     should_unicode = bool(use_unicode or is_browser)
                     if val != "":
-                        pyautogui.press("f2")
-                        time.sleep(prof["key_gap"])
+                        if not is_browser:
+                            pyautogui.press("f2")
+                            time.sleep(prof["key_gap"])
                         if should_unicode:
                             self._send_unicode_text(val, char_delay=0.010 if prof["name"] == "safe" else 0.004)
                         else:
@@ -1726,14 +1916,18 @@ class DesktopBridgeApi:
                         pyautogui.press("tab")
                     return {"ok": True, "excelSafe": True, "usedUnicode": should_unicode}
 
-                if replace_existing:
+                # SICUREZZA TASK MANAGER / XAML: MAI inviare Ctrl+A in Gestione attivita (selezionerebbe tutti i processi!).
+                if replace_existing and not is_list_heavy_app:
                     pyautogui.hotkey("ctrl", "a")
                     time.sleep(prof["key_gap"])
                     pyautogui.press("backspace")
                     time.sleep(max(0.02, prof["key_gap"] * 0.6))
 
-                if use_unicode:
-                    self._send_unicode_text(val, char_delay=0.012 if prof["name"] == "safe" else 0.005)
+                should_unicode = bool(
+                    use_unicode or is_browser or fg_proc in ("taskmgr.exe", "systemsettings.exe")
+                )
+                if should_unicode:
+                    self._send_unicode_text(val, char_delay=0.010 if prof["name"] == "safe" else 0.005)
                 else:
                     pyperclip.copy(val)
                     time.sleep(0.02)
@@ -1744,7 +1938,7 @@ class DesktopBridgeApi:
                     pyautogui.press("enter")
                 elif press_tab_after:
                     pyautogui.press("tab")
-                return {"ok": True, "excelSafe": False, "usedUnicode": bool(use_unicode)}
+                return {"ok": True, "excelSafe": False, "usedUnicode": should_unicode}
             except pyautogui.FailSafeException:
                 self.stop_blue_border()
                 return {"ok": False, "error": "Arresto d'emergenza attivo."}
@@ -1762,42 +1956,36 @@ class DesktopBridgeApi:
         use_unicode: bool = False,
     ) -> dict:
         """Modifica una singola cella di Excel Desktop, Excel Online (browser), Google Sheets o Calc (locale o dentro RDP) al 100%!
-        1) Abbassa automaticamente Ponte e-Bridge se copre (x,y).
-        2) Se la finestra target non era attiva, fa focus-click + select-click per agganciare davvero la cella!
-        3) Usa Ctrl+G (cellRef) SOLO su Excel Desktop nativo (MAI nei browser dove Ctrl+G apre Trova!).
-        4) Usa Delete -> F2 -> digitazione Unicode pulita su Excel Online/browser (zero popup clipboard!) o Ctrl+V/Unicode su Desktop/RDP -> Enter!"""
+        Usa coordinate fisiche 1:1 Win32 SetCursorPos + SendInput (perfetto su monitor 2K/4K/DPI)."""
         with self.action_lock:
             try:
                 user32 = ctypes.windll.user32
                 prof = self._get_speed_profile(speed)
-                screen_w, screen_h = pyautogui.size()
                 val = str(text if text is not None else "")
                 ref = str(cell_ref or "").strip().upper()
                 ck = str(confirm_key or "enter").strip().lower()
 
                 if x_norm is not None and y_norm is not None:
-                    px = max(2, min(screen_w - 2, int((float(x_norm) / 1000.0) * screen_w)))
-                    py = max(2, min(screen_h - 2, int((float(y_norm) / 1000.0) * screen_h)))
+                    px, py = self._norm_to_px(float(x_norm), float(y_norm))
                     self._ensure_self_not_covering(px, py)
                     fg_before = int(user32.GetForegroundWindow() or 0)
                     target_root = self._get_root_hwnd_at(px, py)
 
-                    pyautogui.moveTo(px, py, duration=prof["move"])
-                    pyautogui.click(px, py)
+                    self._win32_click_at(px, py, double_click=False, right_click=False, move_duration=prof["move"])
                     time.sleep(max(0.09, prof["settle"]))
 
                     # Se la finestra sotto (px,py) NON era in primo piano, il primo click l'ha solo attivata:
-                    # un secondo click lento garantisce che la cella specifica sia davvero selezionata!
+                    # un secondo click garantisce che la cella specifica sia davvero selezionata!
                     if target_root and target_root != fg_before:
                         time.sleep(max(0.10, prof["settle"]))
-                        pyautogui.click(px, py)
+                        self._win32_click_at(px, py, double_click=False, right_click=False, move_duration=0.01)
                         time.sleep(max(0.09, prof["settle"]))
 
                 fg_after = self._get_foreground_info()
                 is_browser = bool(fg_after.get("isBrowser"))
                 is_desktop_excel = bool(fg_after.get("isDesktopExcel"))
 
-                # Ctrl+G SOLO su Excel Desktop nativo (MAI su Chrome/Brave/Edge dove Ctrl+G è "Trova successivo"!)
+                # Ctrl+G SOLO su Excel Desktop nativo (MAI su Chrome/Brave/Edge dove Ctrl+G e "Trova successivo"!)
                 if (
                     ref
                     and len(ref) <= 10
@@ -1816,8 +2004,6 @@ class DesktopBridgeApi:
                 pyautogui.press("delete")
                 time.sleep(prof["key_gap"])
 
-                # Su Excel Online / Google Sheets nel browser digita direttamente in Unicode SENZA F2
-                # (nei browser F2 puo essere intercettato, mentre scrivere sulla cella selezionata apre sempre la modifica pulita!).
                 should_unicode = bool(use_unicode or is_browser)
                 if val != "":
                     if not is_browser:
@@ -1859,39 +2045,35 @@ class DesktopBridgeApi:
         button: str = "left",
         speed: str = "",
     ) -> dict:
-        """Trascinamento fluido mouse Win32 (spostamento file tra cartelle, selezione testo, ridimensionamento finestre)."""
+        """Trascinamento fluido mouse Win32 ai pixel fisici 1:1 (perfetto su monitor 2K/4K/DPI)."""
+        MOUSEEVENTF_LEFTDOWN = 0x0002
+        MOUSEEVENTF_LEFTUP = 0x0004
+        MOUSEEVENTF_RIGHTDOWN = 0x0008
+        MOUSEEVENTF_RIGHTUP = 0x0010
         with self.action_lock:
+            down_flag = MOUSEEVENTF_RIGHTDOWN if str(button or "left").lower() == "right" else MOUSEEVENTF_LEFTDOWN
+            up_flag = MOUSEEVENTF_RIGHTUP if str(button or "left").lower() == "right" else MOUSEEVENTF_LEFTUP
             try:
                 prof = self._get_speed_profile(speed)
-                screen_w, screen_h = pyautogui.size()
-                sx = max(2, min(screen_w - 2, int((float(from_x) / 1000.0) * screen_w)))
-                sy = max(2, min(screen_h - 2, int((float(from_y) / 1000.0) * screen_h)))
-                tx = max(2, min(screen_w - 2, int((float(to_x) / 1000.0) * screen_w)))
-                ty = max(2, min(screen_h - 2, int((float(to_y) / 1000.0) * screen_h)))
+                sx, sy = self._norm_to_px(float(from_x), float(from_y))
+                tx, ty = self._norm_to_px(float(to_x), float(to_y))
                 btn = "right" if str(button or "left").lower() == "right" else "left"
                 dur = max(0.12, min(1.5, float(duration or (0.45 if prof["name"] == "safe" else 0.28))))
 
                 self._ensure_self_not_covering(sx, sy)
                 self._ensure_self_not_covering(tx, ty)
 
-                pyautogui.moveTo(sx, sy, duration=prof["move"])
+                self._win32_move_physical(sx, sy, duration=prof["move"])
+                time.sleep(0.04)
+                self._win32_mouse_event(down_flag)
                 time.sleep(0.05)
-                pyautogui.mouseDown(x=sx, y=sy, button=btn)
-                time.sleep(0.06)
-                pyautogui.moveTo(tx, ty, duration=dur)
-                time.sleep(0.06)
-                pyautogui.mouseUp(x=tx, y=ty, button=btn)
+                self._win32_move_physical(tx, ty, duration=dur)
+                time.sleep(0.05)
+                self._win32_mouse_event(up_flag)
                 return {"ok": True, "from": [sx, sy], "to": [tx, ty], "button": btn}
-            except pyautogui.FailSafeException:
-                try:
-                    pyautogui.mouseUp()
-                except Exception:
-                    pass
-                self.stop_blue_border()
-                return {"ok": False, "error": "Arresto d'emergenza attivo."}
             except Exception as exc:
                 try:
-                    pyautogui.mouseUp()
+                    self._win32_mouse_event(up_flag)
                 except Exception:
                     pass
                 return {"ok": False, "error": str(exc)}
@@ -1904,7 +2086,7 @@ class DesktopBridgeApi:
         speed: str = "",
     ) -> dict:
         """Verifica programmatica Read-Back: legge il testo esatto contenuto in una cella/campo tramite Ctrl+C
-        preservando gli appunti precedenti dell'utente."""
+        preservando gli appunti precedenti dell'utente (coordinate fisiche Win32 2K/4K)."""
         with self.action_lock:
             prev_clip = None
             try:
@@ -1915,19 +2097,20 @@ class DesktopBridgeApi:
                     prev_clip = None
 
                 if x_norm is not None and y_norm is not None:
-                    screen_w, screen_h = pyautogui.size()
-                    px = max(2, min(screen_w - 2, int((float(x_norm) / 1000.0) * screen_w)))
-                    py = max(2, min(screen_h - 2, int((float(y_norm) / 1000.0) * screen_h)))
+                    px, py = self._norm_to_px(float(x_norm), float(y_norm))
                     self._ensure_self_not_covering(px, py)
-                    pyautogui.moveTo(px, py, duration=prof["move"])
-                    if double_click:
-                        pyautogui.doubleClick(px, py)
-                    else:
-                        pyautogui.click(px, py)
+                    self._win32_click_at(
+                        px,
+                        py,
+                        double_click=bool(double_click),
+                        right_click=False,
+                        move_duration=prof["move"],
+                    )
                     time.sleep(max(0.10, prof["settle"]))
 
                 fg = self._get_foreground_info()
                 is_excel = bool(fg.get("isExcel"))
+                fg_proc = str(fg.get("processName") or "").lower()
 
                 marker = f"__PONTE_RB_{secrets.token_hex(4)}__"
                 try:
@@ -1936,7 +2119,7 @@ class DesktopBridgeApi:
                     pass
                 time.sleep(0.03)
 
-                if not is_excel and not double_click:
+                if not is_excel and not double_click and fg_proc not in ("taskmgr.exe", "explorer.exe"):
                     pyautogui.hotkey("ctrl", "a")
                     time.sleep(max(0.04, prof["key_gap"]))
 
@@ -1970,11 +2153,9 @@ class DesktopBridgeApi:
         with self.action_lock:
             try:
                 if x_norm is not None and y_norm is not None:
-                    screen_w, screen_h = pyautogui.size()
-                    px = max(2, min(screen_w - 2, int((float(x_norm) / 1000.0) * screen_w)))
-                    py = max(2, min(screen_h - 2, int((float(y_norm) / 1000.0) * screen_h)))
+                    px, py = self._norm_to_px(float(x_norm), float(y_norm))
                     self._ensure_self_not_covering(px, py)
-                    pyautogui.moveTo(px, py, duration=0.025)
+                    self._win32_move_physical(px, py, duration=0.025)
                     time.sleep(0.03)
                 steps = max(1, min(12, int(amount or 4))) * 140
                 delta = steps if str(direction).lower() == "up" else -steps
@@ -1982,6 +2163,381 @@ class DesktopBridgeApi:
                 return {"ok": True, "delta": delta}
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
+
+    def _resolve_user_folder(self, folder_hint: str = "") -> str:
+        home = os.path.expanduser("~")
+        raw = str(folder_hint or "").strip()
+        if not raw or raw.lower() in ("desktop", "scrivania"):
+            for cand in (os.path.join(home, "Desktop"), os.path.join(home, "OneDrive", "Desktop")):
+                if os.path.isdir(cand):
+                    return cand
+            return home
+        low = raw.lower()
+        if low in ("downloads", "download", "scaricati"):
+            return os.path.join(home, "Downloads")
+        if low in ("documents", "documenti"):
+            for cand in (os.path.join(home, "Documents"), os.path.join(home, "OneDrive", "Documenti"), os.path.join(home, "OneDrive", "Documents")):
+                if os.path.isdir(cand):
+                    return cand
+            return os.path.join(home, "Documents")
+        expanded = os.path.expandvars(os.path.expanduser(raw))
+        return expanded
+
+    def list_local_files(self, folder: str = "", pattern: str = "", max_items: int = 60) -> dict:
+        """Elenca i file reali sul PC Windows (Desktop, Documenti, Download o percorso esatto) per lettura diretta 100% senza errori OCR!"""
+        try:
+            target_dir = self._resolve_user_folder(folder)
+            if not os.path.isdir(target_dir):
+                return {"ok": False, "error": f"Cartella non trovata: {target_dir}", "files": []}
+            pat = str(pattern or "").strip().lower()
+            entries = []
+            for name in os.listdir(target_dir):
+                if name.startswith("~$"):
+                    continue
+                if pat and pat not in name.lower():
+                    continue
+                full = os.path.join(target_dir, name)
+                try:
+                    st = os.stat(full)
+                    is_dir = os.path.isdir(full)
+                    ext = os.path.splitext(name)[1].lower()
+                    entries.append(
+                        {
+                            "name": name,
+                            "path": full,
+                            "isDir": is_dir,
+                            "ext": ext,
+                            "size": int(st.st_size),
+                            "mtime": float(st.st_mtime),
+                        }
+                    )
+                except Exception:
+                    continue
+            entries.sort(key=lambda e: (e["isDir"], -e["mtime"]))
+            limit = max(5, min(120, int(max_items or 60)))
+            compact = [
+                {
+                    "name": e["name"],
+                    "path": e["path"],
+                    "isDir": e["isDir"],
+                    "ext": e["ext"],
+                    "size": e["size"],
+                }
+                for e in entries[:limit]
+            ]
+            return {"ok": True, "folder": target_dir, "count": len(compact), "files": compact}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "files": []}
+
+    def _parse_xlsx_native(self, path: str, sheet_name: str = "", max_rows: int = 120) -> dict:
+        """Legge file .xlsx reali usando SOLO Python stdlib (zipfile + ElementTree), con precisione 100% su celle e formule!"""
+        with zipfile.ZipFile(path, "r") as zf:
+            names = set(zf.namelist())
+            shared = []
+            if "xl/sharedStrings.xml" in names:
+                root_ss = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in root_ss.iter():
+                    if si.tag.endswith("}si") or si.tag == "si":
+                        parts = [
+                            t.text or ""
+                            for t in si.iter()
+                            if t.tag.endswith("}t") or t.tag == "t"
+                        ]
+                        shared.append("".join(parts))
+
+            sheets_meta = []
+            if "xl/workbook.xml" in names:
+                wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+                rels_map = {}
+                if "xl/_rels/workbook.xml.rels" in names:
+                    rel_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                    for rel in rel_root.iter():
+                        rid = rel.attrib.get("Id")
+                        tgt = rel.attrib.get("Target")
+                        if rid and tgt:
+                            rels_map[rid] = tgt.lstrip("/")
+                idx_s = 1
+                for el in wb_root.iter():
+                    if el.tag.endswith("}sheet") or el.tag == "sheet":
+                        s_name = el.attrib.get("name", f"Foglio{idx_s}")
+                        r_id = ""
+                        for k, v in el.attrib.items():
+                            if k.endswith("}id") or k == "r:id":
+                                r_id = v
+                                break
+                        target_rel = rels_map.get(r_id, f"worksheets/sheet{idx_s}.xml")
+                        if not target_rel.startswith("xl/"):
+                            target_rel = "xl/" + target_rel
+                        sheets_meta.append((s_name, target_rel))
+                        idx_s += 1
+
+            if not sheets_meta:
+                sheet_files = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+                sheets_meta = [(os.path.basename(sf), sf) for sf in sheet_files]
+
+            chosen_name, chosen_xml = sheets_meta[0]
+            if sheet_name:
+                wanted = sheet_name.strip().lower()
+                for sn, sx in sheets_meta:
+                    if sn.lower() == wanted or wanted in sn.lower():
+                        chosen_name, chosen_xml = sn, sx
+                        break
+
+            if chosen_xml not in names:
+                return {"ok": False, "error": f"Foglio non trovato: {chosen_xml}"}
+
+            ws_root = ET.fromstring(zf.read(chosen_xml))
+            cells_out = {}
+            rows_preview = []
+            row_count = 0
+            for row_el in ws_root.iter():
+                if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+                    continue
+                row_items = []
+                for c_el in row_el:
+                    if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                        continue
+                    ref = c_el.attrib.get("r", "")
+                    ctype = c_el.attrib.get("t", "")
+                    val = ""
+                    if ctype == "inlineStr":
+                        val = "".join(
+                            t.text or ""
+                            for t in c_el.iter()
+                            if t.tag.endswith("}t") or t.tag == "t"
+                        )
+                    else:
+                        v_el = next((ch for ch in c_el if ch.tag.endswith("}v") or ch.tag == "v"), None)
+                        if v_el is not None and v_el.text is not None:
+                            raw_v = v_el.text
+                            if ctype == "s":
+                                try:
+                                    val = shared[int(raw_v)]
+                                except Exception:
+                                    val = raw_v
+                            else:
+                                val = raw_v
+                    val_s = str(val).strip()
+                    if ref and val_s != "":
+                        cells_out[ref] = val_s
+                        row_items.append(f"{ref}={val_s}")
+                if row_items:
+                    rows_preview.append(" | ".join(row_items))
+                    row_count += 1
+                    if row_count >= max_rows:
+                        break
+
+            return {
+                "ok": True,
+                "format": "xlsx",
+                "file": os.path.basename(path),
+                "path": path,
+                "sheet": chosen_name,
+                "sheets": [sn for sn, _ in sheets_meta],
+                "cellCount": len(cells_out),
+                "cells": cells_out,
+                "preview": "\\n".join(rows_preview)[:6000],
+            }
+
+    def _parse_xml_fatturapa(self, path: str) -> dict:
+        """Estrae i campi chiave di una FatturaPA (.xml) o di un file XML generico con precisione 100%!"""
+        raw_bytes = open(path, "rb").read()
+        try:
+            text_xml = raw_bytes.decode("utf-8")
+        except Exception:
+            text_xml = raw_bytes.decode("cp1252", errors="replace")
+        root = ET.fromstring(text_xml.encode("utf-8"))
+
+        def _local(tag: str) -> str:
+            return tag.split("}", 1)[-1] if "}" in tag else tag
+
+        def _first_text(parent, names: tuple) -> str:
+            if parent is None:
+                return ""
+            for el in parent.iter():
+                if _local(el.tag) in names and el.text and el.text.strip():
+                    return el.text.strip()
+            return ""
+
+        cedente = next((el for el in root.iter() if _local(el.tag) == "CedentePrestatore"), None)
+        cessionario = next((el for el in root.iter() if _local(el.tag) == "CessionarioCommittente"), None)
+        dati_gen = next((el for el in root.iter() if _local(el.tag) == "DatiGeneraliDocumento"), None)
+        riepiloghi = [el for el in root.iter() if _local(el.tag) == "DatiRiepilogo"]
+
+        if dati_gen is not None or cedente is not None:
+            supplier_name = _first_text(cedente, ("Denominazione",))
+            if not supplier_name:
+                fn = _first_text(cedente, ("Nome",))
+                ln = _first_text(cedente, ("Cognome",))
+                supplier_name = f"{fn} {ln}".strip()
+            raw_date = _first_text(dati_gen, ("Data",))
+            it_date = raw_date
+            if len(raw_date) == 10 and raw_date[4] == "-" and raw_date[7] == "-":
+                it_date = f"{raw_date[8:10]}/{raw_date[5:7]}/{raw_date[0:4]}"
+            vat_rows = []
+            for r in riepiloghi[:8]:
+                vat_rows.append(
+                    {
+                        "aliquotaIVA": _first_text(r, ("AliquotaIVA",)),
+                        "natura": _first_text(r, ("Natura",)),
+                        "imponibile": _first_text(r, ("ImponibileImporto",)),
+                        "imposta": _first_text(r, ("Imposta",)),
+                    }
+                )
+            extracted = {
+                "tipoDocumento": _first_text(dati_gen, ("TipoDocumento",)),
+                "numero": _first_text(dati_gen, ("Numero",)),
+                "data": it_date,
+                "dataISO": raw_date,
+                "importoTotaleDocumento": _first_text(dati_gen, ("ImportoTotaleDocumento",)),
+                "cedenteDenominazione": supplier_name,
+                "cedentePartitaIVA": _first_text(cedente, ("IdCodice",)),
+                "cedenteCodiceFiscale": _first_text(cedente, ("CodiceFiscale",)),
+                "cessionarioDenominazione": _first_text(cessionario, ("Denominazione",)),
+                "cessionarioPartitaIVA": _first_text(cessionario, ("IdCodice",)),
+                "riepiloghiIVA": vat_rows,
+            }
+            return {
+                "ok": True,
+                "format": "fatturapa_xml",
+                "file": os.path.basename(path),
+                "path": path,
+                "fattura": extracted,
+                "preview": json.dumps(extracted, ensure_ascii=False)[:6000],
+            }
+
+        flat = []
+        for el in root.iter():
+            if el.text and el.text.strip():
+                flat.append(f"{_local(el.tag)}: {el.text.strip()}")
+                if len(flat) >= 160:
+                    break
+        return {
+            "ok": True,
+            "format": "xml",
+            "file": os.path.basename(path),
+            "path": path,
+            "preview": "\\n".join(flat)[:6000],
+        }
+
+    def read_local_file(self, file_path: str = "", sheet_name: str = "", max_rows: int = 120) -> dict:
+        """Legge file reali (.xlsx, .xml FatturaPA, .csv, .txt, .json) dal disco locale Windows con precisione 100%."""
+        try:
+            raw = str(file_path or "").strip()
+            if not raw:
+                return {"ok": False, "error": "Percorso file mancante."}
+            candidate = os.path.expandvars(os.path.expanduser(raw))
+            if not os.path.isfile(candidate):
+                # Prova a cercare per nome file su Desktop / Download / Documenti
+                for base_hint in ("desktop", "downloads", "documents"):
+                    base_dir = self._resolve_user_folder(base_hint)
+                    alt = os.path.join(base_dir, raw)
+                    if os.path.isfile(alt):
+                        candidate = alt
+                        break
+            if not os.path.isfile(candidate):
+                return {"ok": False, "error": f"File non trovato: {raw}"}
+
+            ext = os.path.splitext(candidate)[1].lower()
+            if ext == ".xlsx":
+                return self._parse_xlsx_native(candidate, sheet_name=sheet_name, max_rows=int(max_rows or 120))
+            if ext == ".xml":
+                return self._parse_xml_fatturapa(candidate)
+            if ext in (".csv", ".tsv", ".txt", ".json", ".log", ".ini"):
+                raw_bytes = open(candidate, "rb").read(250_000)
+                try:
+                    txt = raw_bytes.decode("utf-8-sig")
+                except Exception:
+                    txt = raw_bytes.decode("cp1252", errors="replace")
+                lines = txt.splitlines()[: max(10, int(max_rows or 120))]
+                return {
+                    "ok": True,
+                    "format": ext.lstrip("."),
+                    "file": os.path.basename(candidate),
+                    "path": candidate,
+                    "lineCount": len(lines),
+                    "preview": "\\n".join(lines)[:6000],
+                }
+            return {
+                "ok": False,
+                "error": f"Formato {ext} non leggibile direttamente come testo; aprilo sullo schermo o convertilo in .xlsx/.xml/.csv.",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def excel_com_action(self, action: str = "read", updates: list = None, save: bool = False) -> dict:
+        """Legge o scrive DIRETTAMENTE nel Microsoft Excel Desktop aperto tramite COM Windows (100% zero errori pixel, preserva zeri P.IVA!)."""
+        try:
+            act = str(action or "read").strip().lower()
+            payload = {"action": act, "updates": updates if isinstance(updates, list) else [], "save": bool(save)}
+            payload_b64 = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
+
+            ps_script = (
+                "$ErrorActionPreference = 'Stop'; "
+                "$raw = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + payload_b64 + "')); "
+                "$req = ConvertFrom-Json $raw; "
+                "$excel = [Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application'); "
+                "$wb = $excel.ActiveWorkbook; "
+                "if (-not $wb) { throw 'Nessuna cartella Excel attiva.' }; "
+                "$ws = $excel.ActiveSheet; "
+                "if ($req.action -eq 'write') { "
+                "  $applied = 0; "
+                "  foreach ($u in $req.updates) { "
+                "    $addr = [string]$u.cell; "
+                "    $val = [string]$u.value; "
+                "    if ($addr) { "
+                "      $rng = $ws.Range($addr); "
+                "      if ($val.Length -gt 0 -and $val[0] -eq [char]39) { $rng.NumberFormat = '@'; $rng.Value2 = $val.Substring(1); } "
+                "      elseif ($val -match '^0[0-9]+$') { $rng.NumberFormat = '@'; $rng.Value2 = $val; } "
+                "      else { $rng.Value2 = $val; } "
+                "      $applied++; "
+                "    } "
+                "  }; "
+                "  if ($req.save) { $wb.Save() }; "
+                "  $out = @{ ok = $true; workbook = [string]$wb.Name; sheet = [string]$ws.Name; applied = $applied; saved = [bool]$req.save }; "
+                "  ConvertTo-Json $out -Compress; "
+                "} else { "
+                "  $used = $ws.UsedRange; "
+                "  $rows = [Math]::Min([int]$used.Rows.Count, 120); "
+                "  $cols = [Math]::Min([int]$used.Columns.Count, 26); "
+                "  $r0 = [int]$used.Row; $c0 = [int]$used.Column; "
+                "  $cells = @{}; "
+                "  for ($r = 0; $r -lt $rows; $r++) { "
+                "    for ($c = 0; $c -lt $cols; $c++) { "
+                "      $cell = $ws.Cells.Item($r0 + $r, $c0 + $c); "
+                "      $txt = [string]$cell.Text; "
+                "      if ($txt -ne '') { "
+                "        $addr = ([string]$cell.Address($false, $false)); "
+                "        $cells[$addr] = $txt; "
+                "      } "
+                "    } "
+                "  }; "
+                "  $out = @{ ok = $true; workbook = [string]$wb.Name; sheet = [string]$ws.Name; cellCount = $cells.Count; cells = $cells }; "
+                "  ConvertTo-Json $out -Depth 4 -Compress; "
+                "}"
+            )
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=12,
+                creationflags=creation_flags,
+            )
+            stdout = (proc.stdout or "").strip()
+            stderr = (proc.stderr or "").strip()
+            if proc.returncode != 0 or not stdout:
+                return {
+                    "ok": False,
+                    "error": (stderr or "Excel Desktop non aperto o non raggiungibile via COM")[:260],
+                }
+            # Estrai ultima riga JSON valida
+            json_line = stdout.splitlines()[-1].strip()
+            parsed = json.loads(json_line)
+            return parsed if isinstance(parsed, dict) else {"ok": False, "error": "Risposta COM non valida."}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
 
 
 class ThreadingHTTPServerV6(ThreadingHTTPServer):
@@ -2129,7 +2685,7 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
             route = parsed.path
 
             if route == "/status":
-                w, h = pyautogui.size()
+                _, _, w, h = api._get_primary_monitor_rect()
                 qs = urllib.parse.parse_qs(parsed.query)
                 shortcut = (qs.get("shortcut") or [api.cfg.get("ptt_shortcut", "Ctrl+Space")])[0]
                 hk = get_global_hotkey_state(shortcut)
@@ -2328,6 +2884,48 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     str(body.get("speed") or ""),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/files/list":
+                res = api.list_local_files(
+                    folder=str(body.get("folder") or ""),
+                    pattern=str(body.get("pattern") or ""),
+                    max_items=int(body.get("maxItems", 60)),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif route == "/files/read":
+                res = api.read_local_file(
+                    file_path=str(body.get("filePath") or body.get("path") or ""),
+                    sheet_name=str(body.get("sheetName") or ""),
+                    max_rows=int(body.get("maxRows", 120)),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif route == "/excel/com":
+                res = api.excel_com_action(
+                    action=str(body.get("action") or "read"),
+                    updates=body.get("updates", []),
+                    save=bool(body.get("save", False)),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif route == "/files/list":
+                res = api.list_local_files(
+                    folder=str(body.get("folder") or ""),
+                    pattern=str(body.get("pattern") or ""),
+                    max_items=int(body.get("maxItems", 60)),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif route == "/files/read":
+                res = api.read_local_file(
+                    file_path=str(body.get("filePath") or body.get("path") or ""),
+                    sheet_name=str(body.get("sheetName") or ""),
+                    max_rows=int(body.get("maxRows", 120)),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif route == "/excel/com":
+                res = api.excel_com_action(
+                    action=str(body.get("action") or "read"),
+                    updates=body.get("updates", []),
+                    save=bool(body.get("save", False)),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
             elif route == "/overlay":
                 if body.get("active"):
                     res = api.start_blue_border(

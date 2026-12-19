@@ -4,7 +4,9 @@ import { CropBoundsNorm, mapCropLocalToGlobal } from '../utils/microZoomMath';
 import { resolveApiUrl } from './apiConfig';
 import {
   computeScreenDiffPercent,
+  DesktopScreenshotMeta,
   fetchDesktopScreenshot,
+  fetchDesktopScreenshotWithMeta,
   getBridgeJson,
   postBridgeAction,
   renderCoordinateGridOnImage,
@@ -41,11 +43,17 @@ export interface AutonomousTaskCheckpoint {
   stuckCount?: number;
   episodicMemory?: string[];
   lastReadBack?: string;
+  lastFileContent?: string;
   activeSkills?: string[];
 }
 
 export interface AgentActionItem {
   type:
+    | 'list_local_files'
+    | 'read_local_file'
+    | 'excel_com_read'
+    | 'excel_com_write'
+    | 'tab_fill'
     | 'zoom_click'
     | 'zoom_set_cell'
     | 'excel_set_cell'
@@ -88,6 +96,18 @@ export interface AgentActionItem {
   maxWaitMs?: number;
   expectChange?: boolean;
   useUnicode?: boolean;
+  folder?: string;
+  pattern?: string;
+  filePath?: string;
+  sheetName?: string;
+  updates?: Array<{ cell: string; value: string }>;
+  save?: boolean;
+  fields?: Array<{
+    text: string;
+    tabsBefore?: number;
+    confirmKey?: 'tab' | 'enter' | 'down' | 'none';
+    replaceExisting?: boolean;
+  }>;
 }
 
 export interface AgentStepApiResponse {
@@ -126,6 +146,16 @@ export interface AutonomousEngineDeps {
     timeoutMs?: number,
     opts?: { maxSide?: number; quality?: number }
   ) => Promise<string | null>;
+  fetchScreenshotWithMeta?: (
+    hd?: boolean,
+    timeoutMs?: number,
+    opts?: { maxSide?: number; quality?: number }
+  ) => Promise<DesktopScreenshotMeta | null>;
+  fetchScreenshotWithMeta?: (
+    hd?: boolean,
+    timeoutMs?: number,
+    opts?: { maxSide?: number; quality?: number }
+  ) => Promise<DesktopScreenshotMeta | null>;
   getBridgeJson: (
     path: string,
     timeoutMs?: number
@@ -186,6 +216,7 @@ export function loadSavedAutonomousCheckpoint(): AutonomousTaskCheckpoint | null
       stuckCount: Number(parsed.stuckCount || 0),
       episodicMemory: Array.isArray(parsed.episodicMemory) ? parsed.episodicMemory.slice(-8) : [],
       lastReadBack: String(parsed.lastReadBack || ''),
+      lastFileContent: String(parsed.lastFileContent || ''),
       activeSkills: Array.isArray(parsed.activeSkills) ? parsed.activeSkills : [],
     };
   } catch {
@@ -287,6 +318,7 @@ function createDefaultDeps(): AutonomousEngineDeps {
   return {
     sleep: defaultSleep,
     fetchScreenshot: fetchDesktopScreenshot,
+    fetchScreenshotWithMeta: fetchDesktopScreenshotWithMeta,
     getBridgeJson,
     postBridgeAction,
     renderGrid: renderCoordinateGridOnImage,
@@ -440,6 +472,7 @@ interface ActionExecutionResult {
   detail: string;
   usedUnicode?: boolean;
   readBackText?: string;
+  fileContentText?: string;
   settledInfo?: { settled: boolean; sawChange: boolean; waitedMs: number; interrupted: boolean };
 }
 
@@ -452,6 +485,144 @@ async function executeSingleAgentAction(
 ): Promise<ActionExecutionResult> {
   const timings = getSpeedTimings(speedMode);
   const label = action.label || action.type;
+
+  if (action.type === 'list_local_files') {
+    const res = await deps.postBridgeAction(
+      '/files/list',
+      {
+        folder: action.folder || 'desktop',
+        pattern: action.pattern || '',
+        maxItems: 50,
+      },
+      5000
+    );
+    if (res.ok) {
+      const files = Array.isArray(res.files)
+        ? (res.files as Array<{ name?: string; path?: string; isDir?: boolean; ext?: string }>)
+        : [];
+      const listing = files
+        .slice(0, 35)
+        .map((f) => `${f.isDir ? '[DIR]' : '[FILE]'} ${f.name} -> ${f.path}`)
+        .join('\n');
+      return {
+        ok: true,
+        detail: `Trovati ${files.length} file in ${String(res.folder || action.folder || 'Desktop')}`,
+        fileContentText: `CARTELLA: ${String(res.folder || '')}\n${listing}`,
+      };
+    }
+    return { ok: false, detail: `Errore elenco file: ${res.error || 'aggiorna App Windows v2.10.0'}` };
+  }
+
+  if (action.type === 'read_local_file') {
+    const filePath = String(action.filePath || action.target || '').trim();
+    const res = await deps.postBridgeAction(
+      '/files/read',
+      {
+        filePath,
+        sheetName: action.sheetName || '',
+        maxRows: 120,
+      },
+      7000
+    );
+    if (res.ok) {
+      const preview = String(res.preview || '');
+      const header = `FILE LETTO (${String(res.format || '')}): ${String(res.file || filePath)}${
+        res.sheet ? ` [Foglio: ${String(res.sheet)}]` : ''
+      }`;
+      return {
+        ok: true,
+        detail: `${header} (${preview.length} char)`,
+        fileContentText: `${header}\n${preview.slice(0, 3800)}`,
+      };
+    }
+    return { ok: false, detail: `Impossibile leggere "${filePath}": ${res.error || ''}` };
+  }
+
+  if (action.type === 'excel_com_read') {
+    const res = await deps.postBridgeAction('/excel/com', { action: 'read' }, 10000);
+    if (res.ok) {
+      const cellsObj = (res.cells && typeof res.cells === 'object' ? res.cells : {}) as Record<string, string>;
+      const entries = Object.entries(cellsObj).slice(0, 220);
+      const formatted = entries.map(([addr, val]) => `${addr}=${val}`).join(' | ');
+      return {
+        ok: true,
+        detail: `Excel COM letto: ${String(res.workbook || 'Excel')} [${String(res.sheet || '')}] (${entries.length} celle)`,
+        fileContentText: `EXCEL DESKTOP LIVE (${String(res.workbook || '')} / ${String(res.sheet || '')}):\n${formatted.slice(0, 3800)}`,
+      };
+    }
+    return {
+      ok: false,
+      detail: `Excel Desktop COM non disponibile (${res.error || 'usa excel_set_cell su Excel Online/browser'})`,
+    };
+  }
+
+  if (action.type === 'excel_com_write') {
+    const updates = Array.isArray(action.updates) ? action.updates : [];
+    const res = await deps.postBridgeAction(
+      '/excel/com',
+      {
+        action: 'write',
+        updates,
+        save: Boolean(action.save),
+      },
+      12000
+    );
+    if (res.ok) {
+      return {
+        ok: true,
+        detail: `Excel COM scritte ${Number(res.applied ?? updates.length)} celle su ${String(res.workbook || 'Excel')}${
+          res.saved ? ' (salvato)' : ''
+        }`,
+      };
+    }
+    return {
+      ok: false,
+      detail: `Excel COM write non riuscito (${res.error || 'usa excel_set_cell'})`,
+    };
+  }
+
+  if (action.type === 'tab_fill') {
+    const fields = Array.isArray(action.fields) ? action.fields : [];
+    if (typeof action.x === 'number' && typeof action.y === 'number') {
+      callbacks.onTargetLocated?.({ x: action.x, y: action.y, label: `Tab-Fill start: ${label}`, ok: true });
+      const cRes = await deps.postBridgeAction('/action/click', { x: action.x, y: action.y, speed: speedMode });
+      if (!cRes.ok) {
+        return { ok: false, detail: `Errore click iniziale Tab-Fill (${action.x},${action.y}): ${cRes.error || ''}` };
+      }
+      await deps.sleep(timings.clickSettleMs);
+    }
+    let filled = 0;
+    for (const item of fields.slice(0, 20)) {
+      const tabsBefore = Math.max(0, Math.min(12, Number(item.tabsBefore || 0)));
+      if (tabsBefore > 0) {
+        await deps.postBridgeAction('/action/keys', { keys: ['tab'], repeat: tabsBefore, speed: speedMode });
+        await deps.sleep(timings.betweenActionsMs);
+      }
+      const ck = item.confirmKey || 'tab';
+      const tRes = await deps.postBridgeAction('/action/type', {
+        text: String(item.text ?? ''),
+        replaceExisting: item.replaceExisting !== false,
+        pressTabAfter: ck === 'tab',
+        pressEnter: ck === 'enter',
+        speed: speedMode,
+        useUnicode: true,
+        excelSafe: true,
+      });
+      if (!tRes.ok) {
+        return { ok: false, detail: `Tab-Fill fermato al campo ${filled + 1}: ${tRes.error || ''}` };
+      }
+      if (ck === 'down') {
+        await deps.postBridgeAction('/action/keys', { keys: ['down'], repeat: 1, speed: speedMode });
+      }
+      filled++;
+      await deps.sleep(timings.betweenActionsMs);
+    }
+    return {
+      ok: true,
+      detail: `Tab-Fill compilati ${filled} campi in sequenza (${label})`,
+      usedUnicode: true,
+    };
+  }
 
   if (action.type === 'wait') {
     const ms = Math.max(250, Math.min(5000, Number(action.waitMs || 1000)));
@@ -767,6 +938,7 @@ export async function runAutonomousDesktopLoop(
     stuckCount: Number(initialCheckpoint.stuckCount || 0),
     episodicMemory: Array.isArray(initialCheckpoint.episodicMemory) ? [...initialCheckpoint.episodicMemory] : [],
     lastReadBack: String(initialCheckpoint.lastReadBack || ''),
+    lastFileContent: String(initialCheckpoint.lastFileContent || ''),
     activeSkills: Array.isArray(initialCheckpoint.activeSkills) ? [...initialCheckpoint.activeSkills] : [],
     status: 'running',
     pauseReason: '',
@@ -817,12 +989,34 @@ export async function runAutonomousDesktopLoop(
       };
     }
 
-    // 2. Capture Full HD screenshot + real Windows window list + Win32 foreground controls in parallel
-    const [hdImg, winRes, ctrlRes] = await Promise.all([
-      deps.fetchScreenshot(true, 4500, { maxSide: timings.maxSide, quality: timings.quality }),
+    // 2. Capture Full HD screenshot (+ real cursor X/Y + 2K physical size) + Windows window list + Win32 controls in parallel
+    const useMetaFetcher =
+      typeof customDeps?.fetchScreenshotWithMeta === 'function' ||
+      (!customDeps?.fetchScreenshot && typeof deps.fetchScreenshotWithMeta === 'function');
+    const [shotMetaOrUrl, winRes, ctrlRes] = await Promise.all([
+      useMetaFetcher
+        ? deps.fetchScreenshotWithMeta!(true, 4500, { maxSide: timings.maxSide, quality: timings.quality })
+        : deps.fetchScreenshot(true, 4500, { maxSide: timings.maxSide, quality: timings.quality }),
       deps.getBridgeJson('/windows', 1800),
       deps.getBridgeJson('/windows/controls', 1200).catch(() => ({ ok: false, controls: [] })),
     ]);
+
+    const shotMeta: DesktopScreenshotMeta | null =
+      typeof shotMetaOrUrl === 'string'
+        ? { dataUrl: shotMetaOrUrl }
+        : shotMetaOrUrl && typeof shotMetaOrUrl === 'object' && shotMetaOrUrl.dataUrl
+        ? shotMetaOrUrl
+        : null;
+    const hdImg = shotMeta?.dataUrl || null;
+    const cursorPos =
+      shotMeta && typeof shotMeta.cursorX === 'number' && shotMeta.cursorX >= 0 && typeof shotMeta.cursorY === 'number' && shotMeta.cursorY >= 0
+        ? {
+            x: shotMeta.cursorX,
+            y: shotMeta.cursorY,
+            screenW: shotMeta.width,
+            screenH: shotMeta.height,
+          }
+        : undefined;
 
     if (!hdImg) {
       consecutiveFailures++;
@@ -905,6 +1099,8 @@ export async function runAutonomousDesktopLoop(
         stuckCount: consecutiveNoChange,
         episodicMemory: cp.episodicMemory || [],
         lastReadBack: cp.lastReadBack || '',
+        lastFileContent: cp.lastFileContent || '',
+        cursorPos,
         recentHistory: cp.recentHistory.slice(-10),
         lastStepFeedback: cp.lastStepFeedback,
         userNote: pendingUserNote,
@@ -1072,7 +1268,14 @@ export async function runAutonomousDesktopLoop(
       }
 
       const act = actions[i];
-      if (act.type !== 'wait' && act.type !== 'wait_until_settled' && act.type !== 'read_selection') {
+      if (
+        act.type !== 'wait' &&
+        act.type !== 'wait_until_settled' &&
+        act.type !== 'read_selection' &&
+        act.type !== 'list_local_files' &&
+        act.type !== 'read_local_file' &&
+        act.type !== 'excel_com_read'
+      ) {
         hadWaitOrReadOnly = false;
       }
       if (
@@ -1088,6 +1291,9 @@ export async function runAutonomousDesktopLoop(
       if (!res.ok) allOk = false;
       if (typeof res.readBackText === 'string') {
         latestReadBack = res.readBackText;
+      }
+      if (typeof res.fileContentText === 'string' && res.fileContentText.length > 0) {
+        cp.lastFileContent = res.fileContentText.slice(0, 4000);
       }
       stepDetails.push(`${res.ok ? 'OK' : 'ERR'}: ${res.detail}`);
       callbacks.onActionLog({
