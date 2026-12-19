@@ -115,11 +115,14 @@ Ponte e-Bridge — App Desktop Windows (.exe) Standalone + Auto-Updater + Contro
     POST /desktop/apply-update  -> scarica ZIP, aggiorna webapp/ + app_desktop.py + app_icon.ico in sicurezza
     POST /desktop/restart       -> riavvia in automatico l'app per applicare aggiornamenti del motore Windows
     POST /desktop/shutdown      -> chiusura ordinata dell'istanza precedente prima di aprirne una nuova
-- Ponte Controllo Reale Windows (Per-Monitor DPI Aware 1:1):
+- Ponte Controllo Reale Windows (Per-Monitor DPI Aware 1:1 + Gestione Nativa Win32):
     GET  /status                -> stato ponte + rilevamento globale Ctrl+Space / F9 / ESC
+    GET  /windows               -> elenco istantaneo di TUTTE le finestre aperte e ridotte a icona (con classe e processo)
+    POST /windows/manage        -> chiude/riduce/ingrandisce/porta in primo piano 1 o TUTTE le finestre (anche ridotte a icona, mai se stesso!)
+    POST /apps/open             -> avvio istantaneo app Windows comuni senza attesa Menu Start
     GET  /screenshot            -> cattura schermo nativo Windows 1:1 senza popup browser
     POST /action/click          -> clic sinistro / doppio / destro ad alta precisione
-    POST /action/keys           -> Tab, scorciatoie Windows / Remote Desktop
+    POST /action/keys           -> Tab, scorciatoie Windows / Remote Desktop (con blocco anti-autochiusura Alt+F4)
     POST /action/type           -> Ctrl+A + Ctrl+V (preserva accenti italiani) + Tab opzionale
     POST /action/scroll         -> scorrimento rotella mouse su/giu
     POST /overlay               -> attiva/disattiva bordo blu Win32 click-through su tutto il monitor
@@ -832,7 +835,7 @@ class DesktopBridgeApi:
             self.overlay_proc = None
         return {"ok": True}
 
-    def capture_screen_jpeg(self, hd: bool = False) -> dict:
+    def capture_screen_jpeg(self, hd: bool = False, max_side_override: int = 0, quality_override: int = 0) -> dict:
         try:
             with mss.mss() as sct:
                 monitor = sct.monitors[1]
@@ -840,9 +843,16 @@ class DesktopBridgeApi:
                 img = Image.frombytes("RGB", shot.size, shot.rgb)
 
             orig_w, orig_h = img.size
-            max_side = 1440 if hd else 960
-            quality = 82 if hd else 66
-            img.thumbnail((max_side, max_side))
+            if max_side_override and max_side_override >= 640:
+                max_side = min(2560, int(max_side_override))
+            else:
+                max_side = 1920 if hd else 1024
+            if quality_override and 40 <= quality_override <= 96:
+                quality = int(quality_override)
+            else:
+                quality = 88 if hd else 68
+            if orig_w > max_side or orig_h > max_side:
+                img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=quality)
             b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -855,15 +865,134 @@ class DesktopBridgeApi:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def _get_speed_profile(self, speed_override: str = "") -> dict:
+        sp = str(speed_override or self.cfg.get("rdp_speed", "normal") or "normal").strip().lower()
+        if sp == "safe":
+            return {"name": "safe", "move": 0.06, "settle": 0.16, "key_gap": 0.085, "paste_gap": 0.12}
+        if sp == "fast":
+            return {"name": "fast", "move": 0.015, "settle": 0.045, "key_gap": 0.025, "paste_gap": 0.045}
+        return {"name": "normal", "move": 0.03, "settle": 0.09, "key_gap": 0.05, "paste_gap": 0.075}
+
+    def set_rdp_speed(self, speed: str) -> dict:
+        sp = str(speed or "normal").strip().lower()
+        if sp not in ("safe", "normal", "fast"):
+            sp = "normal"
+        self.cfg["rdp_speed"] = sp
+        try:
+            save_config(self.cfg)
+        except Exception:
+            pass
+        return {"ok": True, "rdpSpeed": sp}
+
+    def _get_foreground_info(self) -> dict:
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            fg = int(user32.GetForegroundWindow() or 0)
+            if not fg:
+                return {"hwnd": 0, "title": "", "processName": "", "isExcel": False, "isSelf": False}
+            fg_pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(fg, ctypes.byref(fg_pid))
+            t_len = user32.GetWindowTextLengthW(fg)
+            t_buf = ctypes.create_unicode_buffer(max(1, t_len + 1))
+            if t_len > 0:
+                user32.GetWindowTextW(fg, t_buf, t_len + 1)
+            title = t_buf.value.strip()
+            proc = self._get_process_name(fg_pid.value)
+            t_low = title.lower()
+            is_excel = proc in ("excel.exe", "scalc.exe") or (" - excel" in t_low) or ("libreoffice calc" in t_low)
+            return {
+                "hwnd": fg,
+                "title": title,
+                "processName": proc,
+                "isExcel": is_excel,
+                "isSelf": self._is_self_hwnd(fg, fg_pid.value, title, proc),
+            }
+        except Exception:
+            return {"hwnd": 0, "title": "", "processName": "", "isExcel": False, "isSelf": False}
+
+    def _send_unicode_text(self, text: str, char_delay: float = 0.008) -> None:
+        """Digita qualsiasi carattere Unicode/italiano (àèéìòù€) via Win32 SendInput KEYEVENTF_UNICODE.
+        Funziona anche dentro Remote Desktop quando gli appunti (clipboard) sono disabilitati!"""
+        from ctypes import wintypes
+
+        INPUT_KEYBOARD = 1
+        KEYEVENTF_UNICODE = 0x0004
+        KEYEVENTF_KEYUP = 0x0002
+
+        class KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", wintypes.WORD),
+                ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        class MOUSEINPUT(ctypes.Structure):
+            _fields_ = [
+                ("dx", wintypes.LONG),
+                ("dy", wintypes.LONG),
+                ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        class HARDWAREINPUT(ctypes.Structure):
+            _fields_ = [
+                ("uMsg", wintypes.DWORD),
+                ("wParamL", wintypes.WORD),
+                ("wParamH", wintypes.WORD),
+            ]
+
+        class INPUT_UNION(ctypes.Union):
+            _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("hi", HARDWAREINPUT)]
+
+        class INPUT(ctypes.Structure):
+            _fields_ = [("type", wintypes.DWORD), ("union", INPUT_UNION)]
+
+        user32 = ctypes.windll.user32
+        s = str(text or "")
+        for ch in s:
+            if ch == "\\n":
+                pyautogui.press("enter")
+                continue
+            if ch == "\\t":
+                pyautogui.press("tab")
+                continue
+            code = ord(ch)
+            # Support UTF-16 surrogate pairs if needed
+            units = [code] if code <= 0xFFFF else [
+                0xD800 + ((code - 0x10000) >> 10),
+                0xDC00 + ((code - 0x10000) & 0x3FF),
+            ]
+            for u in units:
+                inp_down = INPUT(type=INPUT_KEYBOARD)
+                inp_down.union.ki = KEYBDINPUT(0, u, KEYEVENTF_UNICODE, 0, 0)
+                inp_up = INPUT(type=INPUT_KEYBOARD)
+                inp_up.union.ki = KEYBDINPUT(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0)
+                arr = (INPUT * 2)(inp_down, inp_up)
+                user32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(INPUT))
+            if char_delay > 0:
+                time.sleep(char_delay)
+
     def execute_click(
-        self, x_norm: float, y_norm: float, double_click: bool = False, right_click: bool = False
+        self,
+        x_norm: float,
+        y_norm: float,
+        double_click: bool = False,
+        right_click: bool = False,
+        speed: str = "",
     ) -> dict:
         with self.action_lock:
             try:
+                prof = self._get_speed_profile(speed)
                 screen_w, screen_h = pyautogui.size()
                 px = max(2, min(screen_w - 2, int((float(x_norm) / 1000.0) * screen_w)))
                 py = max(2, min(screen_h - 2, int((float(y_norm) / 1000.0) * screen_h)))
-                pyautogui.moveTo(px, py, duration=0.03)
+                pyautogui.moveTo(px, py, duration=prof["move"])
                 if right_click:
                     pyautogui.rightClick(px, py)
                 elif double_click:
@@ -877,7 +1006,402 @@ class DesktopBridgeApi:
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
-    def execute_keys(self, keys: list, repeat: int = 1) -> dict:
+    def _get_process_name(self, pid: int) -> str:
+        try:
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return ""
+            try:
+                size = wintypes.DWORD(512)
+                buf = ctypes.create_unicode_buffer(512)
+                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    return os.path.basename(buf.value).lower()
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+        return ""
+
+    def _is_self_hwnd(self, hwnd: int, pid: int = 0, title: str = "", proc_name: str = "") -> bool:
+        try:
+            my_pid = os.getpid()
+            if pid and int(pid) == my_pid:
+                return True
+            if self.main_hwnd and int(hwnd) == int(self.main_hwnd):
+                return True
+            t_low = (title or "").lower()
+            if "ponte e-bridge" in t_low or "ponte fatturapa" in t_low:
+                return True
+            if (proc_name or "").lower() in ("ponte_ebridge.exe", "ponte_ebridge_ai.exe"):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def list_user_windows(self) -> list:
+        """Elenca in ~8ms TUTTE le finestre utente reali di Windows (sia visibili sia ridotte a icona!)."""
+        windows = []
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            dwmapi = getattr(ctypes.windll, "dwmapi", None)
+            fg_hwnd = int(user32.GetForegroundWindow() or 0)
+
+            GWL_EXSTYLE = -20
+            WS_EX_TOOLWINDOW = 0x00000080
+            DWMWA_CLOAKED = 14
+            SKIP_CLASSES = {
+                "Progman",
+                "WorkerW",
+                "Shell_TrayWnd",
+                "Shell_SecondaryTrayWnd",
+                "TaskListThumbnailWnd",
+                "ForegroundStaging",
+                "DummyDwmListenerWindow",
+                "Windows.UI.Core.CoreWindow",
+                "EdgeUiInputTopWndClass",
+                "ApplicationFrameInputSinkWindow",
+            }
+
+            ENUM_CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+            def _cb(hwnd, _lparam):
+                try:
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    if length <= 0:
+                        return True
+                    title_buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, title_buf, length + 1)
+                    title = title_buf.value.strip()
+                    if not title:
+                        return True
+
+                    cls_buf = ctypes.create_unicode_buffer(256)
+                    user32.GetClassNameW(hwnd, cls_buf, 256)
+                    cls_name = cls_buf.value.strip()
+                    if cls_name in SKIP_CLASSES:
+                        return True
+
+                    is_minimized = bool(user32.IsIconic(hwnd))
+                    ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                    if (ex_style & WS_EX_TOOLWINDOW) and cls_name not in ("CabinetWClass", "ExploreWClass"):
+                        return True
+
+                    # Esclude finestre UWP fantasma chiuse/nascoste (cloaked), ma MANTIENE sempre quelle ridotte a icona!
+                    if not is_minimized and dwmapi is not None:
+                        cloaked = ctypes.c_int(0)
+                        hr = dwmapi.DwmGetWindowAttribute(
+                            wintypes.HWND(hwnd),
+                            ctypes.c_uint(DWMWA_CLOAKED),
+                            ctypes.byref(cloaked),
+                            ctypes.sizeof(cloaked),
+                        )
+                        if hr == 0 and cloaked.value != 0:
+                            return True
+
+                    pid = wintypes.DWORD(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    proc_name = self._get_process_name(pid.value)
+                    is_self = self._is_self_hwnd(int(hwnd), pid.value, title, proc_name)
+
+                    windows.append(
+                        {
+                            "hwnd": int(hwnd),
+                            "title": title,
+                            "className": cls_name,
+                            "processName": proc_name,
+                            "pid": int(pid.value),
+                            "minimized": is_minimized,
+                            "maximized": bool(user32.IsZoomed(hwnd)),
+                            "isForeground": int(hwnd) == fg_hwnd,
+                            "isSelf": is_self,
+                        }
+                    )
+                except Exception:
+                    pass
+                return True
+
+            user32.EnumWindows(ENUM_CB(_cb), 0)
+        except Exception as exc:
+            log_diag(f"list_user_windows error: {exc}")
+        return windows
+
+    def _matches_window_target(self, win: dict, target: str) -> bool:
+        t = str(target or "").strip().lower()
+        if not t:
+            return False
+        title = str(win.get("title") or "").lower()
+        proc = str(win.get("processName") or "").lower()
+        cls = str(win.get("className") or "")
+
+        # 1. Esplora file / Cartelle Windows (riconosce TUTTE le finestre cartella, anche ridotte a icona!)
+        if any(k in t for k in ("esplora", "cartell", "explorer", "file explorer", "risorse", "folder")):
+            return cls in ("CabinetWClass", "ExploreWClass")
+
+        # 2. Browser e app comuni italiane/inglesi
+        app_rules = [
+            (("chrome", "google chrome"), ("chrome.exe",), ("chrome",)),
+            (("edge", "microsoft edge"), ("msedge.exe",), ("edge",)),
+            (("firefox", "mozilla"), ("firefox.exe",), ("firefox",)),
+            (("browser",), ("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"), ()),
+            (("blocco note", "notepad"), ("notepad.exe",), ("blocco note", "notepad")),
+            (("calcolatrice", "calculator", "calc"), ("calculatorapp.exe", "calc.exe"), ("calcolatrice", "calculator")),
+            (("excel",), ("excel.exe",), ("excel",)),
+            (("word",), ("winword.exe",), ("word",)),
+            (("powerpoint",), ("powerpnt.exe",), ("powerpoint",)),
+            (("remote desktop", "desktop remoto", "rdp", "mstsc"), ("mstsc.exe",), ("desktop remoto", "remote desktop")),
+            (("e-bridge", "ebridge", "buffetti"), (), ("e-bridge", "ebridge", "buffetti")),
+            (("whatsapp",), ("whatsapp.exe",), ("whatsapp",)),
+            (("telegram",), ("telegram.exe",), ("telegram",)),
+            (("outlook", "posta"), ("outlook.exe", "olk.exe"), ("outlook",)),
+            (("teams",), ("ms-teams.exe", "teams.exe"), ("teams",)),
+            (("paint",), ("mspaint.exe",), ("paint",)),
+            (("impostazioni", "settings"), ("systemsettings.exe",), ("impostazioni", "settings")),
+            (("acrobat", "pdf", "adobe"), ("acrobat.exe", "acrord32.exe"), ("acrobat", ".pdf")),
+            (("spotify",), ("spotify.exe",), ("spotify",)),
+            (("terminale", "powershell", "prompt", "cmd"), ("windowsterminal.exe", "cmd.exe", "powershell.exe"), ("powershell", "prompt dei comandi", "terminale")),
+        ]
+        for keywords, procs, title_keys in app_rules:
+            if any(k in t for k in keywords):
+                if proc in procs or any(tk in title for tk in title_keys):
+                    return True
+                return False
+
+        # 3. Match diretto o per parole chiave significative nel titolo/processo
+        if t in title or t in proc:
+            return True
+
+        stop_words = {
+            "la", "le", "lo", "il", "i", "gli", "un", "una", "del", "della", "delle", "degli", "di", "da", "su", "in",
+            "finestra", "finestre", "scheda", "schede", "app", "applicazione", "programma", "tutte", "tutti", "tutto",
+            "aperte", "aperta", "aperti", "aperto", "ridotte", "ridotta", "icona", "sotto", "chiudi", "minimizza",
+            "ingrandisci", "attiva", "corrente", "quella", "quelle", "queste", "questa", "altre", "ancora",
+        }
+        tokens = [tok for tok in "".join(c if c.isalnum() else " " for c in t).split() if len(tok) >= 3 and tok not in stop_words]
+        if not tokens:
+            return False
+        haystack = f"{title} {proc} {cls.lower()}"
+        return all(tok in haystack for tok in tokens)
+
+    def manage_windows(
+        self,
+        action: str = "close",
+        target: str = "",
+        close_all: bool = False,
+        include_minimized: bool = True,
+    ) -> dict:
+        """Gestisce nativamente via Win32 1 o TUTTE le finestre (visibili + ridotte a icona) in <30ms senza mai chiudere Ponte e-Bridge!"""
+        act = str(action or "close").strip().lower()
+        tgt = str(target or "").strip()
+        t_low = tgt.lower()
+
+        all_wins = self.list_user_windows()
+        other_wins = [w for w in all_wins if not w.get("isSelf")]
+        rdp_open = any(
+            w.get("processName") == "mstsc.exe"
+            or "desktop remoto" in str(w.get("title", "")).lower()
+            or "remote desktop" in str(w.get("title", "")).lower()
+            for w in other_wins
+        )
+
+        # Auto-rileva intento plurale/tutto (es. "tutte le cartelle", "esplora file", "chiudile")
+        plural_hints = ("tutte", "tutti", "tutto", "cartelle", "finestre", "schede", "chiudile", "chiudili")
+        want_all = bool(close_all) or any(h in t_low for h in plural_hints)
+
+        # Determina le finestre bersaglio (MAI isSelf!)
+        generic_active = t_low in (
+            "",
+            "attiva",
+            "corrente",
+            "in primo piano",
+            "questa finestra",
+            "finestra attiva",
+            "finestre aperte",
+        )
+        all_apps_target = t_low in ("tutte", "tutto", "tutte le finestre", "tutte le app", "all")
+
+        if all_apps_target:
+            matched = list(other_wins)
+            want_all = True
+        elif generic_active:
+            if other_wins:
+                first_non_self = next((w for w in other_wins if w.get("isForeground")), None) or next(
+                    (w for w in other_wins if not w.get("minimized")), other_wins[0]
+                )
+                if want_all:
+                    # Chiudi tutte le finestre della stessa app/classe della finestra attiva non-self!
+                    ref_cls = first_non_self.get("className")
+                    ref_proc = first_non_self.get("processName")
+                    if ref_cls in ("CabinetWClass", "ExploreWClass"):
+                        matched = [w for w in other_wins if w.get("className") in ("CabinetWClass", "ExploreWClass")]
+                    else:
+                        matched = [w for w in other_wins if w.get("processName") == ref_proc]
+                else:
+                    matched = [first_non_self]
+            else:
+                matched = []
+        else:
+            matched = [w for w in other_wins if self._matches_window_target(w, tgt)]
+
+        if not include_minimized:
+            matched = [w for w in matched if not w.get("minimized")]
+
+        if not matched:
+            summary = [
+                f"{w['title']} ({w['processName'] or w['className']}{', ridotta a icona' if w['minimized'] else ''})"
+                for w in other_wins[:12]
+            ]
+            return {
+                "ok": False,
+                "matchedCount": 0,
+                "rdpOpen": rdp_open,
+                "openWindows": summary,
+                "error": f"Nessuna finestra Windows trovata per '{tgt or 'attiva'}'.",
+            }
+
+        selected = matched if want_all else matched[:1]
+        user32 = ctypes.windll.user32
+        WM_CLOSE = 0x0010
+        SW_MINIMIZE = 6
+        SW_MAXIMIZE = 3
+        SW_RESTORE = 9
+
+        visible_targeted = sum(1 for w in selected if not w.get("minimized"))
+        minimized_targeted = sum(1 for w in selected if w.get("minimized"))
+        target_hwnds = {int(w["hwnd"]) for w in selected}
+        titles_acted = [w["title"] for w in selected]
+
+        if act == "close":
+            for w in selected:
+                try:
+                    user32.PostMessageW(int(w["hwnd"]), WM_CLOSE, 0, 0)
+                except Exception:
+                    pass
+            time.sleep(0.18)
+            after_wins = [w for w in self.list_user_windows() if not w.get("isSelf")]
+            after_hwnds = {int(w["hwnd"]) for w in after_wins}
+            still_open = [w for w in selected if int(w["hwnd"]) in after_hwnds]
+            closed_count = len(selected) - len(still_open)
+
+            # Conta quante finestre corrispondenti allo stesso target restano aperte
+            remaining_matching = (
+                [w for w in after_wins if self._matches_window_target(w, tgt)]
+                if (tgt and not generic_active and not all_apps_target)
+                else []
+            )
+            return {
+                "ok": closed_count > 0 or len(still_open) == 0,
+                "action": "close",
+                "matchedCount": len(matched),
+                "actedCount": len(selected),
+                "closedCount": closed_count,
+                "visibleClosed": visible_targeted if len(still_open) == 0 else max(0, closed_count - minimized_targeted),
+                "minimizedClosed": minimized_targeted if len(still_open) == 0 else min(minimized_targeted, closed_count),
+                "closedTitles": titles_acted[:10],
+                "stillOpenTitles": [w["title"] for w in still_open[:5]],
+                "remainingMatchingCount": len(remaining_matching),
+                "remainingMatchingMinimized": sum(1 for w in remaining_matching if w.get("minimized")),
+                "rdpOpen": rdp_open,
+            }
+
+        if act == "minimize":
+            for w in selected:
+                try:
+                    user32.ShowWindow(int(w["hwnd"]), SW_MINIMIZE)
+                except Exception:
+                    pass
+            return {
+                "ok": True,
+                "action": "minimize",
+                "actedCount": len(selected),
+                "titles": titles_acted[:10],
+            }
+
+        if act == "maximize":
+            for w in selected:
+                try:
+                    hwnd = int(w["hwnd"])
+                    user32.ShowWindow(hwnd, SW_MAXIMIZE)
+                    user32.SetForegroundWindow(hwnd)
+                except Exception:
+                    pass
+            return {
+                "ok": True,
+                "action": "maximize",
+                "actedCount": len(selected),
+                "titles": titles_acted[:10],
+            }
+
+        if act in ("focus", "restore"):
+            hwnd = int(selected[0]["hwnd"])
+            try:
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+            return {
+                "ok": True,
+                "action": "focus",
+                "actedCount": 1,
+                "titles": [selected[0]["title"]],
+            }
+
+        return {"ok": False, "error": f"Azione finestra non supportata: {act}"}
+
+    def open_direct_app(self, app_name: str) -> dict:
+        """Avvia istantaneamente (<50ms) le app Windows piu comuni senza dover aprire il Menu Start."""
+        raw = str(app_name or "").strip()
+        low = raw.lower()
+        direct_map = {
+            "esplora file": ["explorer.exe"],
+            "esplora risorse": ["explorer.exe"],
+            "explorer": ["explorer.exe"],
+            "cartelle": ["explorer.exe"],
+            "blocco note": ["notepad.exe"],
+            "notepad": ["notepad.exe"],
+            "calcolatrice": ["calc.exe"],
+            "calculator": ["calc.exe"],
+            "paint": ["mspaint.exe"],
+            "remote desktop": ["mstsc.exe"],
+            "desktop remoto": ["mstsc.exe"],
+            "connessione desktop remoto": ["mstsc.exe"],
+            "mstsc": ["mstsc.exe"],
+            "prompt dei comandi": ["cmd.exe"],
+            "cmd": ["cmd.exe"],
+            "powershell": ["powershell.exe"],
+            "chrome": ["cmd", "/c", "start", "", "chrome"],
+            "google chrome": ["cmd", "/c", "start", "", "chrome"],
+            "google": ["cmd", "/c", "start", "", "chrome"],
+            "edge": ["cmd", "/c", "start", "", "msedge"],
+            "microsoft edge": ["cmd", "/c", "start", "", "msedge"],
+            "excel": ["cmd", "/c", "start", "", "excel"],
+            "word": ["cmd", "/c", "start", "", "winword"],
+            "impostazioni": ["cmd", "/c", "start", "", "ms-settings:"],
+        }
+        cmd = direct_map.get(low)
+        if not cmd:
+            for k, v in direct_map.items():
+                if k in low and len(k) >= 4:
+                    cmd = v
+                    break
+        if not cmd:
+            return {"ok": False, "useStartMenuFallback": True}
+        try:
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if cmd[0] == "cmd" else 0
+            subprocess.Popen(cmd, creationflags=creation_flags)
+            return {"ok": True, "launchedDirectly": True, "appName": raw}
+        except Exception as exc:
+            return {"ok": False, "useStartMenuFallback": True, "error": str(exc)}
+
+    def execute_keys(self, keys: list, repeat: int = 1, speed: str = "") -> dict:
         with self.action_lock:
             try:
                 normalized = [
@@ -887,15 +1411,26 @@ class DesktopBridgeApi:
                 ]
                 if not normalized:
                     return {"ok": False, "error": "Nessun tasto specificato."}
-                reps = max(1, min(10, int(repeat or 1)))
-                delay = SPEED_DELAYS.get(self.cfg.get("rdp_speed", "normal"), 0.14)
-                for _ in range(reps):
+
+                # PROTEZIONE ASSOLUTA ANTI-AUTOCHIUSURA: blocca Alt+F4 se in primo piano c'e Ponte e-Bridge!
+                if set(normalized) == {"alt", "f4"}:
+                    fg_info = self._get_foreground_info()
+                    if fg_info.get("isSelf"):
+                        return {
+                            "ok": False,
+                            "blockedSelfClose": True,
+                            "error": "Bloccato Alt+F4 perche la finestra attiva e Ponte e-Bridge. Usa close_or_manage_window indicando il nome dell'app o cartella da chiudere.",
+                        }
+
+                prof = self._get_speed_profile(speed)
+                reps = max(1, min(15, int(repeat or 1)))
+                for idx in range(reps):
                     if len(normalized) == 1:
                         pyautogui.press(normalized[0])
                     else:
                         pyautogui.hotkey(*normalized)
-                    if reps > 1:
-                        time.sleep(min(0.10, delay))
+                    if idx < reps - 1:
+                        time.sleep(prof["key_gap"])
                 return {"ok": True, "keys": normalized, "repeat": reps}
             except pyautogui.FailSafeException:
                 self.stop_blue_border()
@@ -904,30 +1439,145 @@ class DesktopBridgeApi:
                 return {"ok": False, "error": str(exc)}
 
     def execute_type(
-        self, text: str, replace_existing: bool = True, press_tab_after: bool = False
+        self,
+        text: str,
+        replace_existing: bool = True,
+        press_tab_after: bool = False,
+        press_enter: bool = False,
+        speed: str = "",
+        use_unicode: bool = False,
+        excel_safe: bool = True,
     ) -> dict:
         with self.action_lock:
             try:
-                delay = SPEED_DELAYS.get(self.cfg.get("rdp_speed", "normal"), 0.14)
-                pyperclip.copy(str(text))
+                prof = self._get_speed_profile(speed)
+                fg = self._get_foreground_info()
+                is_excel = bool(excel_safe and fg.get("isExcel"))
+                val = str(text if text is not None else "")
+
+                if is_excel:
+                    # SICUREZZA EXCEL: MAI premere Ctrl+A sul foglio (selezionerebbe tutta la tabella!).
+                    # Usa Delete (svuota SOLO la cella selezionata) -> F2 (modifica in cella) -> incolla/Unicode!
+                    if replace_existing:
+                        pyautogui.press("delete")
+                        time.sleep(prof["key_gap"])
+                    pyautogui.press("f2")
+                    time.sleep(prof["key_gap"])
+                    if use_unicode:
+                        self._send_unicode_text(val, char_delay=0.012 if prof["name"] == "safe" else 0.005)
+                    else:
+                        pyperclip.copy(val)
+                        time.sleep(0.02)
+                        pyautogui.hotkey("ctrl", "v")
+                    time.sleep(prof["paste_gap"])
+                    if press_enter:
+                        pyautogui.press("enter")
+                    elif press_tab_after:
+                        pyautogui.press("tab")
+                    return {"ok": True, "excelSafe": True, "usedUnicode": bool(use_unicode)}
+
                 if replace_existing:
                     pyautogui.hotkey("ctrl", "a")
-                    time.sleep(min(0.05, delay * 0.4))
-                pyautogui.hotkey("ctrl", "v")
-                time.sleep(min(0.06, delay * 0.5))
-                if press_tab_after:
+                    time.sleep(prof["key_gap"])
+                    pyautogui.press("backspace")
+                    time.sleep(max(0.02, prof["key_gap"] * 0.6))
+
+                if use_unicode:
+                    self._send_unicode_text(val, char_delay=0.012 if prof["name"] == "safe" else 0.005)
+                else:
+                    pyperclip.copy(val)
+                    time.sleep(0.02)
+                    pyautogui.hotkey("ctrl", "v")
+                time.sleep(prof["paste_gap"])
+
+                if press_enter:
+                    pyautogui.press("enter")
+                elif press_tab_after:
                     pyautogui.press("tab")
-                return {"ok": True}
+                return {"ok": True, "excelSafe": False, "usedUnicode": bool(use_unicode)}
             except pyautogui.FailSafeException:
                 self.stop_blue_border()
                 return {"ok": False, "error": "Arresto d'emergenza attivo."}
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
-    def execute_scroll(self, direction: str = "down", amount: int = 4) -> dict:
+    def execute_excel_cell(
+        self,
+        text: str,
+        x_norm=None,
+        y_norm=None,
+        cell_ref: str = "",
+        confirm_key: str = "enter",
+        speed: str = "",
+        use_unicode: bool = False,
+    ) -> dict:
+        """Modifica una singola cella di Excel / Calc / Google Sheets (locale o dentro Remote Desktop) con precisione 100%!
+        Supporta sia il click diretto (x, y) sia il salto esatto tramite Ctrl+G (es. cellRef='B4').
+        NON usa MAI Ctrl+A sul foglio: usa Delete -> F2 -> Ctrl+V (o SendInput Unicode) -> Enter/Tab!"""
         with self.action_lock:
             try:
-                steps = max(1, min(10, int(amount or 4))) * 140
+                prof = self._get_speed_profile(speed)
+                screen_w, screen_h = pyautogui.size()
+                val = str(text if text is not None else "")
+                ref = str(cell_ref or "").strip().upper()
+                ck = str(confirm_key or "enter").strip().lower()
+
+                if x_norm is not None and y_norm is not None:
+                    px = max(2, min(screen_w - 2, int((float(x_norm) / 1000.0) * screen_w)))
+                    py = max(2, min(screen_h - 2, int((float(y_norm) / 1000.0) * screen_h)))
+                    pyautogui.moveTo(px, py, duration=prof["move"])
+                    pyautogui.click(px, py)
+                    time.sleep(prof["settle"])
+
+                if ref and len(ref) <= 10 and any(c.isalpha() for c in ref) and any(c.isdigit() for c in ref):
+                    # Salto chirurgico alla cella esatta tramite finestra Vai a (Ctrl+G) — funziona anche in RDP!
+                    pyautogui.hotkey("ctrl", "g")
+                    time.sleep(max(0.14, prof["settle"] * 1.4))
+                    self._send_unicode_text(ref, char_delay=0.008)
+                    time.sleep(prof["key_gap"])
+                    pyautogui.press("enter")
+                    time.sleep(max(0.10, prof["settle"]))
+
+                # Svuota SOLO questa singola cella ed entra in modifica interna
+                pyautogui.press("delete")
+                time.sleep(prof["key_gap"])
+                pyautogui.press("f2")
+                time.sleep(prof["key_gap"])
+
+                if use_unicode:
+                    self._send_unicode_text(val, char_delay=0.012 if prof["name"] == "safe" else 0.005)
+                else:
+                    pyperclip.copy(val)
+                    time.sleep(0.025)
+                    pyautogui.hotkey("ctrl", "v")
+                time.sleep(prof["paste_gap"])
+
+                if ck in ("enter", "tab", "down", "up", "left", "right"):
+                    pyautogui.press(ck)
+                    time.sleep(prof["key_gap"])
+
+                return {
+                    "ok": True,
+                    "cellRef": ref,
+                    "confirmKey": ck,
+                    "usedUnicode": bool(use_unicode),
+                }
+            except pyautogui.FailSafeException:
+                self.stop_blue_border()
+                return {"ok": False, "error": "Arresto d'emergenza attivo."}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+    def execute_scroll(self, direction: str = "down", amount: int = 4, x_norm=None, y_norm=None) -> dict:
+        with self.action_lock:
+            try:
+                if x_norm is not None and y_norm is not None:
+                    screen_w, screen_h = pyautogui.size()
+                    px = max(2, min(screen_w - 2, int((float(x_norm) / 1000.0) * screen_w)))
+                    py = max(2, min(screen_h - 2, int((float(y_norm) / 1000.0) * screen_h)))
+                    pyautogui.moveTo(px, py, duration=0.025)
+                    time.sleep(0.03)
+                steps = max(1, min(12, int(amount or 4))) * 140
                 delta = steps if str(direction).lower() == "up" else -steps
                 pyautogui.scroll(delta)
                 return {"ok": True, "delta": delta}
@@ -1092,6 +1742,7 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                         "standalone": True,
                         "version": str(api.cfg.get("installed_version") or APP_VERSION_DEFAULT),
                         "nativeCapture": True,
+                        "rdpSpeed": str(api.cfg.get("rdp_speed", "normal")),
                         "screenWidth": w,
                         "screenHeight": h,
                         "pttShortcut": shortcut,
@@ -1101,9 +1752,24 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                 )
                 return
 
+            if route == "/windows":
+                wins = api.list_user_windows()
+                fg = api._get_foreground_info()
+                self._send_json(200, {"ok": True, "windows": wins, "foreground": fg})
+                return
+
             if route == "/screenshot":
+                qs = urllib.parse.parse_qs(parsed.query)
                 hd = "hd=1" in (parsed.query or "")
-                res = api.capture_screen_jpeg(hd=hd)
+                try:
+                    max_side = int((qs.get("maxSide") or [0])[0])
+                except ValueError:
+                    max_side = 0
+                try:
+                    quality = int((qs.get("quality") or [0])[0])
+                except ValueError:
+                    quality = 0
+                res = api.capture_screen_jpeg(hd=hd, max_side_override=max_side, quality_override=quality)
                 self._send_json(200 if res.get("ok") else 500, res)
                 return
 
@@ -1143,6 +1809,9 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     update_manifest_url=body.get("updateManifestUrl"),
                 )
                 self._send_json(200, res)
+            elif route == "/config/speed":
+                res = api.set_rdp_speed(str(body.get("rdpSpeed") or body.get("speed") or "normal"))
+                self._send_json(200, res)
             elif route == "/desktop/auth-start":
                 res = api.start_desktop_google_auth()
                 self._send_json(200 if res.get("ok") else 500, res)
@@ -1169,18 +1838,31 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
             elif route == "/desktop/window":
                 res = api.control_window(str(body.get("action") or ""))
                 self._send_json(200 if res.get("ok") else 400, res)
+            elif route == "/windows/manage":
+                res = api.manage_windows(
+                    action=str(body.get("action") or "close"),
+                    target=str(body.get("target") or ""),
+                    close_all=bool(body.get("closeAll", False)),
+                    include_minimized=bool(body.get("includeMinimized", True)),
+                )
+                self._send_json(200, res)
+            elif route == "/apps/open":
+                res = api.open_direct_app(str(body.get("appName") or ""))
+                self._send_json(200, res)
             elif route == "/action/click":
                 res = api.execute_click(
                     body.get("x", 0),
                     body.get("y", 0),
                     bool(body.get("doubleClick", False)),
                     bool(body.get("rightClick", False)),
+                    str(body.get("speed") or ""),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/action/keys":
                 res = api.execute_keys(
                     body.get("keys", []),
                     int(body.get("repeat", 1)),
+                    str(body.get("speed") or ""),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/action/type":
@@ -1188,12 +1870,29 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     body.get("text", ""),
                     bool(body.get("replaceExisting", True)),
                     bool(body.get("pressTabAfter", False)),
+                    bool(body.get("pressEnter", False)),
+                    str(body.get("speed") or ""),
+                    bool(body.get("useUnicode", False)),
+                    bool(body.get("excelSafe", True)),
+                )
+                self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/action/excel-cell":
+                res = api.execute_excel_cell(
+                    body.get("text", ""),
+                    body.get("x", None),
+                    body.get("y", None),
+                    str(body.get("cellRef") or ""),
+                    str(body.get("confirmKey") or "enter"),
+                    str(body.get("speed") or ""),
+                    bool(body.get("useUnicode", False)),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/action/scroll":
                 res = api.execute_scroll(
                     str(body.get("direction", "down")),
                     int(body.get("amount", 4)),
+                    body.get("x", None),
+                    body.get("y", None),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/overlay":

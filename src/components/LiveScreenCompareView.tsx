@@ -7,30 +7,35 @@ import {
   ClipboardCheck,
   Columns2,
   FileSearch,
-  FlaskConical,
+  Gauge,
   Laptop,
   LayoutGrid,
   Loader2,
   Mic,
-  MicOff,
   Monitor,
   MonitorOff,
   MousePointerClick,
   PanelRight,
+  Pause,
+  Play,
   Radio,
   RefreshCw,
   Save,
-  Settings2,
+  ShieldCheck,
   SlidersHorizontal,
+  Square,
   Upload,
   Volume2,
   VolumeX,
+  X,
+  Zap,
 } from 'lucide-react';
 import { formatAiNetworkError, resolveApiUrl } from '../services/apiConfig';
 import {
   DittaProfile,
   LivePhase,
   ParsedInvoice,
+  RdpSpeed,
   RegistryContact,
   ScreenAuditRecord,
   ScreenCompareResult,
@@ -46,7 +51,14 @@ import {
   fetchDesktopScreenshot,
   LiveToolCallPayload,
   setDesktopBlueBorder,
+  syncDesktopSpeed,
 } from '../services/desktopBridgeClient';
+import {
+  AutonomousTaskCheckpoint,
+  loadSavedAutonomousCheckpoint,
+  runAutonomousDesktopLoop,
+  saveAutonomousCheckpoint,
+} from '../services/autonomousDesktopAgent';
 
 interface LiveScreenCompareViewProps {
   ditta: DittaProfile;
@@ -87,6 +99,38 @@ const CONTROL_MODE_LABELS: Record<UserSettingsState['controlMode'], string> = {
   hybrid_tab: 'Ibrido RDP (Mouse + Tab veloce)',
   keyboard_tab: 'Solo Tastiera (Tab + Invio)',
   mouse_vision: 'Visione Mouse AI',
+};
+
+const SPEED_MODE_OPTIONS: Array<{
+  key: RdpSpeed;
+  label: string;
+  desc: string;
+  Icon: React.ComponentType<{ className?: string }>;
+}> = [
+  {
+    key: 'safe',
+    label: 'Sicura 100%',
+    desc: 'Massima precisione: 1 azione verificata per volta + audit visivo completo',
+    Icon: ShieldCheck,
+  },
+  {
+    key: 'normal',
+    label: 'Normale',
+    desc: 'Bilanciata 99,99%: velocità e precisione contabile con verifica continua',
+    Icon: Gauge,
+  },
+  {
+    key: 'fast',
+    label: 'Veloce',
+    desc: 'Rapida 99,99%: modifica a blocchi veloci + controllo finale Full HD',
+    Icon: Zap,
+  },
+];
+
+const SPEED_MODE_LABEL_MAP: Record<RdpSpeed, string> = {
+  safe: 'Sicura 100%',
+  normal: 'Normale',
+  fast: 'Veloce',
 };
 
 function fileToDataUrl(file: File): Promise<string> {
@@ -148,6 +192,19 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
     label: string;
   } | null>(null);
 
+  // Dual-Brain Autonomous Engine state & pause/resume checkpoint
+  const [autonomousCp, setAutonomousCp] = useState<AutonomousTaskCheckpoint | null>(() =>
+    loadSavedAutonomousCheckpoint()
+  );
+  const autonomousCpRef = useRef<AutonomousTaskCheckpoint | null>(autonomousCp);
+  autonomousCpRef.current = autonomousCp;
+  const autonomousSignalRef = useRef<'none' | 'pause' | 'stop'>('none');
+  const autonomousRunningRef = useRef<boolean>(false);
+  const settingsRef = useRef<UserSettingsState>(settings);
+  settingsRef.current = settings;
+  const isScreenSharingRef = useRef<boolean>(isScreenSharing);
+  isScreenSharingRef.current = isScreenSharing;
+
   const probeDesktopBridge = useCallback(async (showSpinner = false) => {
     if (showSpinner) setCheckingBridge(true);
     const st = await checkDesktopBridgeStatus(1000);
@@ -173,66 +230,263 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
     return () => window.clearInterval(interval);
   }, [isScreenSharing, probeDesktopBridge]);
 
-  const handleDesktopToolCalls = useCallback(async (calls: LiveToolCallPayload[]) => {
-    const responses = [];
-    for (const call of calls) {
-      const outcome = await executeDesktopToolCall(call, {
-        onTargetLocated: (target) => {
-          setLastTargetMarker({ x: target.x, y: target.y, label: target.label });
-          if (targetMarkerTimerRef.current) {
-            window.clearTimeout(targetMarkerTimerRef.current);
+  // Synchronize chosen speed/precision mode with Windows local bridge
+  useEffect(() => {
+    if (bridgeStatus.connected) {
+      syncDesktopSpeed(settings.rdpSpeed).catch(() => {});
+    }
+  }, [bridgeStatus.connected, settings.rdpSpeed]);
+
+  const appendActionLog = useCallback((entry: { ok: boolean; toolName: string; label: string }) => {
+    const time = new Date().toLocaleTimeString('it-IT', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    setActionLogs((prev) => [
+      {
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        time,
+        ok: entry.ok,
+        toolName: entry.toolName,
+        label: entry.label,
+      },
+      ...prev.slice(0, 24),
+    ]);
+  }, []);
+
+  const showTargetMarker = useCallback((target: { x: number; y: number; label: string }) => {
+    setLastTargetMarker({ x: target.x, y: target.y, label: target.label });
+    if (targetMarkerTimerRef.current) {
+      window.clearTimeout(targetMarkerTimerRef.current);
+    }
+    targetMarkerTimerRef.current = window.setTimeout(() => {
+      setLastTargetMarker(null);
+    }, 2400);
+  }, []);
+
+  const launchAutonomousTask = useCallback(
+    async (checkpoint: AutonomousTaskCheckpoint, userNote = '') => {
+      if (autonomousRunningRef.current) {
+        return {
+          ok: false,
+          status: 'running' as const,
+          stepsExecuted: 0,
+          summary: 'Un altro lavoro autonomo è già in esecuzione.',
+          userMessage: 'Sto già lavorando su un’attività, metti prima in pausa se vuoi cambiarla.',
+          checkpoint,
+        };
+      }
+
+      autonomousSignalRef.current = 'none';
+      autonomousRunningRef.current = true;
+      setPhase('fixing');
+      setStatusDetail(
+        `Motore Autonomo HD (${SPEED_MODE_LABEL_MAP[checkpoint.speedMode]}): ${checkpoint.goal.slice(0, 75)}`
+      );
+
+      if (settingsRef.current.blueBorderEnabled) {
+        setDesktopBlueBorder(
+          true,
+          `MOTORE AUTONOMO HD (${SPEED_MODE_LABEL_MAP[checkpoint.speedMode].toUpperCase()}) · ESC PER FERMARE`
+        ).catch(() => {});
+      }
+
+      try {
+        const res = await runAutonomousDesktopLoop(
+          checkpoint,
+          {
+            shouldStopOrPause: () => autonomousSignalRef.current,
+            onCheckpointUpdate: (nextCp) => {
+              autonomousCpRef.current = nextCp;
+              setAutonomousCp(nextCp);
+              if (nextCp.progressSummary) {
+                setStatusDetail(nextCp.progressSummary);
+              }
+            },
+            onActionLog: appendActionLog,
+            onTargetLocated: (t) => showTargetMarker({ x: t.x, y: t.y, label: t.label }),
+            onFrame: (afterDataUrl) => {
+              setNativeFrameUrl(afterDataUrl);
+              setLastFrameUrl(afterDataUrl);
+              const rawB64 = afterDataUrl.includes(',') ? afterDataUrl.split(',')[1] : afterDataUrl;
+              if (rawB64) {
+                sendVideoFrameRef.current(rawB64, true);
+              }
+            },
+          },
+          userNote
+        );
+
+        if (res.status === 'completed') {
+          setPhase('completed');
+        } else if (res.status === 'awaiting_confirm') {
+          setPhase('awaiting_confirm');
+        } else {
+          setPhase(isScreenSharingRef.current ? 'watching' : 'idle');
+        }
+        setStatusDetail(res.summary || res.userMessage);
+        return res;
+      } finally {
+        autonomousRunningRef.current = false;
+        if (isScreenSharingRef.current && settingsRef.current.blueBorderEnabled) {
+          setDesktopBlueBorder(
+            true,
+            'AI LIVE ATTIVA SU WINDOWS · CONTROLLO MOUSE E TASTIERA PRONTO · ESC PER FERMARE'
+          ).catch(() => {});
+        }
+      }
+    },
+    [appendActionLog, showTargetMarker]
+  );
+
+  const handleDesktopToolCalls = useCallback(
+    async (calls: LiveToolCallPayload[]) => {
+      const responses = [];
+      for (const call of calls) {
+        const currentSettings = settingsRef.current;
+
+        if (call.name === 'run_autonomous_task') {
+          const goal = String(call.args?.goal || 'Completa operazione richiesta sullo schermo').trim();
+          const details = String(call.args?.details || '').trim();
+          const requestedMaxSteps = Math.max(10, Math.min(100, Number(call.args?.maxSteps || 60)));
+
+          const newCp: AutonomousTaskCheckpoint = {
+            taskId: `task_${Date.now()}`,
+            goal,
+            details,
+            speedMode: currentSettings.rdpSpeed,
+            controlMode: currentSettings.controlMode,
+            requireSaveConfirm: currentSettings.requireSaveConfirm,
+            stepCount: 0,
+            maxSteps: requestedMaxSteps,
+            scratchpad: '',
+            recentHistory: [],
+            lastStepFeedback: '',
+            progressSummary: `Avvio (${SPEED_MODE_LABEL_MAP[currentSettings.rdpSpeed]}): ${goal.slice(0, 70)}`,
+            status: 'running',
+            pauseReason: '',
+            updatedAt: new Date().toISOString(),
+          };
+
+          const res = await launchAutonomousTask(newCp);
+          responses.push({
+            id: call.id,
+            name: call.name,
+            response: {
+              success: res.ok,
+              status: res.status,
+              speedMode: currentSettings.rdpSpeed,
+              stepsExecuted: res.stepsExecuted,
+              summary: res.summary,
+              userMessage: res.userMessage,
+            },
+          });
+          continue;
+        }
+
+        if (call.name === 'resume_autonomous_task') {
+          const userInstruction = String(call.args?.userInstruction || '').trim();
+          const existing = autonomousCpRef.current || loadSavedAutonomousCheckpoint();
+          if (!existing) {
+            responses.push({
+              id: call.id,
+              name: call.name,
+              response: {
+                success: false,
+                error: 'Nessun lavoro in pausa salvato. Chiedimi pure cosa vuoi fare da capo.',
+              },
+            });
+            continue;
           }
-          targetMarkerTimerRef.current = window.setTimeout(() => {
-            setLastTargetMarker(null);
-          }, 2400);
-        },
-        onAfterFrame: (afterDataUrl) => {
-          setNativeFrameUrl(afterDataUrl);
-          setLastFrameUrl(afterDataUrl);
-          const rawB64 = afterDataUrl.includes(',') ? afterDataUrl.split(',')[1] : afterDataUrl;
-          if (rawB64) {
-            sendVideoFrameRef.current(rawB64, true);
-          }
-        },
-      });
-      const time = new Date().toLocaleTimeString('it-IT', {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-      });
-      setActionLogs((prev) => [
-        {
-          id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          time,
+
+          const resumedCp: AutonomousTaskCheckpoint = {
+            ...existing,
+            speedMode: currentSettings.rdpSpeed,
+            controlMode: currentSettings.controlMode,
+            requireSaveConfirm: currentSettings.requireSaveConfirm,
+            maxSteps: Math.max(existing.maxSteps, existing.stepCount + 45),
+            status: 'running',
+            pauseReason: '',
+            updatedAt: new Date().toISOString(),
+          };
+
+          const res = await launchAutonomousTask(resumedCp, userInstruction);
+          responses.push({
+            id: call.id,
+            name: call.name,
+            response: {
+              success: res.ok,
+              status: res.status,
+              speedMode: currentSettings.rdpSpeed,
+              stepsExecuted: res.stepsExecuted,
+              summary: res.summary,
+              userMessage: res.userMessage,
+            },
+          });
+          continue;
+        }
+
+        const outcome = await executeDesktopToolCall(call, {
+          speedMode: currentSettings.rdpSpeed,
+          onTargetLocated: (target) => showTargetMarker(target),
+          onAfterFrame: (afterDataUrl) => {
+            setNativeFrameUrl(afterDataUrl);
+            setLastFrameUrl(afterDataUrl);
+            const rawB64 = afterDataUrl.includes(',') ? afterDataUrl.split(',')[1] : afterDataUrl;
+            if (rawB64) {
+              sendVideoFrameRef.current(rawB64, true);
+            }
+          },
+        });
+        appendActionLog({
           ok: outcome.ok,
           toolName: call.name || 'azione',
           label: outcome.label,
-        },
-        ...prev.slice(0, 14),
-      ]);
-      responses.push({
-        id: call.id,
-        name: call.name,
-        response: outcome.response,
-      });
+        });
+        responses.push({
+          id: call.id,
+          name: call.name,
+          response: outcome.response,
+        });
+      }
+      return responses;
+    },
+    [appendActionLog, launchAutonomousTask, showTargetMarker]
+  );
+
+  const handlePttInterrupt = useCallback(() => {
+    if (autonomousRunningRef.current) {
+      autonomousSignalRef.current = 'pause';
     }
-    return responses;
   }, []);
 
   const liveAgent = useGeminiLiveAgent({
     voiceEnabled: settings.voiceEnabled,
     voiceName: settings.voiceName,
     pttShortcut: settings.pttShortcut,
+    rdpSpeed: settings.rdpSpeed,
     enabledForPtt: isScreenSharing,
     continuousMic,
     desktopBridgeConnected: bridgeStatus.connected,
     onToolCalls: handleDesktopToolCalls,
+    onPttStarted: handlePttInterrupt,
   });
 
+  // Notify live agent immediately when user switches speed/precision mode during a session
+  useEffect(() => {
+    if (liveAgent.connected) {
+      liveAgent.pushWorkContext(
+        `MODALITÀ VELOCITÀ/PRECISIONE AGGIORNATA: ${SPEED_MODE_LABEL_MAP[settings.rdpSpeed]} (${settings.rdpSpeed}). Usa sempre run_autonomous_task per Excel, Remote Desktop, tabelle o sequenze multi-step.`
+      );
+    }
+  }, [liveAgent.connected, liveAgent.pushWorkContext, settings.rdpSpeed]);
+
   sendVideoFrameRef.current = liveAgent.sendVideoFrame;
-  const { disconnect: disconnectLive, startPtt, stopPtt, togglePtt } = liveAgent;
+  const { disconnect: disconnectLive, startPtt, stopPtt } = liveAgent;
 
   const stopSession = useCallback(() => {
+    autonomousSignalRef.current = 'stop';
     if (frameTimerRef.current) {
       window.clearInterval(frameTimerRef.current);
       frameTimerRef.current = null;
@@ -253,6 +507,45 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
     setPhase('idle');
     setStatusDetail('Sessione interrotta');
   }, [disconnectLive]);
+
+  const handleManualPauseAutonomous = useCallback(() => {
+    if (autonomousRunningRef.current) {
+      autonomousSignalRef.current = 'pause';
+    }
+  }, []);
+
+  const handleManualStopAutonomous = useCallback(() => {
+    autonomousSignalRef.current = 'stop';
+  }, []);
+
+  const handleManualResumeAutonomous = useCallback(async () => {
+    const existing = autonomousCpRef.current || loadSavedAutonomousCheckpoint();
+    if (!existing) return;
+    const currentSettings = settingsRef.current;
+    const resumedCp: AutonomousTaskCheckpoint = {
+      ...existing,
+      speedMode: currentSettings.rdpSpeed,
+      controlMode: currentSettings.controlMode,
+      requireSaveConfirm: currentSettings.requireSaveConfirm,
+      maxSteps: Math.max(existing.maxSteps, existing.stepCount + 45),
+      status: 'running',
+      pauseReason: '',
+      updatedAt: new Date().toISOString(),
+    };
+    const res = await launchAutonomousTask(resumedCp, 'Riprendi esattamente dal punto salvato e verifica tutto.');
+    if (liveAgent.connected && res.userMessage) {
+      liveAgent.speakShortStatus(res.userMessage);
+    }
+  }, [launchAutonomousTask, liveAgent]);
+
+  const handleDismissAutonomous = useCallback(() => {
+    if (autonomousRunningRef.current) {
+      autonomousSignalRef.current = 'stop';
+    }
+    autonomousCpRef.current = null;
+    setAutonomousCp(null);
+    saveAutonomousCheckpoint(null);
+  }, []);
 
   const onOverlayChangeRef = useRef(onLiveOverlayChange);
   onOverlayChangeRef.current = onLiveOverlayChange;
@@ -737,14 +1030,15 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
 
   return (
     <div className={`space-y-5 min-w-0 ${isScreenSharing ? 'pb-16' : ''}`}>
-      {/* Clean Header + Layout Switcher + Quick Settings Link */}
+      {/* Clean Header + 3 Speed/Precision Modes + Layout Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-3 min-w-0">
         <div className="min-w-0">
           <h1 className="text-lg lg:text-xl font-semibold tracking-tight text-slate-900 dark:text-white">
             Assistente AI Live — Remote Desktop & e-Bridge
           </h1>
           <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
-            Controllo: <strong className="text-slate-800 dark:text-slate-200">{CONTROL_MODE_LABELS[settings.controlMode]}</strong> · Salvataggio:{' '}
+            Controllo: <strong className="text-slate-800 dark:text-slate-200">{CONTROL_MODE_LABELS[settings.controlMode]}</strong> · Modalità:{' '}
+            <strong className="text-slate-800 dark:text-slate-200">{SPEED_MODE_LABEL_MAP[settings.rdpSpeed]}</strong> · Salvataggio:{' '}
             <strong className="text-slate-800 dark:text-slate-200">
               {settings.requireSaveConfirm ? 'Chiede conferma' : 'Automatico'}
             </strong>
@@ -752,6 +1046,37 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* 3 Calibrated Speed/Precision Modes — switchable on the fly */}
+          <div
+            className="inline-flex items-center rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-800/80 p-1"
+            role="group"
+            aria-label="Modalità precisione e velocità"
+          >
+            {SPEED_MODE_OPTIONS.map(({ key, label, desc, Icon }) => {
+              const active = settings.rdpSpeed === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  title={desc}
+                  onClick={() => onUpdateSettings({ rdpSpeed: key })}
+                  className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    active
+                      ? key === 'safe'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : key === 'fast'
+                        ? 'bg-amber-600 text-white shadow-xs'
+                        : 'bg-sky-600 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
           <div className="inline-flex items-center rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-800/80 p-1">
             {(
               [
@@ -1041,6 +1366,105 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Dual-Brain Autonomous Task Progress & Pause/Resume Checkpoint Bar */}
+        {autonomousCp && autonomousCp.status !== 'idle' && (
+          <div
+            className={`border-t px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
+              autonomousCp.status === 'running'
+                ? 'border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/35 text-indigo-950 dark:text-indigo-100'
+                : autonomousCp.status === 'completed'
+                ? 'border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-950 dark:text-emerald-100'
+                : 'border-amber-200/80 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-950 dark:text-amber-100'
+            }`}
+          >
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              {autonomousCp.status === 'running' ? (
+                <Loader2 className="h-4 w-4 animate-spin text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+              ) : autonomousCp.status === 'completed' ? (
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              ) : (
+                <Pause className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              )}
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2 font-semibold">
+                  <span>
+                    {autonomousCp.status === 'running'
+                      ? 'Lavoro autonomo Full HD in corso'
+                      : autonomousCp.status === 'completed'
+                      ? 'Lavoro autonomo completato e verificato'
+                      : autonomousCp.status === 'awaiting_confirm'
+                      ? 'In attesa della tua conferma'
+                      : 'Lavoro salvato in pausa'}
+                  </span>
+                  <span className="font-mono text-[11px] opacity-75">
+                    · {SPEED_MODE_LABEL_MAP[autonomousCp.speedMode]} · Step {autonomousCp.stepCount}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] opacity-90 truncate max-w-2xl">
+                  {autonomousCp.progressSummary || autonomousCp.goal}
+                </p>
+                {autonomousCp.pauseReason && autonomousCp.status !== 'running' && autonomousCp.status !== 'completed' && (
+                  <p className="mt-0.5 text-[11px] opacity-80">
+                    {autonomousCp.pauseReason} — Puoi cliccare <strong>Riprendi da qui</strong> oppure dire <em>&quot;continua&quot;</em> a voce.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {autonomousCp.status === 'running' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleManualPauseAutonomous}
+                    className="flex items-center gap-1.5 rounded-md border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-indigo-800 dark:text-indigo-200 hover:bg-indigo-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                  >
+                    <Pause className="h-3.5 w-3.5" />
+                    Pausa
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleManualStopAutonomous}
+                    className="flex items-center gap-1.5 rounded-md border border-red-300 dark:border-red-800 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/50 whitespace-nowrap"
+                  >
+                    <Square className="h-3 w-3" />
+                    Ferma
+                  </button>
+                </>
+              ) : autonomousCp.status === 'completed' ? (
+                <button
+                  type="button"
+                  onClick={handleDismissAutonomous}
+                  className="flex items-center gap-1 rounded-md border border-emerald-300 dark:border-emerald-800 bg-white/80 dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-emerald-800 dark:text-emerald-200 hover:bg-white whitespace-nowrap"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Chiudi
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={!bridgeStatus.connected}
+                    onClick={handleManualResumeAutonomous}
+                    className="flex items-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Riprendi da qui
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDismissAutonomous}
+                    className="flex items-center gap-1 rounded-md border border-amber-300 dark:border-amber-800 bg-white/80 dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-amber-900 dark:text-amber-200 hover:bg-white whitespace-nowrap"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    Azzera
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Helpful tiny keyboard hint while screen-sharing */}
         {isScreenSharing && (

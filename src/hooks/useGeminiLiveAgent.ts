@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { PttShortcut, VoiceName } from '../types/invoice';
+import { PttShortcut, RdpSpeed, VoiceName } from '../types/invoice';
 import { LiveToolCallPayload } from '../services/desktopBridgeClient';
 import { formatAiNetworkError, resolveLiveWebSocketUrl } from '../services/apiConfig';
 
@@ -20,13 +20,17 @@ interface UseGeminiLiveOptions {
   voiceEnabled: boolean;
   voiceName: VoiceName;
   pttShortcut: PttShortcut;
+  /** Calibrated precision/speed mode synced to Gemini Live + Windows bridge */
+  rdpSpeed?: RdpSpeed;
   enabledForPtt?: boolean;
   /** When true, mic streams continuously (hands-free mode) without needing Ctrl+Space */
   continuousMic?: boolean;
   /** When true, Gemini Live receives real Windows mouse/keyboard control tools */
   desktopBridgeConnected?: boolean;
-  /** Handler invoked when Gemini Live calls click_on_screen / press_keyboard_shortcut / type_text_in_field */
+  /** Handler invoked when Gemini Live calls desktop control or autonomous task tools */
   onToolCalls?: (calls: LiveToolCallPayload[]) => Promise<LiveToolResponsePayload[]>;
+  /** Called immediately when user initiates PTT so any running autonomous task can cleanly pause */
+  onPttStarted?: () => void;
   /** Optional callback providing latest work summary only when user talks (preserves KV cache) */
   getLiveWorkSnapshot?: () => string;
 }
@@ -116,10 +120,12 @@ export function useGeminiLiveAgent({
   voiceEnabled,
   voiceName,
   pttShortcut,
+  rdpSpeed = 'normal',
   enabledForPtt = true,
   continuousMic = false,
   desktopBridgeConnected = false,
   onToolCalls,
+  onPttStarted,
   getLiveWorkSnapshot,
 }: UseGeminiLiveOptions) {
   const [connected, setConnected] = useState(false);
@@ -177,9 +183,13 @@ export function useGeminiLiveAgent({
   const lastSnapshotSentRef = useRef<string>('');
   const getSnapshotRef = useRef(getLiveWorkSnapshot);
   const onToolCallsRef = useRef(onToolCalls);
+  const onPttStartedRef = useRef(onPttStarted);
+  const rdpSpeedRef = useRef<RdpSpeed>(rdpSpeed);
 
   getSnapshotRef.current = getLiveWorkSnapshot;
   onToolCallsRef.current = onToolCalls;
+  onPttStartedRef.current = onPttStarted;
+  rdpSpeedRef.current = rdpSpeed;
   bridgeConnectedRef.current = desktopBridgeConnected;
 
   useEffect(() => {
@@ -537,6 +547,7 @@ export function useGeminiLiveAgent({
             JSON.stringify({
               type: 'start',
               voiceName,
+              rdpSpeed: rdpSpeedRef.current,
               extraContext: initialContext,
               desktopBridgeConnected: useBridge,
             })
@@ -692,6 +703,9 @@ export function useGeminiLiveAgent({
     async (byKeyboard = false) => {
       pttIntentRef.current = true;
       if (pttActiveRef.current) return;
+
+      // Notify caller immediately so any active autonomous loop can cleanly pause & save checkpoint
+      onPttStartedRef.current?.();
 
       // Only suppress AI audio during active hold barge-in
       if (byKeyboard) {

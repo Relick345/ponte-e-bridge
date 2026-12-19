@@ -36,6 +36,7 @@ export interface ExecutedActionLog {
 }
 
 export interface DesktopToolCallbacks {
+  speedMode?: 'safe' | 'normal' | 'fast';
   onTargetLocated?: (target: { x: number; y: number; label: string; ok: boolean }) => void;
   onAfterFrame?: (dataUrl: string) => void;
 }
@@ -66,7 +67,7 @@ function loadImageElement(dataUrl: string): Promise<HTMLImageElement> {
  * Draws a crisp 0..1000 coordinate ruler grid onto an offscreen canvas copy of the HD screenshot.
  * Labels are placed away from top-right window controls (X, -, □) so nothing is ever obscured!
  */
-async function renderCoordinateGridOnImage(dataUrl: string): Promise<string> {
+export async function renderCoordinateGridOnImage(dataUrl: string): Promise<string> {
   const img = await loadImageElement(dataUrl);
   const w = img.naturalWidth || img.width || 1280;
   const h = img.naturalHeight || img.height || 720;
@@ -175,7 +176,7 @@ async function renderCoordinateGridOnImage(dataUrl: string): Promise<string> {
  * Computes % of visibly changed pixels between two screenshots (takes ~12ms).
  * Used to verify whether a click/shortcut/close ACTUALLY had an effect on Windows!
  */
-async function computeScreenDiffPercent(
+export async function computeScreenDiffPercent(
   beforeDataUrl: string | null,
   afterDataUrl: string | null
 ): Promise<{ changePercent: number; changed: boolean }> {
@@ -299,11 +300,20 @@ export async function checkDesktopBridgeStatus(
   }
 }
 
-export async function fetchDesktopScreenshot(hd = false, timeoutMs = 2400): Promise<string | null> {
+export async function fetchDesktopScreenshot(
+  hd = false,
+  timeoutMs = 2800,
+  opts?: { maxSide?: number; quality?: number }
+): Promise<string | null> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(`${getDesktopBridgeBaseUrl()}/screenshot${hd ? '?hd=1' : ''}`, {
+    const params = new URLSearchParams();
+    if (hd) params.set('hd', '1');
+    if (opts?.maxSide) params.set('maxSide', String(opts.maxSide));
+    if (opts?.quality) params.set('quality', String(opts.quality));
+    const qs = params.toString();
+    const resp = await fetch(`${getDesktopBridgeBaseUrl()}/screenshot${qs ? `?${qs}` : ''}`, {
       method: 'GET',
       signal: controller.signal,
     });
@@ -314,6 +324,15 @@ export async function fetchDesktopScreenshot(hd = false, timeoutMs = 2400): Prom
     return null;
   } finally {
     window.clearTimeout(timer);
+  }
+}
+
+export async function syncDesktopSpeed(rdpSpeed: 'safe' | 'normal' | 'fast'): Promise<boolean> {
+  try {
+    const res = await postBridgeAction('/config/speed', { rdpSpeed });
+    return res.ok;
+  } catch {
+    return false;
   }
 }
 
@@ -335,12 +354,41 @@ export async function setDesktopBlueBorder(active: boolean, label?: string): Pro
   }
 }
 
-async function postBridgeAction(
+export async function getBridgeJson(
   path: string,
-  payload: Record<string, unknown>
-): Promise<{ ok: boolean; error?: string; [key: string]: unknown }> {
+  timeoutMs = 3000
+): Promise<{ ok: boolean; status?: number; error?: string; [key: string]: unknown }> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 6000);
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(`${getDesktopBridgeBaseUrl()}${path}`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      [key: string]: unknown;
+    };
+    if (!resp.ok) {
+      return { ok: false, status: resp.status, error: data.error || `HTTP ${resp.status}` };
+    }
+    return { ok: data.ok !== false, status: resp.status, ...data };
+  } catch {
+    return { ok: false, error: 'Ponte Windows non raggiungibile.' };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export async function postBridgeAction(
+  path: string,
+  payload: Record<string, unknown>,
+  timeoutMs = 6000
+): Promise<{ ok: boolean; status?: number; error?: string; [key: string]: unknown }> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetch(`${getDesktopBridgeBaseUrl()}${path}`, {
       method: 'POST',
@@ -354,14 +402,19 @@ async function postBridgeAction(
       [key: string]: unknown;
     };
     if (!resp.ok || data.ok === false) {
-      return { ok: false, error: data.error || 'Azione rifiutata dal Ponte Windows.' };
+      return {
+        ok: false,
+        status: resp.status,
+        ...data,
+        error: data.error || 'Azione rifiutata dal Ponte Windows.',
+      };
     }
-    return { ok: true, ...data };
+    return { ok: true, status: resp.status, ...data };
   } catch {
     return {
       ok: false,
       error:
-        'App Windows Ponte e-Bridge non raggiungibile (127.0.0.1:47821). Avvia Ponte_eBridge_AI.exe sul PC per muovere mouse e tastiera.',
+        'App Windows Ponte e-Bridge non raggiungibile (127.0.0.1:47821). Avvia Ponte_eBridge.exe sul PC per muovere mouse e tastiera.',
     };
   } finally {
     window.clearTimeout(timer);
@@ -371,9 +424,9 @@ async function postBridgeAction(
 async function captureAndPublishAfterFrame(
   beforeDataUrl: string | null,
   callbacks?: DesktopToolCallbacks,
-  waitMs = 340
+  waitMs = 190
 ): Promise<{ afterUrl: string | null; changePercent: number; changed: boolean }> {
-  await sleep(waitMs);
+  if (waitMs > 0) await sleep(waitMs);
   const afterUrl = await fetchDesktopScreenshot(false);
   if (afterUrl) {
     callbacks?.onAfterFrame?.(afterUrl);
@@ -384,9 +437,9 @@ async function captureAndPublishAfterFrame(
 
 function buildVerificationNote(changed: boolean, changePercent: number, actionSummary: string): string {
   if (changed) {
-    return `VERIFICA VISIVA: lo schermo è cambiato (${changePercent}% modificato) dopo "${actionSummary}" e hai appena ricevuto il nuovo screenshot aggiornato. Conferma visivamente se l'obiettivo è riuscito e rispondi SUBITO a voce ("Fatto!" / "Chiuso!" / "Aperto!").`;
+    return `VERIFICA VISIVA: riuscito (${changePercent}% schermo cambiato) dopo "${actionSummary}". Rispondi SUBITO a voce in 3-8 parole ("Fatto!", "Chiuso!", "Aperto!").`;
   }
-  return `ATTENZIONE VERIFICA VISIVA: lo schermo NON è quasi cambiato (${changePercent}%) dopo "${actionSummary}". Controlla il nuovo screenshot: se l'azione non ha avuto effetto, RIPROVA con un altro metodo (es. Alt+F4 o clic diverso) oppure di' chiaramente all'utente "Non ci riesco perché...".`;
+  return `ATTENZIONE: lo schermo non è cambiato (${changePercent}%) dopo "${actionSummary}". Cambia strategia (es. usa list_open_windows o close_or_manage_window o una scorciatoia diversa) oppure spiega in 1 frase perché non è riuscito.`;
 }
 
 export async function executeDesktopToolCall(
@@ -395,19 +448,126 @@ export async function executeDesktopToolCall(
 ): Promise<{ ok: boolean; label: string; response: Record<string, unknown> }> {
   const name = call.name || '';
   const args = call.args || {};
+  const speedMode = callbacks?.speedMode || 'normal';
 
-  // 1. SMART WINDOW MANAGER (close, minimize, maximize, close_tab, show_desktop, switch_window)
+  // -1. FULL HD SCREEN READER (1920px crisp OCR for Excel, Remote Desktop, e-Bridge, small tables)
+  if (name === 'read_screen_hd') {
+    const question = String(
+      args.question || 'Leggi tutti i dati, tabelle e valori visibili sullo schermo con precisione esatta.'
+    ).trim();
+    const hdImg = await fetchDesktopScreenshot(true, 4500, { maxSide: 1920, quality: 90 });
+    if (!hdImg) {
+      return {
+        ok: false,
+        label: 'Impossibile catturare schermo HD',
+        response: { success: false, error: 'Cattura schermo HD non riuscita.' },
+      };
+    }
+    callbacks?.onAfterFrame?.(hdImg);
+    try {
+      const resp = await fetch(resolveApiUrl('/api/read-screen-hd'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: hdImg,
+          mimeType: 'image/jpeg',
+          question,
+          rdpSpeed: speedMode,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; answer?: string; error?: string };
+      if (!resp.ok || !data.ok || !data.answer) {
+        return {
+          ok: false,
+          label: `Lettura HD fallita: ${data.error || resp.status}`,
+          response: { success: false, error: data.error || 'Errore lettura schermo HD.' },
+        };
+      }
+      return {
+        ok: true,
+        label: `Lettura Full HD completata (${question.slice(0, 42)})`,
+        response: {
+          success: true,
+          hdReading: data.answer,
+          note: 'Questi sono i dati letti in Full HD 1920px direttamente dallo schermo. Ora rispondi subito all utente oppure chiama run_autonomous_task per applicare le modifiche!',
+        },
+      };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        label: 'Errore rete lettura HD',
+        response: { success: false, error: err instanceof Error ? err.message : 'Errore lettura HD.' },
+      };
+    }
+  }
+
+  // 0. INSTANT NATIVE WINDOWS INVENTORY (visible + minimized windows in ~10ms!)
+  if (name === 'list_open_windows') {
+    const res = await getBridgeJson('/windows', 2000);
+    if (!res.ok) {
+      return {
+        ok: false,
+        label: 'Impossibile leggere elenco finestre (aggiorna App Windows)',
+        response: {
+          success: false,
+          error: res.error || 'Endpoint /windows non disponibile su questa versione .exe.',
+        },
+      };
+    }
+    const rawWins = Array.isArray(res.windows)
+      ? (res.windows as Array<{
+          title?: string;
+          className?: string;
+          processName?: string;
+          minimized?: boolean;
+          isForeground?: boolean;
+          isSelf?: boolean;
+        }>)
+      : [];
+    const others = rawWins.filter((w) => !w.isSelf);
+    const explorerWins = others.filter(
+      (w) => w.className === 'CabinetWClass' || w.className === 'ExploreWClass'
+    );
+    const visibleCount = others.filter((w) => !w.minimized).length;
+    const minimizedCount = others.filter((w) => w.minimized).length;
+    const compactList = others.slice(0, 25).map((w) => ({
+      title: w.title || '',
+      app:
+        w.className === 'CabinetWClass' || w.className === 'ExploreWClass'
+          ? 'Esplora file'
+          : w.processName || w.className || '',
+      state: w.minimized ? 'ridotta_a_icona' : w.isForeground ? 'primo_piano' : 'visibile',
+    }));
+
+    return {
+      ok: true,
+      label: `Finestre Windows: ${others.length} (${visibleCount} visibili, ${minimizedCount} ridotte a icona)`,
+      response: {
+        success: true,
+        totalOpenWindows: others.length,
+        visibleCount,
+        minimizedCount,
+        fileExplorerCount: explorerWins.length,
+        fileExplorerMinimized: explorerWins.filter((w) => w.minimized).length,
+        windows: compactList,
+        note: 'Queste sono TUTTE le finestre reali aperte su Windows (esclusa Ponte e-Bridge, che è protetta). Puoi chiuderle anche se ridotte a icona usando close_or_manage_window con closeAll: true e includeMinimized: true.',
+      },
+    };
+  }
+
+  // 1. ULTRA-FAST NATIVE WIN32 WINDOW MANAGER (handles visible + minimized + batch close + self-protection!)
   if (name === 'close_or_manage_window') {
     const action = String(args.action || 'close').toLowerCase().trim();
     const winDesc = String(args.windowDescription || '').trim();
+    const closeAll = Boolean(args.closeAll);
+    const includeMinimized = args.includeMinimized !== false;
     const isSpecificWindow =
       winDesc.length > 0 && !/^(attiva|corrente|in primo piano|questa finestra|finestra attiva)$/i.test(winDesc);
 
-    const beforeHd = await fetchDesktopScreenshot(true);
-
     if (action === 'show_desktop') {
+      const beforeImg = await fetchDesktopScreenshot(false);
       const res = await postBridgeAction('/action/keys', { keys: ['win', 'd'], repeat: 1 });
-      const post = await captureAndPublishAfterFrame(beforeHd, callbacks, 380);
+      const post = await captureAndPublishAfterFrame(beforeImg, callbacks, 200);
       return {
         ok: res.ok,
         label: res.ok ? `Mostra Desktop (Win+D · Δ${post.changePercent}%)` : `Errore Win+D: ${res.error}`,
@@ -421,8 +581,9 @@ export async function executeDesktopToolCall(
     }
 
     if (action === 'switch_window') {
+      const beforeImg = await fetchDesktopScreenshot(false);
       const res = await postBridgeAction('/action/keys', { keys: ['alt', 'tab'], repeat: 1 });
-      const post = await captureAndPublishAfterFrame(beforeHd, callbacks, 360);
+      const post = await captureAndPublishAfterFrame(beforeImg, callbacks, 180);
       return {
         ok: res.ok,
         label: res.ok ? `Cambio finestra (Alt+Tab · Δ${post.changePercent}%)` : `Errore Alt+Tab: ${res.error}`,
@@ -436,18 +597,18 @@ export async function executeDesktopToolCall(
     }
 
     if (action === 'close_tab') {
-      if (isSpecificWindow && beforeHd) {
-        const winLoc = await locateElementWithHdVision(
-          beforeHd,
-          `area sicura o barra del titolo della finestra "${winDesc}" per portarla in primo piano`
-        );
-        if (winLoc?.found && winLoc.confidence >= 0.55) {
-          await postBridgeAction('/action/click', { x: winLoc.x, y: winLoc.y });
-          await sleep(140);
-        }
+      const beforeImg = await fetchDesktopScreenshot(false);
+      if (isSpecificWindow) {
+        // Focus the browser window natively in 5ms instead of slow HD clicking!
+        await postBridgeAction('/windows/manage', {
+          action: 'focus',
+          target: winDesc,
+          includeMinimized: true,
+        });
+        await sleep(90);
       }
       const res = await postBridgeAction('/action/keys', { keys: ['ctrl', 'w'], repeat: 1 });
-      const post = await captureAndPublishAfterFrame(beforeHd, callbacks, 360);
+      const post = await captureAndPublishAfterFrame(beforeImg, callbacks, 190);
       return {
         ok: res.ok,
         label: res.ok
@@ -462,204 +623,178 @@ export async function executeDesktopToolCall(
       };
     }
 
-    if (action === 'maximize') {
-      if (isSpecificWindow && beforeHd) {
-        const winLoc = await locateElementWithHdVision(
-          beforeHd,
-          `pulsante quadrato Ingrandisci (□) in alto a destra della finestra "${winDesc}"`
-        );
-        if (winLoc?.found && winLoc.confidence >= 0.65) {
-          callbacks?.onTargetLocated?.({ x: winLoc.x, y: winLoc.y, label: winLoc.matchedLabel, ok: true });
-          const cRes = await postBridgeAction('/action/click', { x: winLoc.x, y: winLoc.y });
-          const post = await captureAndPublishAfterFrame(beforeHd, callbacks, 380);
-          if (cRes.ok && post.changed) {
-            return {
-              ok: true,
-              label: `Ingrandita "${winDesc}" (${winLoc.x},${winLoc.y} · Δ${post.changePercent}%)`,
-              response: {
-                success: true,
-                screenChanged: true,
-                changePercent: post.changePercent,
-                verificationNote: buildVerificationNote(true, post.changePercent, `Ingrandimento ${winDesc}`),
-              },
-            };
-          }
-        }
-      }
-      const res = await postBridgeAction('/action/keys', { keys: ['win', 'up'], repeat: 1 });
-      const post = await captureAndPublishAfterFrame(beforeHd, callbacks, 360);
-      return {
-        ok: res.ok,
-        label: res.ok ? `Ingrandita finestra (Win+Su · Δ${post.changePercent}%)` : `Errore Win+Su: ${res.error}`,
-        response: {
-          success: res.ok,
-          screenChanged: post.changed,
-          changePercent: post.changePercent,
-          verificationNote: buildVerificationNote(post.changed, post.changePercent, 'Ingrandimento finestra'),
-        },
-      };
-    }
+    // FAST PATH: Native Win32 window control (close / minimize / maximize / focus) in ~20ms!
+    // Handles BOTH visible AND minimized windows, supports closing ALL matching windows at once,
+    // and NEVER closes Ponte e-Bridge itself!
+    if (['close', 'minimize', 'maximize', 'focus', 'restore'].includes(action)) {
+      const nativeRes = await postBridgeAction('/windows/manage', {
+        action,
+        target: winDesc,
+        closeAll,
+        includeMinimized,
+      });
 
-    if (action === 'minimize') {
-      let methodUsed = 'HD click "-"';
-      let post = { afterUrl: null as string | null, changePercent: 0, changed: false };
-      if (beforeHd) {
-        const minTarget = isSpecificWindow
-          ? `pulsante Riduci a icona con simbolo meno (—) in alto a destra della finestra "${winDesc}" (è il primo dei 3 pulsanti [—] [□] [✕])`
-          : `pulsante Riduci a icona con simbolo meno (—) in alto a destra della finestra in primo piano (è il primo dei 3 pulsanti [—] [□] [✕])`;
-        const minLoc = await locateElementWithHdVision(beforeHd, minTarget);
-        if (minLoc?.found && minLoc.confidence >= 0.55) {
-          callbacks?.onTargetLocated?.({ x: minLoc.x, y: minLoc.y, label: minLoc.matchedLabel, ok: true });
-          const clickRes = await postBridgeAction('/action/click', { x: minLoc.x, y: minLoc.y });
-          post = await captureAndPublishAfterFrame(beforeHd, callbacks, 380);
-          if (clickRes.ok && post.changePercent >= 0.8) {
-            return {
-              ok: true,
-              label: `Ridotta a icona "${winDesc || 'finestra'}" (${minLoc.x},${minLoc.y} · Δ${post.changePercent}%)`,
-              response: {
-                success: true,
-                methodUsed,
-                screenChanged: true,
-                changePercent: post.changePercent,
-                verificationNote: buildVerificationNote(true, post.changePercent, 'Riduzione a icona'),
-              },
-            };
-          }
-        }
-      }
-      // Automatic smart fallback: Win+Down x2
-      methodUsed = 'Win+Giù (fallback automatico)';
-      const kRes = await postBridgeAction('/action/keys', { keys: ['win', 'down'], repeat: 2 });
-      post = await captureAndPublishAfterFrame(beforeHd, callbacks, 380);
-      return {
-        ok: kRes.ok,
-        label: kRes.ok
-          ? `Ridotta a icona (${methodUsed} · Δ${post.changePercent}%)`
-          : `Errore riduzione a icona: ${kRes.error}`,
-        response: {
-          success: kRes.ok,
-          methodUsed,
-          screenChanged: post.changed,
-          changePercent: post.changePercent,
-          verificationNote: buildVerificationNote(post.changed, post.changePercent, 'Riduzione a icona'),
-        },
-      };
-    }
+      if (nativeRes.ok) {
+        const afterUrl = await fetchDesktopScreenshot(false);
+        if (afterUrl) callbacks?.onAfterFrame?.(afterUrl);
 
-    // Default: action === 'close' (smart 2-stage self-verifying close!)
-    let attempts = 0;
-    let methodUsed = 'Alt+F4';
-    let lastPost = { afterUrl: null as string | null, changePercent: 0, changed: false };
-
-    if (isSpecificWindow && beforeHd) {
-      // Stage 1: Locate exact X close button of that specific window in HD
-      attempts++;
-      const xLoc = await locateElementWithHdVision(
-        beforeHd,
-        `pulsante Chiudi con la X (✕) nell'angolo in alto a destra della finestra "${winDesc}" (è l'ultimo pulsante a destra dei 3 [—] [□] [✕])`
-      );
-      if (xLoc?.found && xLoc.confidence >= 0.6) {
-        methodUsed = `HD Click X (${xLoc.x},${xLoc.y})`;
-        callbacks?.onTargetLocated?.({ x: xLoc.x, y: xLoc.y, label: xLoc.matchedLabel, ok: true });
-        await postBridgeAction('/action/click', { x: xLoc.x, y: xLoc.y });
-        lastPost = await captureAndPublishAfterFrame(beforeHd, callbacks, 420);
-        if (lastPost.changePercent >= 1.0) {
+        if (action === 'close') {
+          const closedCount = Number(nativeRes.closedCount ?? nativeRes.actedCount ?? 1);
+          const minClosed = Number(nativeRes.minimizedClosed ?? 0);
+          const remaining = Number(nativeRes.remainingMatchingCount ?? 0);
+          const stillOpenTitles = Array.isArray(nativeRes.stillOpenTitles)
+            ? (nativeRes.stillOpenTitles as string[])
+            : [];
+          const labelDetail =
+            minClosed > 0
+              ? `Chiuse ${closedCount} finestre "${winDesc || 'attiva'}" (incluse ${minClosed} ridotte a icona)`
+              : `Chiuse ${closedCount} finestre "${winDesc || 'attiva'}" (Win32 istantaneo)`;
           return {
             ok: true,
-            label: `Chiusa "${winDesc}" (${methodUsed} · Δ${lastPost.changePercent}%)`,
+            label: labelDetail,
             response: {
               success: true,
-              methodUsed,
-              attempts,
-              screenChanged: true,
-              changePercent: lastPost.changePercent,
-              verificationNote: buildVerificationNote(true, lastPost.changePercent, `Chiusura ${winDesc}`),
+              methodUsed: 'Native Win32 WM_CLOSE (istantaneo)',
+              closedCount,
+              minimizedClosed: minClosed,
+              remainingMatchingCount: remaining,
+              stillOpenTitles,
+              verificationNote:
+                stillOpenTitles.length > 0
+                  ? `Chiuse ${closedCount} finestre, ma restano aperte: ${stillOpenTitles.join(', ')} (forse chiedono conferma salvataggio). Avvisa l'utente!`
+                  : remaining > 0
+                  ? `Chiusa 1 finestra, ne restano ancora ${remaining} dello stesso programma (se l'utente voleva chiuderle tutte richiama close_or_manage_window con closeAll: true).`
+                  : `FATTO! Chiuse tutte le ${closedCount} finestre richieste${minClosed > 0 ? ` (comprese ${minClosed} ridotte a icona)` : ''}. Rispondi subito a voce in 4-8 parole!`,
             },
           };
         }
+
+        const actedCount = Number(nativeRes.actedCount ?? 1);
+        const titles = Array.isArray(nativeRes.titles) ? (nativeRes.titles as string[]) : [];
+        const verb =
+          action === 'minimize'
+            ? 'Ridotta a icona'
+            : action === 'maximize'
+            ? 'Ingrandita'
+            : 'Portata in primo piano';
+        return {
+          ok: true,
+          label: `${verb} "${titles[0] || winDesc || 'finestra'}"${actedCount > 1 ? ` (×${actedCount})` : ''} (Win32)`,
+          response: {
+            success: true,
+            methodUsed: `Native Win32 ${action}`,
+            actedCount,
+            titles,
+            verificationNote: `FATTO (${verb}: ${titles.join(', ')}). Rispondi subito a voce in 3-7 parole!`,
+          },
+        };
       }
 
-      // Stage 2 (Self-verifying retry): click window title bar to focus it, then press Alt+F4!
-      attempts++;
-      const retryHd = (await fetchDesktopScreenshot(true)) || beforeHd;
-      const titleLoc = await locateElementWithHdVision(
-        retryHd,
-        `barra del titolo vuota in alto della finestra "${winDesc}" (lontano dai pulsanti) per attivarla`
+      // If Win32 endpoint worked (not 404) and found 0 matching host windows AND NO Remote Desktop is open,
+      // don't waste 5 seconds clicking random pixels — tell the AI the exact list of real open windows immediately!
+      const isLegacy404 = nativeRes.status === 404;
+      const rdpOpen = Boolean(nativeRes.rdpOpen);
+      if (!isLegacy404 && !rdpOpen) {
+        const openWins = Array.isArray(nativeRes.openWindows) ? (nativeRes.openWindows as string[]) : [];
+        return {
+          ok: false,
+          label: `Nessuna finestra trovata per "${winDesc || 'attiva'}"`,
+          response: {
+            success: false,
+            matchedCount: 0,
+            openWindows: openWins,
+            verificationNote:
+              openWins.length > 0
+                ? `Non esiste nessuna finestra aperta chiamata "${winDesc}". Le finestre realmente aperte su Windows sono: ${openWins.join(' | ')}. Scegli quella giusta dalla lista oppure di' subito all'utente che non ce ne sono più aperte!`
+                : `Non ci sono altre finestre aperte su Windows oltre a Ponte e-Bridge! Di' subito all'utente che sono già tutte chiuse.`,
+          },
+        };
+      }
+    }
+
+    // VISUAL FALLBACK (only used for windows INSIDE Remote Desktop / mstsc.exe or older .exe pre-v2.5.7)
+    const beforeHd = await fetchDesktopScreenshot(true);
+    if (action === 'minimize' && beforeHd) {
+      const minTarget = isSpecificWindow
+        ? `pulsante Riduci a icona (—) in alto a destra della finestra "${winDesc}"`
+        : `pulsante Riduci a icona (—) in alto a destra della finestra attiva`;
+      const minLoc = await locateElementWithHdVision(beforeHd, minTarget);
+      if (minLoc?.found && minLoc.confidence >= 0.55) {
+        callbacks?.onTargetLocated?.({ x: minLoc.x, y: minLoc.y, label: minLoc.matchedLabel, ok: true });
+        const clickRes = await postBridgeAction('/action/click', { x: minLoc.x, y: minLoc.y });
+        const post = await captureAndPublishAfterFrame(beforeHd, callbacks, 220);
+        return {
+          ok: clickRes.ok && post.changed,
+          label: `Ridotta a icona "${winDesc || 'finestra'}" (RDP HD · Δ${post.changePercent}%)`,
+          response: {
+            success: clickRes.ok && post.changed,
+            screenChanged: post.changed,
+            changePercent: post.changePercent,
+            verificationNote: buildVerificationNote(post.changed, post.changePercent, 'Riduzione a icona'),
+          },
+        };
+      }
+    }
+
+    if (action === 'maximize' && beforeHd) {
+      const maxLoc = await locateElementWithHdVision(
+        beforeHd,
+        `pulsante quadrato Ingrandisci (□) in alto a destra della finestra "${winDesc || 'attiva'}"`
       );
-      if (titleLoc?.found && titleLoc.confidence >= 0.5) {
-        await postBridgeAction('/action/click', { x: titleLoc.x, y: titleLoc.y });
-        await sleep(160);
+      if (maxLoc?.found && maxLoc.confidence >= 0.6) {
+        callbacks?.onTargetLocated?.({ x: maxLoc.x, y: maxLoc.y, label: maxLoc.matchedLabel, ok: true });
+        const cRes = await postBridgeAction('/action/click', { x: maxLoc.x, y: maxLoc.y });
+        const post = await captureAndPublishAfterFrame(beforeHd, callbacks, 220);
+        return {
+          ok: cRes.ok && post.changed,
+          label: `Ingrandita "${winDesc || 'finestra'}" (RDP HD · Δ${post.changePercent}%)`,
+          response: {
+            success: cRes.ok && post.changed,
+            screenChanged: post.changed,
+            changePercent: post.changePercent,
+            verificationNote: buildVerificationNote(post.changed, post.changePercent, `Ingrandimento ${winDesc}`),
+          },
+        };
       }
-      methodUsed = 'Focus finestra + Alt+F4 (retry automatico)';
-      await postBridgeAction('/action/keys', { keys: ['alt', 'f4'], repeat: 1 });
-      lastPost = await captureAndPublishAfterFrame(beforeHd, callbacks, 440);
-      return {
-        ok: lastPost.changed,
-        label: lastPost.changed
-          ? `Chiusa "${winDesc}" (${methodUsed} · Δ${lastPost.changePercent}%)`
-          : `Tentata chiusura "${winDesc}" ma schermo invariato (Δ${lastPost.changePercent}%)`,
-        response: {
-          success: lastPost.changed,
-          methodUsed,
-          attempts,
-          screenChanged: lastPost.changed,
-          changePercent: lastPost.changePercent,
-          verificationNote: buildVerificationNote(lastPost.changed, lastPost.changePercent, `Chiusura ${winDesc}`),
-        },
-      };
     }
 
-    // Active window close: Alt+F4 first, then HD X button retry if screen didn't change!
-    attempts++;
-    await postBridgeAction('/action/keys', { keys: ['alt', 'f4'], repeat: 1 });
-    lastPost = await captureAndPublishAfterFrame(beforeHd, callbacks, 420);
-    if (lastPost.changePercent >= 1.0) {
-      return {
-        ok: true,
-        label: `Chiusa finestra attiva (Alt+F4 · Δ${lastPost.changePercent}%)`,
-        response: {
-          success: true,
-          methodUsed: 'Alt+F4',
-          attempts,
-          screenChanged: true,
-          changePercent: lastPost.changePercent,
-          verificationNote: buildVerificationNote(true, lastPost.changePercent, 'Chiusura finestra Alt+F4'),
-        },
-      };
-    }
-
-    // Retry with HD X button click if Alt+F4 didn't visibly change screen
-    attempts++;
-    const retryHd = (await fetchDesktopScreenshot(true)) || beforeHd;
-    if (retryHd) {
+    // Visual close fallback (for windows inside Remote Desktop): click exact X button (never blindly Alt+F4!)
+    if (beforeHd) {
       const xLoc = await locateElementWithHdVision(
-        retryHd,
-        'pulsante Chiudi con la X (✕) nell angolo in alto a destra della finestra in primo piano'
+        beforeHd,
+        `pulsante Chiudi con la X (✕) nell'angolo in alto a destra della finestra "${winDesc || 'interna'}" (NON cliccare la X di Ponte e-Bridge!)`
       );
-      if (xLoc?.found && xLoc.confidence >= 0.55) {
-        methodUsed = `HD Click X (${xLoc.x},${xLoc.y}) retry`;
+      if (xLoc?.found && xLoc.confidence >= 0.58) {
         callbacks?.onTargetLocated?.({ x: xLoc.x, y: xLoc.y, label: xLoc.matchedLabel, ok: true });
         await postBridgeAction('/action/click', { x: xLoc.x, y: xLoc.y });
-        lastPost = await captureAndPublishAfterFrame(beforeHd, callbacks, 420);
+        const post = await captureAndPublishAfterFrame(beforeHd, callbacks, 240);
+        return {
+          ok: post.changed,
+          label: post.changed
+            ? `Chiusa "${winDesc || 'finestra'}" (HD Click X · Δ${post.changePercent}%)`
+            : `Click X su "${winDesc}" senza effetto (Δ${post.changePercent}%)`,
+          response: {
+            success: post.changed,
+            screenChanged: post.changed,
+            changePercent: post.changePercent,
+            verificationNote: buildVerificationNote(post.changed, post.changePercent, `Chiusura ${winDesc}`),
+          },
+        };
       }
     }
+
     return {
-      ok: lastPost.changed,
-      label: lastPost.changed
-        ? `Chiusa finestra (${methodUsed} · Δ${lastPost.changePercent}%)`
-        : `Chiusura non riuscita (Δ${lastPost.changePercent}%)`,
+      ok: false,
+      label: `Finestra "${winDesc || 'richiesta'}" non trovata`,
       response: {
-        success: lastPost.changed,
-        methodUsed,
-        attempts,
-        screenChanged: lastPost.changed,
-        changePercent: lastPost.changePercent,
-        verificationNote: buildVerificationNote(lastPost.changed, lastPost.changePercent, 'Chiusura finestra'),
+        success: false,
+        screenChanged: false,
+        verificationNote: `Non trovo la finestra "${winDesc}". Usa list_open_windows per vedere cosa è davvero aperto.`,
       },
     };
   }
 
-  // 2. OPEN ANY WINDOWS APP RELIABLY VIA START MENU
+  // 2. OPEN ANY WINDOWS APP INSTANTLY (direct Win32 launch in <50ms, fast Start Menu fallback)
   if (name === 'open_windows_app') {
     const appName = String(args.appName || '').trim();
     if (!appName) {
@@ -670,6 +805,24 @@ export async function executeDesktopToolCall(
       };
     }
     const beforeImg = await fetchDesktopScreenshot(false);
+    const directRes = await postBridgeAction('/apps/open', { appName });
+    if (directRes.ok) {
+      const post = await captureAndPublishAfterFrame(beforeImg, callbacks, 340);
+      return {
+        ok: true,
+        label: `Aperto "${appName}" (avvio diretto · Δ${post.changePercent}%)`,
+        response: {
+          success: true,
+          appName,
+          methodUsed: 'Avvio diretto Windows',
+          screenChanged: post.changed,
+          changePercent: post.changePercent,
+          verificationNote: `Aperto "${appName}"! Rispondi subito a voce ("Aperto!").`,
+        },
+      };
+    }
+
+    // Fast Start Menu fallback for custom installed apps (e.g. Buffetti e-Bridge)
     const winRes = await postBridgeAction('/action/keys', { keys: ['win'], repeat: 1 });
     if (!winRes.ok) {
       return {
@@ -678,15 +831,15 @@ export async function executeDesktopToolCall(
         response: { success: false, error: winRes.error },
       };
     }
-    await sleep(420);
+    await sleep(240);
     await postBridgeAction('/action/type', {
       text: appName,
       replaceExisting: false,
       pressTabAfter: false,
     });
-    await sleep(420);
+    await sleep(260);
     await postBridgeAction('/action/keys', { keys: ['enter'], repeat: 1 });
-    const post = await captureAndPublishAfterFrame(beforeImg, callbacks, 750);
+    const post = await captureAndPublishAfterFrame(beforeImg, callbacks, 450);
     return {
       ok: true,
       label: `Avviato "${appName}" via Start (Δ${post.changePercent}%)`,
@@ -738,7 +891,7 @@ export async function executeDesktopToolCall(
     }
 
     callbacks?.onTargetLocated?.({ x: targetX, y: targetY, label: matchedLabel, ok: true });
-    const clickRes = await postBridgeAction('/action/click', { x: targetX, y: targetY });
+    const clickRes = await postBridgeAction('/action/click', { x: targetX, y: targetY, speed: speedMode });
     if (!clickRes.ok) {
       return {
         ok: false,
@@ -746,17 +899,16 @@ export async function executeDesktopToolCall(
         response: { success: false, error: clickRes.error },
       };
     }
-    await sleep(140);
+    await sleep(speedMode === 'safe' ? 160 : speedMode === 'fast' ? 60 : 95);
     const typeRes = await postBridgeAction('/action/type', {
       text,
       replaceExisting,
       pressTabAfter: pressEnter ? false : pressTabAfter,
+      pressEnter,
+      speed: speedMode,
+      excelSafe: true,
     });
-    if (pressEnter && typeRes.ok) {
-      await sleep(90);
-      await postBridgeAction('/action/keys', { keys: ['enter'], repeat: 1 });
-    }
-    const post = await captureAndPublishAfterFrame(beforeHd, callbacks, 380);
+    const post = await captureAndPublishAfterFrame(beforeHd, callbacks, speedMode === 'safe' ? 280 : 190);
     const preview = text.length > 30 ? `${text.slice(0, 30)}…` : text;
     return {
       ok: typeRes.ok,
@@ -825,10 +977,11 @@ export async function executeDesktopToolCall(
       y: targetY,
       doubleClick,
       rightClick,
+      speed: speedMode,
       targetDescription: matchedLabel,
     });
     let attempts = 1;
-    let post = await captureAndPublishAfterFrame(beforeHd, callbacks, 360);
+    let post = await captureAndPublishAfterFrame(beforeHd, callbacks, speedMode === 'safe' ? 280 : 200);
 
     // Self-verifying automatic retry if click produced zero visual change!
     if (res.ok && !post.changed && grounded) {
@@ -856,9 +1009,10 @@ export async function executeDesktopToolCall(
             y: targetY,
             doubleClick,
             rightClick,
+            speed: speedMode,
             targetDescription: matchedLabel,
           });
-          post = await captureAndPublishAfterFrame(beforeHd, callbacks, 360);
+          post = await captureAndPublishAfterFrame(beforeHd, callbacks, speedMode === 'safe' ? 280 : 200);
         }
       }
     }
@@ -889,15 +1043,16 @@ export async function executeDesktopToolCall(
   // 5. KEYBOARD SHORTCUT WITH POST-ACTION VERIFICATION
   if (name === 'press_keyboard_shortcut') {
     const keys = Array.isArray(args.keys) ? args.keys.map((k) => String(k)) : [];
-    const repeat = Math.max(1, Math.min(10, Number(args.repeat ?? 1)));
+    const repeat = Math.max(1, Math.min(15, Number(args.repeat ?? 1)));
     const desc = String(args.targetDescription || keys.join('+'));
     const beforeImg = await fetchDesktopScreenshot(false);
     const res = await postBridgeAction('/action/keys', {
       keys,
       repeat,
+      speed: speedMode,
       targetDescription: desc,
     });
-    const post = await captureAndPublishAfterFrame(beforeImg, callbacks, 340);
+    const post = await captureAndPublishAfterFrame(beforeImg, callbacks, speedMode === 'safe' ? 240 : 170);
     const keyCombo = keys.join('+').toUpperCase();
     return {
       ok: res.ok,
@@ -911,7 +1066,11 @@ export async function executeDesktopToolCall(
             changePercent: post.changePercent,
             verificationNote: buildVerificationNote(post.changed, post.changePercent, `Tasti ${keyCombo}`),
           }
-        : { success: false, error: res.error },
+        : {
+            success: false,
+            blockedSelfClose: Boolean(res.blockedSelfClose),
+            error: res.error,
+          },
     };
   }
 
@@ -926,12 +1085,11 @@ export async function executeDesktopToolCall(
       text,
       replaceExisting,
       pressTabAfter: pressEnter ? false : pressTabAfter,
+      pressEnter,
+      speed: speedMode,
+      excelSafe: true,
     });
-    if (pressEnter && res.ok) {
-      await sleep(90);
-      await postBridgeAction('/action/keys', { keys: ['enter'], repeat: 1 });
-    }
-    const post = await captureAndPublishAfterFrame(beforeImg, callbacks, 320);
+    const post = await captureAndPublishAfterFrame(beforeImg, callbacks, speedMode === 'safe' ? 240 : 170);
     const preview = text.length > 36 ? `${text.slice(0, 36)}…` : text;
     return {
       ok: res.ok,
@@ -949,18 +1107,22 @@ export async function executeDesktopToolCall(
     };
   }
 
-  // 7. SCROLL SCREEN WITH VERIFICATION
+  // 7. PANE-TARGETED SCROLL SCREEN WITH VERIFICATION
   if (name === 'scroll_screen') {
     const direction = String(args.direction || 'down').toLowerCase() === 'up' ? 'up' : 'down';
-    const amount = Math.max(1, Math.min(10, Number(args.amount ?? 4)));
+    const amount = Math.max(1, Math.min(12, Number(args.amount ?? 5)));
+    const x = typeof args.x === 'number' && Number.isFinite(args.x) ? Number(args.x) : undefined;
+    const y = typeof args.y === 'number' && Number.isFinite(args.y) ? Number(args.y) : undefined;
     const desc = String(args.targetDescription || 'schermo');
     const beforeImg = await fetchDesktopScreenshot(false);
     const res = await postBridgeAction('/action/scroll', {
       direction,
       amount,
+      ...(x !== undefined ? { x } : {}),
+      ...(y !== undefined ? { y } : {}),
       targetDescription: desc,
     });
-    const post = await captureAndPublishAfterFrame(beforeImg, callbacks, 320);
+    const post = await captureAndPublishAfterFrame(beforeImg, callbacks, 180);
     return {
       ok: res.ok,
       label: res.ok

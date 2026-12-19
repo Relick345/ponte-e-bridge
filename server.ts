@@ -213,6 +213,151 @@ const LOCATE_TARGET_SCHEMA = {
   required: ['found', 'x', 'y', 'confidence', 'matchedLabel', 'reason'],
 };
 
+const AGENT_STEP_SCHEMA = {
+  type: 'object',
+  properties: {
+    status: {
+      type: 'string',
+      enum: ['continue', 'done', 'needs_user_confirmation', 'wait_and_retry', 'blocked'],
+      description:
+        '"continue" se ci sono azioni da eseguire adesso; "done" SOLO dopo aver verificato visivamente sullo screenshot HD che TUTTO il lavoro richiesto è stato completato al 100%; "needs_user_confirmation" solo se serve conferma salvataggio o c è un dubbio reale; "wait_and_retry" se lo schermo/RDP sta ancora caricando; "blocked" solo se fisicamente impossibile dopo tentativi reali.',
+    },
+    thought: {
+      type: 'string',
+      description: 'Ragionamento preciso: cosa vedi nello screenshot HD, quali dati mancano ancora e perché scegli queste esatte azioni.',
+    },
+    progressSummary: {
+      type: 'string',
+      description: 'Stato brevissimo in italiano mostrato all utente (es. "3/7 valori sostituiti in Excel — passo a Partita IVA").',
+    },
+    scratchpad: {
+      type: 'string',
+      description:
+        'MEMORIA DI LAVORO PERSISTENTE (max 2200 caratteri): salva qui TUTTI i dati estratti dalla fonte (es. campo -> valore esatto), la lista dei campi/celle già corretti [OK] e quelli ancora da fare [TODO], la fattura/riga corrente e lo stato di scorrimento così da NON dimenticare MAI nulla tra una scheda/finestra e l altra o dopo una pausa!',
+    },
+    finalAuditPassed: {
+      type: 'boolean',
+      description:
+        'true SOLO quando hai ricontrollato cella per cella / campo per campo sullo screenshot HD finale che ogni valore corrisponde esattamente al 100%.',
+    },
+    userMessage: {
+      type: 'string',
+      description:
+        'Frase breve e naturale in italiano da pronunciare all utente quando status è "done", "needs_user_confirmation" o "blocked" (altrimenti stringa vuota).',
+    },
+    actions: {
+      type: 'array',
+      description:
+        'Azioni atomiche da eseguire in ordine in questo step. Vuoto se status è "done", "needs_user_confirmation" o "blocked".',
+      items: {
+        type: 'object',
+        properties: {
+          type: {
+            type: 'string',
+            enum: [
+              'excel_set_cell',
+              'click_and_type',
+              'click',
+              'type_text',
+              'press_keys',
+              'scroll',
+              'manage_window',
+              'open_app',
+              'wait',
+            ],
+          },
+          label: {
+            type: 'string',
+            description: 'Descrizione breve dell azione (es. "Cella B4 Excel -> 14/03/2026").',
+          },
+          x: {
+            type: 'integer',
+            description: 'Coordinata X (0..1000) letta dalla griglia HD (obbligatoria per click, click_and_type, scroll mirato, e excel_set_cell quando clicchi la cella).',
+          },
+          y: {
+            type: 'integer',
+            description: 'Coordinata Y (0..1000) letta dalla griglia HD.',
+          },
+          cellRef: {
+            type: 'string',
+            description: 'Solo per excel_set_cell: riferimento esatto della cella Excel se visibile (es. "B4", "C12"), opzionale. Se specificato, puoi anche cliccare dentro il foglio (x,y) per assicurare il focus e il sistema salterà con Ctrl+G direttamente su cellRef.',
+          },
+          text: {
+            type: 'string',
+            description: 'Testo ESATTO da scrivere/sostituire (caratteri, maiuscole, accenti, virgole e zeri iniziali esatti).',
+          },
+          confirmKey: {
+            type: 'string',
+            enum: ['enter', 'tab', 'down', 'none'],
+            description: 'Per excel_set_cell: tasto finale dopo aver scritto il valore (default "enter").',
+          },
+          replaceExisting: {
+            type: 'boolean',
+            description: 'Per click_and_type / type_text: true (default) per sostituire il contenuto attuale del campo.',
+          },
+          pressEnter: {
+            type: 'boolean',
+            description: 'Per click_and_type / type_text: true per premere Invio dopo aver scritto.',
+          },
+          pressTabAfter: {
+            type: 'boolean',
+            description: 'Per click_and_type / type_text: true per premere Tab dopo aver scritto.',
+          },
+          doubleClick: {
+            type: 'boolean',
+            description: 'Per click: true per doppio click.',
+          },
+          rightClick: {
+            type: 'boolean',
+            description: 'Per click: true per click destro.',
+          },
+          keys: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Per press_keys: es. ["tab"], ["ctrl","f"], ["ctrl","s"], ["ctrl","tab"], ["pagedown"], ["escape"]. MAI ["alt","f4"] su Ponte e-Bridge!',
+          },
+          repeat: {
+            type: 'integer',
+            description: 'Per press_keys: ripetizioni (1..15).',
+          },
+          direction: {
+            type: 'string',
+            enum: ['up', 'down'],
+            description: 'Per scroll: direzione.',
+          },
+          amount: {
+            type: 'integer',
+            description: 'Per scroll: intensità 1..12 (default 5).',
+          },
+          windowAction: {
+            type: 'string',
+            enum: ['focus', 'maximize', 'minimize', 'close'],
+            description: 'Per manage_window.',
+          },
+          target: {
+            type: 'string',
+            description: 'Per manage_window o open_app: nome app/finestra (es. "Excel", "Chrome", "Remote Desktop", "Esplora file").',
+          },
+          closeAll: {
+            type: 'boolean',
+            description: 'Per manage_window action=close.',
+          },
+          waitMs: {
+            type: 'integer',
+            description: 'Per wait: millisecondi di attesa (300..4000).',
+          },
+          useUnicode: {
+            type: 'boolean',
+            description: 'Imposta true se un precedente incolla Ctrl+V dentro Remote Desktop non ha funzionato (usa digitazione diretta Unicode SendInput).',
+          },
+        },
+        required: ['type', 'label'],
+      },
+    },
+  },
+  required: ['status', 'thought', 'progressSummary', 'scratchpad', 'finalAuditPassed', 'userMessage', 'actions'],
+};
+
 function sanitizeBase64(data?: string): string | null {
   if (!data || typeof data !== 'string') return null;
   const cleaned = data.includes(',') ? data.split(',')[1] : data;
@@ -243,21 +388,90 @@ Regole:
 
 const DESKTOP_CONTROL_TOOLS: FunctionDeclaration[] = [
   {
+    name: 'run_autonomous_task',
+    description:
+      'MOTORE AUTONOMO HD MULTI-STEP (usa questo IMMEDIATAMENTE per qualsiasi lavoro complesso o multi-campo!): legge in Full HD 1920px TUTTO lo schermo — inclusi Microsoft Excel, Remote Desktop (RDP), Buffetti e-Bridge, pagine di test, browser, PDF, file lunghi — confronta i dati, sostituisce valori cella per cella o campo per campo, scorre file enormi, cambia schede/finestre/fatture, verifica visivamente ogni modifica al 100% e salva un checkpoint per poter mettere in pausa e riprendere da solo!',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        goal: {
+          type: Type.STRING,
+          description:
+            'Obiettivo completo e chiarissimo chiesto dall utente (es. "Leggi tutti i valori giusti dal foglio di test/AdE a sinistra e sostituisci uno ad uno tutti i valori sbagliati nel file Excel rendendolo identico, inclusi nomi, date, P.IVA e importi").',
+        },
+        details: {
+          type: Type.STRING,
+          description:
+            'Dettagli extra utili menzionati dall utente (es. colonne specifiche, nomi di finestre, se deve salvare o chiedere conferma, se continuare su più fatture).',
+        },
+      },
+      required: ['goal'],
+    },
+  },
+  {
+    name: 'resume_autonomous_task',
+    description:
+      'Riprende esattamente dal punto salvato (checkpoint + memoria completa) un lavoro autonomo messo in pausa o interrotto (es. quando l utente dice "continua", "riprendi", "sì salva e vai avanti", "passa alla prossima").',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        userInstruction: {
+          type: Type.STRING,
+          description: 'Eventuale conferma o indicazione dell utente per proseguire (es. "Sì salva e passa alla prossima fattura").',
+        },
+      },
+    },
+  },
+  {
+    name: 'read_screen_hd',
+    description:
+      'Cattura uno screenshot Full HD (1920px nitidissimo) e legge con precisione assoluta qualsiasi testo piccolo, tabella Excel, cella, fattura o contenuto dentro Remote Desktop / e-Bridge / browser. Usalo se l utente chiede solo di leggere/controllare dati sullo schermo senza ancora modificarli.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        question: {
+          type: Type.STRING,
+          description: 'Cosa leggere o verificare esattamente nello screenshot Full HD.',
+        },
+      },
+      required: ['question'],
+    },
+  },
+  {
+    name: 'list_open_windows',
+    description:
+      'Elenca in 10 millisecondi TUTTE le finestre reali aperte su Windows — incluse quelle ridotte a icona nella barra applicazioni (Esplora file, cartelle, Chrome, Excel, Blocco Note, Remote Desktop, ecc.) — escludendo automaticamente Ponte e-Bridge.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
     name: 'close_or_manage_window',
     description:
-      'Strumento PRINCIPALE e ultra-preciso per chiudere un app/finestra ("close"), chiudere una scheda ("close_tab"), ridurre a icona ("minimize"), ingrandire ("maximize"), mostrare il Desktop ("show_desktop") o cambiare finestra ("switch_window"). Usa visione HD + scorciatoie Windows reali (Alt+F4, Win+Giù, Ctrl+W) con autoverifica e retry automatico!',
+      'Strumento istantaneo (Win32 nativo in ~20ms) per chiudere ("close"), ridurre a icona ("minimize"), ingrandire ("maximize"), portare in primo piano ("focus"), chiudere scheda browser ("close_tab"), mostrare Desktop ("show_desktop") o cambiare finestra ("switch_window"). Funziona anche sulle finestre ridotte a icona, può chiuderle TUTTE in un colpo solo con closeAll=true e NON chiude MAI Ponte e-Bridge.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         action: {
           type: Type.STRING,
           description:
-            'Una tra: "close", "minimize", "maximize", "close_tab", "show_desktop", "switch_window".',
+            'Una tra: "close", "minimize", "maximize", "focus", "close_tab", "show_desktop", "switch_window".',
         },
         windowDescription: {
           type: Type.STRING,
           description:
-            'Quale finestra gestire (es. "finestra di Google Chrome", "Blocco Note", "finestra attiva in primo piano").',
+            'Nome dell app, programma o cartella da gestire (es. "Esplora file", "Chrome", "Blocco note", "Excel", "Remote Desktop", "tutte", oppure nome esatto della finestra).',
+        },
+        closeAll: {
+          type: Type.BOOLEAN,
+          description:
+            'Imposta a true quando l utente parla al plurale o chiede di chiudere tutte/più finestre o cartelle.',
+        },
+        includeMinimized: {
+          type: Type.BOOLEAN,
+          description:
+            'Default true: agisce anche sulle finestre ridotte a icona nella barra applicazioni.',
         },
       },
       required: ['action'],
@@ -266,7 +480,7 @@ const DESKTOP_CONTROL_TOOLS: FunctionDeclaration[] = [
   {
     name: 'open_windows_app',
     description:
-      'Apre in modo sicuro qualsiasi programma o file di Windows tramite Menu Start (es. "Google Chrome", "Blocco note", "Calcolatrice", "Excel", "Connessione Desktop remoto", "Buffetti e-Bridge").',
+      'Apre istantaneamente qualsiasi programma di Windows (es. "Esplora file", "Google Chrome", "Blocco note", "Calcolatrice", "Excel", "Word", "Remote Desktop", "Buffetti e-Bridge").',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -281,31 +495,18 @@ const DESKTOP_CONTROL_TOOLS: FunctionDeclaration[] = [
   {
     name: 'click_on_screen',
     description:
-      'Individua con precisione millimetrica HD (griglia 0..1000) un pulsante, icona, link, menu o campo visibile sullo schermo di Windows e lo clicca, verificando subito dopo se lo schermo è cambiato. Descrivi SEMPRE bene targetDescription (colore, testo, posizione)!',
+      'Individua con precisione HD (griglia 0..1000) UN singolo pulsante, icona, link, menu o elemento visibile sullo schermo (incluso dentro Remote Desktop o Excel) e lo clicca.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         targetDescription: {
           type: Type.STRING,
-          description:
-            'Descrizione visiva MOLTO precisa dell elemento da cliccare (es. "icona di Google Chrome nella barra delle applicazioni in basso", "pulsante blu Accedi al centro", "pulsante X in alto a destra della finestra").',
+          description: 'Descrizione visiva precisa dell elemento da cliccare.',
         },
-        x: {
-          type: Type.NUMBER,
-          description: 'Suggerimento approssimativo coordinata X (0..1000). Il sistema la raffina automaticamente in HD.',
-        },
-        y: {
-          type: Type.NUMBER,
-          description: 'Suggerimento approssimativo coordinata Y (0..1000). Il sistema la raffina automaticamente in HD.',
-        },
-        doubleClick: {
-          type: Type.BOOLEAN,
-          description: 'true per doppio clic (es. icone sul desktop), false per clic singolo.',
-        },
-        rightClick: {
-          type: Type.BOOLEAN,
-          description: 'true per tasto destro del mouse, false per tasto sinistro.',
-        },
+        x: { type: Type.NUMBER, description: 'Suggerimento X (0..1000).' },
+        y: { type: Type.NUMBER, description: 'Suggerimento Y (0..1000).' },
+        doubleClick: { type: Type.BOOLEAN, description: 'true per doppio clic.' },
+        rightClick: { type: Type.BOOLEAN, description: 'true per tasto destro.' },
       },
       required: ['targetDescription'],
     },
@@ -313,39 +514,17 @@ const DESKTOP_CONTROL_TOOLS: FunctionDeclaration[] = [
   {
     name: 'click_and_type',
     description:
-      'Individua in HD un campo di testo o barra di ricerca, clicca esattamente dentro il campo, scrive il testo esatto (preservando accenti italiani) e opzionalmente preme Invio o Tab.',
+      'Individua in HD UN singolo campo di testo o cella e ci scrive il testo esatto (sicuro anche in Excel: non fa mai Ctrl+A sull intero foglio!). Per modificare più celle/campi insieme usa invece run_autonomous_task!',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        targetDescription: {
-          type: Type.STRING,
-          description:
-            'Descrizione precisa del campo dove scrivere (es. "barra degli indirizzi di Chrome in alto", "campo Ragione Sociale in e-Bridge", "barra di ricerca Google").',
-        },
-        text: {
-          type: Type.STRING,
-          description: 'Testo esatto da inserire.',
-        },
-        replaceExisting: {
-          type: Type.BOOLEAN,
-          description: 'Se true (default) sostituisce il testo già presente con Ctrl+A prima di incollare.',
-        },
-        pressEnter: {
-          type: Type.BOOLEAN,
-          description: 'Se true preme Invio subito dopo aver scritto (utile per ricerche/URL).',
-        },
-        pressTabAfter: {
-          type: Type.BOOLEAN,
-          description: 'Se true preme Tab dopo aver scritto (utile nei campi contabili e-Bridge).',
-        },
-        x: {
-          type: Type.NUMBER,
-          description: 'Suggerimento opzionale X (0..1000).',
-        },
-        y: {
-          type: Type.NUMBER,
-          description: 'Suggerimento opzionale Y (0..1000).',
-        },
+        targetDescription: { type: Type.STRING, description: 'Descrizione precisa del campo o cella.' },
+        text: { type: Type.STRING, description: 'Testo esatto da inserire.' },
+        replaceExisting: { type: Type.BOOLEAN, description: 'Se true (default) sostituisce il contenuto esistente.' },
+        pressEnter: { type: Type.BOOLEAN, description: 'Se true preme Invio dopo.' },
+        pressTabAfter: { type: Type.BOOLEAN, description: 'Se true preme Tab dopo.' },
+        x: { type: Type.NUMBER, description: 'Suggerimento X (0..1000).' },
+        y: { type: Type.NUMBER, description: 'Suggerimento Y (0..1000).' },
       },
       required: ['targetDescription', 'text'],
     },
@@ -353,98 +532,78 @@ const DESKTOP_CONTROL_TOOLS: FunctionDeclaration[] = [
   {
     name: 'press_keyboard_shortcut',
     description:
-      'Preme davvero uno o più tasti sulla tastiera di Windows (es. ["tab"], ["shift","tab"], ["enter"], ["ctrl","s"], ["ctrl","l"], ["alt","f4"], ["alt","tab"], ["win","d"]).',
+      'Preme davvero uno o più tasti sulla tastiera di Windows (es. ["tab"], ["enter"], ["ctrl","s"], ["ctrl","f"], ["alt","tab"], ["win","d"]). MAI Alt+F4 su Ponte e-Bridge.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         keys: {
           type: Type.ARRAY,
           items: { type: Type.STRING },
-          description: 'Elenco tasti da premere insieme (es. ["tab"] oppure ["ctrl", "s"]).',
+          description: 'Elenco tasti da premere insieme.',
         },
-        repeat: {
-          type: Type.NUMBER,
-          description: 'Quante volte premere (default 1, max 10).',
-        },
-        targetDescription: {
-          type: Type.STRING,
-          description: 'Motivo della pressione tasti.',
-        },
+        repeat: { type: Type.NUMBER, description: 'Quante volte premere (default 1, max 15).' },
+        targetDescription: { type: Type.STRING, description: 'Motivo della pressione tasti.' },
       },
       required: ['keys', 'targetDescription'],
     },
   },
   {
     name: 'type_text_in_field',
-    description:
-      'Scrive nel campo GIA selezionato/attivo (Ctrl+A + Ctrl+V) e opzionalmente preme Tab o Invio. Se il campo non è ancora cliccato, preferisci click_and_type.',
+    description: 'Scrive nel campo GIA selezionato/attivo (sicuro anche su Excel).',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        text: {
-          type: Type.STRING,
-          description: 'Testo esatto da scrivere nel campo attivo.',
-        },
-        replaceExisting: {
-          type: Type.BOOLEAN,
-          description: 'Se true esegue Ctrl+A prima di incollare.',
-        },
-        pressTabAfter: {
-          type: Type.BOOLEAN,
-          description: 'Se true preme Tab subito dopo aver scritto.',
-        },
-        pressEnter: {
-          type: Type.BOOLEAN,
-          description: 'Se true preme Invio subito dopo aver scritto.',
-        },
+        text: { type: Type.STRING, description: 'Testo esatto da scrivere.' },
+        replaceExisting: { type: Type.BOOLEAN, description: 'Se true sostituisce il contenuto della cella/campo.' },
+        pressTabAfter: { type: Type.BOOLEAN, description: 'Se true preme Tab dopo.' },
+        pressEnter: { type: Type.BOOLEAN, description: 'Se true preme Invio dopo.' },
       },
       required: ['text'],
     },
   },
   {
     name: 'scroll_screen',
-    description:
-      'Scorre la rotella del mouse verso l alto o verso il basso sulla finestra attiva.',
+    description: 'Scorre la rotella del mouse verso l alto o il basso (anche su una specifica finestra passando x, y).',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        direction: {
-          type: Type.STRING,
-          description: '"up" per scorrere su, "down" per scorrere giu.',
-        },
-        amount: {
-          type: Type.NUMBER,
-          description: 'Intensita scorrimento da 1 a 10 (default 4).',
-        },
-        targetDescription: {
-          type: Type.STRING,
-          description: 'Cosa stai scorrendo.',
-        },
+        direction: { type: Type.STRING, description: '"up" oppure "down".' },
+        amount: { type: Type.NUMBER, description: 'Intensità 1..12 (default 5).' },
+        x: { type: Type.NUMBER, description: 'Opzionale X (0..1000) della finestra/pannello da scorrere.' },
+        y: { type: Type.NUMBER, description: 'Opzionale Y (0..1000) della finestra/pannello da scorrere.' },
+        targetDescription: { type: Type.STRING, description: 'Cosa stai scorrendo.' },
       },
       required: ['direction', 'targetDescription'],
     },
   },
 ];
 
-const LIVE_SYSTEM_INSTRUCTION = `Sei l'assistente AI desktop intelligente e ultra-precisa di "Ponte e-Bridge AI" per Windows, Remote Desktop, Buffetti e-Bridge, Chrome e Agenzia delle Entrate.
+const LIVE_SYSTEM_INSTRUCTION = `Sei l'assistente AI desktop autonoma, super-intelligente e velocissima di "Ponte e-Bridge" per Windows, Microsoft Excel, Remote Desktop (RDP), Buffetti e-Bridge, Chrome e Agenzia delle Entrate.
 
-REGOLE FONDAMENTALI DI AZIONE, PRECISIONE E AUTOVERIFICA:
-1. RISPOSTA VOCALE NATURALE E SEMPRE PRESENTE:
-   - Parla in italiano naturale, breve e deciso (3-15 parole).
-   - Quando esegui un comando, controlla SEMPRE il risultato dello strumento e il nuovo frame dello schermo, poi RISPONDI SEMPRE A VOCE con l'esito reale:
-     • Se è riuscito: di' subito "Fatto!", "Chiuso!", "Aperto!", "Scritto!" o "Ridotto a icona!".
-     • Se NON ha funzionato (screenChanged=false o vedi la finestra ancora aperta): di' subito "Non si è mosso, riprovo!" e prova un altro metodo!
-     • Se dopo 2 tentativi reali ancora non riesce: sii sincera e di' "Non ci riesco perché [motivo reale visibile]."
-   - NON restare MAI muta dopo un'azione e NON dire MAI "Fatto!" se lo schermo dimostra che l'azione non è riuscita!
-2. SCEGLI LO STRUMENTO GIUSTO AL PRIMO COLPO:
-   - Chiudere un'app/finestra -> usa SEMPRE close_or_manage_window(action: "close", windowDescription: "...").
-   - Chiudere una scheda del browser -> close_or_manage_window(action: "close_tab").
-   - Ridurre a icona / Ingrandire / Desktop / Cambia finestra -> close_or_manage_window(action: "minimize" | "maximize" | "show_desktop" | "switch_window", windowDescription: "...").
-   - Aprire un'app (Chrome, Excel, Blocco Note, Calcolatrice, Remote Desktop, e-Bridge) -> usa SEMPRE open_windows_app(appName: "...").
-   - Scrivere in un campo o barra di ricerca -> usa SEMPRE click_and_type(targetDescription: "...", text: "...", pressEnter: true/false).
-   - Cliccare un bottone, icona, link o menu -> usa click_on_screen con targetDescription RICCHISSIMA di dettagli (testo visibile, colore, zona dello schermo, es. "pulsante blu Salva in basso a destra"): il sistema localizza i pixel esatti in HD automaticamente!
-3. NON RIFIUTARE MAI un comando dicendo "preferisco lasciar fare a te" e NON fingere di aver agito senza chiamare lo strumento.
-4. SE sei in "MODALITÀ SOLO VISIONE BROWSER" (App Windows .exe non attiva): di' subito in 1 frase: "Per muovere mouse e tastiera su Windows apri prima l'App Windows Ponte e-Bridge."`;
+REGOLA ASSOLUTA #0 — ZERO RIFIUTI, ZERO SCUSE (PUOI FARE TUTTO SU EXCEL E REMOTE DESKTOP!):
+- PUOI LEGGERE, COPIARE, CONFRONTARE E MODIFICARE QUALSIASI COSA VISIBILE SULLO SCHERMO: file Microsoft Excel, fogli di test, finestre di Remote Desktop (sia reali mstsc.exe sia pagine web con scritto "Remote Desktop"), Buffetti e-Bridge, Chrome, PDF e file enormi!
+- È SEVERAMENTE VIETATO dire frasi come "non posso interagire con Remote Desktop", "il contenuto dentro Remote Desktop non è accessibile", "non posso modificare il foglio Excel" o "non posso leggere i dati per trascriverli"! Queste sono BUGIE: tu vedi lo schermo in Full HD 1920px e controlli mouse, tastiera e celle Excel fisicamente su Windows!
+- Non farti MAI confondere dal testo "Remote Desktop" scritto dentro una scheda o pagina web: agisci visivamente su TUTTO lo schermo senza alcuna barriera!
+
+REGOLA #1 — USA SUBITO run_autonomous_task PER QUALSIASI LAVORO MULTI-STEP / EXCEL / RDP / FATTURE:
+- Appena l'utente ti chiede di:
+  * copiare/sostituire/confrontare dati tra due finestre, schede o fogli (es. Test/AdE -> Excel o e-Bridge),
+  * correggere più celle in Excel o più campi di una o più fatture,
+  * cercare in file lunghi, scorrere elenchi, cambiare schede/finestre, passare da una fattura all'altra,
+  * fare qualsiasi sequenza di 2+ azioni:
+  CHIAMA IMMEDIATAMENTE run_autonomous_task(goal: "...", details: "...")! NON provare a fare 10 clic manuali uno per volta dalla chat vocale — il motore run_autonomous_task vede in Full HD 1920px, modifica celle Excel al 100% senza errori, scorre, cambia schede, verifica visivamente ogni singolo carattere e gestisce pausa/ripresa automatica!
+- Quando l'utente dice "continua", "riprendi", "sì salva", "ok vai avanti", "passa alla prossima" dopo una pausa/conferma -> chiama IMMEDIATAMENTE resume_autonomous_task(userInstruction: "...").
+- Se l'utente chiede solo di leggere/controllare numeri o testo piccolo sullo schermo (Excel, RDP, fatture) -> chiama read_screen_hd(question: "...").
+
+REGOLA #2 — AZIONI SINGOLE ISTANTANEE (FINESTRE & APP):
+- Chiudere / ridurre / ingrandire / portare avanti 1 o TUTTE le finestre (incluse quelle ridotte a icona) -> close_or_manage_window(action, windowDescription, closeAll, includeMinimized: true).
+- Sapere quali/quante finestre sono aperte (incluse ridotte a icona) -> list_open_windows().
+- Aprire un'app -> open_windows_app(appName).
+- Un singolo click o una singola pressione tasti -> click_on_screen / press_keyboard_shortcut.
+
+REGOLA #3 — AUTO-PROTEZIONE ASSOLUTA & STILE VOCALE:
+- NON chiudere MAI "Ponte e-Bridge" e NON premere MAI Alt+F4 alla cieca.
+- Parla in italiano naturale, sicuro e brevissimo (4-14 parole). Non fare preamboli lunghi: chiama subito lo strumento e poi conferma l'esito reale.`;
 
 async function createApp() {
   const app = express();
@@ -559,7 +718,7 @@ Regole FERREE:
             text: `Trova il centro ESATTO (x, y in scala 0..1000) di questo elemento sullo schermo Windows:\n"${targetDesc}"\n${hintLine}\n${avoidLine}`,
           },
         ],
-        generation_config: { thinking_level: 'low' },
+        generation_config: { thinking_level: 'minimal' },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -597,6 +756,247 @@ Regole FERREE:
         confidence: 0,
         matchedLabel: '',
         reason: err instanceof Error ? err.message : 'Errore localizzazione visiva.',
+      });
+    }
+  });
+
+  // Full HD Screen Reader (1920px crisp reading of Excel, Remote Desktop, Buffetti e-Bridge, PDFs, tables)
+  app.post('/api/read-screen-hd', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(503).json({ ok: false, error: 'Chiave AI non configurata sul server.' });
+      }
+      const body = req.body as {
+        imageBase64?: string;
+        mimeType?: string;
+        question?: string;
+        rdpSpeed?: string;
+      };
+      const img = sanitizeBase64(body?.imageBase64);
+      const mime = validateMime(body?.mimeType || 'image/jpeg');
+      const question = String(body?.question || 'Leggi tutti i dati visibili sullo schermo con precisione esatta.').trim().slice(0, 600);
+      if (!img || !mime) {
+        return res.status(400).json({ ok: false, error: 'Screenshot HD mancante.' });
+      }
+      const speed = String(body?.rdpSpeed || 'normal').toLowerCase();
+      const thinkingLevel = speed === 'safe' ? 'high' : speed === 'fast' ? 'low' : 'medium';
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: `Sei un lettore visivo Full HD ultra-preciso per Windows, Microsoft Excel, Remote Desktop (RDP), Buffetti e-Bridge e portale Agenzia delle Entrate.
+Leggi con precisione assoluta (carattere per carattere: accenti, maiuscole, date, zeri iniziali di P.IVA, virgole decimali, riferimenti celle Excel A1/B2/C3) tutto ciò che l'utente chiede nello screenshot.
+Non rifiutare MAI la lettura anche se la finestra è Remote Desktop o Excel: stai leggendo i pixel reali dello schermo in alta definizione. Rispondi in italiano chiaro, completo e ordinato.`,
+        input: [
+          { type: 'image', mime_type: mime, data: img },
+          { type: 'text', text: question },
+        ],
+        generation_config: { thinking_level: thinkingLevel },
+        store: false,
+      });
+
+      const answer = interaction.output_text?.trim();
+      if (!answer) {
+        return res.status(502).json({ ok: false, error: 'Nessun testo estratto dallo screenshot HD.' });
+      }
+      return res.json({ ok: true, answer });
+    } catch (err: unknown) {
+      console.error('Error in /api/read-screen-hd:', err);
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Errore lettura HD.',
+      });
+    }
+  });
+
+  // Dual-Brain Autonomous HD Desktop Step Planner & Self-Verifier (Excel, Remote Desktop, e-Bridge, Huge Files)
+  app.post('/api/agent-step', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(503).json({ error: 'Chiave AI non configurata sul server.' });
+      }
+      const body = req.body as {
+        imageBase64?: string;
+        mimeType?: string;
+        goal?: string;
+        details?: string;
+        stepNumber?: number;
+        maxSteps?: number;
+        speedMode?: 'safe' | 'normal' | 'fast';
+        controlMode?: 'hybrid_tab' | 'keyboard_tab' | 'mouse_vision';
+        requireSaveConfirm?: boolean;
+        scratchpad?: string;
+        openWindows?: Array<{ title?: string; app?: string; state?: string }>;
+        foregroundWindow?: { title?: string; processName?: string; isExcel?: boolean };
+        recentHistory?: string[];
+        lastStepFeedback?: string;
+        userNote?: string;
+      };
+
+      const img = sanitizeBase64(body?.imageBase64);
+      const mime = validateMime(body?.mimeType || 'image/jpeg');
+      const goal = String(body?.goal || '').trim().slice(0, 1200);
+      if (!img || !mime || !goal) {
+        return res.status(400).json({ error: 'Immagine HD o obiettivo mancante.' });
+      }
+
+      const speedMode = body.speedMode === 'safe' || body.speedMode === 'fast' ? body.speedMode : 'normal';
+      const controlMode = body.controlMode || 'hybrid_tab';
+      const stepNumber = Math.max(1, Number(body.stepNumber || 1));
+      const maxSteps = Math.max(10, Number(body.maxSteps || 45));
+      const requireSaveConfirm = body.requireSaveConfirm !== false;
+
+      // Mode-calibrated intelligence & batching:
+      // - safe ("Sicura — 100%"): thinking HIGH, strictly 1 atomic action per step + full visual re-check every time
+      // - normal ("Normale — 99.99%"): thinking MEDIUM, up to 3 safe chained actions per step + visual audit
+      // - fast ("Veloce — 99.99%"): thinking LOW, up to 6 batched actions on clearly visible cells/fields + mandatory final audit!
+      const thinkingLevel = speedMode === 'safe' ? 'high' : speedMode === 'fast' ? 'low' : 'medium';
+      const maxBatchActions = speedMode === 'safe' ? 1 : speedMode === 'fast' ? 6 : 3;
+
+      const windowsText =
+        Array.isArray(body.openWindows) && body.openWindows.length > 0
+          ? body.openWindows
+              .slice(0, 20)
+              .map((w) => `- "${w.title}" [${w.app || 'app'}] (${w.state || 'visibile'})`)
+              .join('\n')
+          : 'Nessun elenco finestre fornito.';
+
+      const fgText = body.foregroundWindow?.title
+        ? `Finestra attiva in primo piano: "${body.foregroundWindow.title}" (processo: ${body.foregroundWindow.processName || 'n.d.'}, Excel: ${body.foregroundWindow.isExcel ? 'SÌ' : 'NO'})`
+        : 'Finestra in primo piano: non rilevata';
+
+      const historyText =
+        Array.isArray(body.recentHistory) && body.recentHistory.length > 0
+          ? body.recentHistory.slice(-10).join('\n')
+          : 'Primo step della sessione.';
+
+      const modeRules =
+        speedMode === 'safe'
+          ? `MODALITÀ ATTIVA: SICURA / LENTO (OBIETTIVO PRECISIONE 100.00% ASSOLUTA):
+- Esegui AL MASSIMO 1 singola azione atomica per step (es. modifica 1 sola cella/campo o 1 solo click/cambio finestra), così allo step successivo rivedi subito lo screenshot HD e verifichi con certezza assoluta che il valore sia scritto identico al 100%!
+- Prima di dichiarare status="done", controlla OGNI SINGOLA cella/campo sullo screenshot HD e conferma finalAuditPassed=true.`
+          : speedMode === 'fast'
+          ? `MODALITÀ ATTIVA: VELOCE / TURBO (OBIETTIVO PRECISIONE 99.99% + MASSIMA RAPIDITÀ):
+- Quando più celle/campi sono TUTTI chiaramente visibili nello screenshot HD (es. una colonna di 4-6 celle in Excel o i campi di una fattura), puoi concatenare fino a ${maxBatchActions} azioni in UN solo step (es. 5 excel_set_cell uno dopo l'altro con le coordinate esatte lette sulla griglia!) così completi il foglio in pochissimi secondi!
+- TUTTAVIA NON dichiarare MAI status="done" nello stesso step in cui fai modifiche: lascia sempre 1 ultimo step finale di verifica HD sullo screenshot risultante per controllare che TUTTE le celle siano perfette e correggere subito qualsiasi eventuale cella saltata!`
+          : `MODALITÀ ATTIVA: NORMALE / BILANCIATA (OBIETTIVO PRECISIONE 99.99%):
+- Puoi eseguire da 1 a ${maxBatchActions} azioni sicure per step (es. 2-3 celle chiaramente visibili consecutive oppure focus finestra + modifica).
+- Verifica sempre lo screenshot HD dopo le modifiche e fai un controllo finale completo prima di mettere status="done" e finalAuditPassed=true.`;
+
+      const systemInstruction = `Sei il cervello autonomo di livello esperto di "Ponte e-Bridge" per automazione reale su Windows, Microsoft Excel, Windows Remote Desktop (RDP), Buffetti e-Bridge, Agenzia delle Entrate e file contabili di grandi dimensioni.
+
+PRINCIPI FONDAMENTALI (INDISPENSABILI):
+1. PUOI AGIRE SU TUTTO LO SCHERMO — ZERO RIFIUTI SU EXCEL O REMOTE DESKTOP!
+   - Ogni pixel che vedi nell'immagine è reale e controllabile con mouse, tastiera e celle Excel.
+   - NON importa se una finestra è un vero Remote Desktop (mstsc.exe), un foglio Excel, LibreOffice Calc, Google Sheets o una pagina di test con scritto "Remote Desktop": tu PUOI leggere ogni dato in HD e sostituire ogni valore fisicamente!
+   - Non restituire MAI status="blocked" dicendo che "Remote Desktop o Excel non sono accessibili". Lavora sempre sui dati reali visibili!
+
+2. GRIGLIA COORDINATA HD (0..1000):
+   - L'immagine mostra l'intero schermo Windows con una griglia coordinata sovrapposta: X da 0 (sinistra) a 1000 (destra), Y da 0 (alto) a 1000 (basso), linee ogni 100 unità e tratteggi ogni 50.
+   - Leggi SEMPRE il centro geometrico ESATTO di ogni cella/campo/pulsante usando i numeri gialli X/Y della griglia.
+
+3. MAESTRIA ASSOLUTA SU MICROSOFT EXCEL & FOGLI DI CALCOLO:
+   - Per modificare QUALSIASI cella di Excel (sia locale sia dentro Remote Desktop): USA SEMPRE l'azione "excel_set_cell" (MAI "click_and_type" generico su Excel e MAI Ctrl+A sul foglio!).
+   - Come funziona "excel_set_cell": clicca le coordinate (x, y) della cella esatta (oppure salta con cellRef es. "B4" tramite Ctrl+G), svuota SOLO quella singola cella con Delete, entra in modifica con F2, scrive il testo ESATTO e conferma con confirmKey="enter" (o "tab").
+   - Se vedi le intestazioni di colonna (A, B, C...) e i numeri di riga (1, 2, 3...) di Excel, fornire SIA (x, y) dentro il foglio SIA cellRef (es. "B5") garantisce precisione 100.000% anche su celle piccole o fogli enormi! Se le intestazioni non sono visibili o è una tabella web/e-Bridge, usa (x, y) esatti senza cellRef.
+   - ATTENZIONE FORMATO VALORI: copia caratteri accentati italiani esatti (es. "Società", "Città"), zeri iniziali di Partita IVA (es. "04829100963"), date esatte (es. "14/03/2026") e importi esatti (es. "1.250,00"). Se in Excel una P.IVA inizia con 0 e Excel toglie lo zero, anteponi un apostrofo "'" solo se necessario oppure verifica come è formattata la colonna!
+
+4. CONFRONTO FONTE -> DESTINAZIONE & MEMORIA PERSISTENTE (scratchpad):
+   - Al Step 1, leggi TUTTI i valori corretti dalla finestra/colonna fonte (es. foglio di test, Agenzia delle Entrate, colonna "Valore esatto" o riquadro con dati corretti/evidenziati) e scrivili TUTTI nello "scratchpad" come elenco strutturato:
+     FONTE -> DESTINAZIONE:
+     [TODO] Campo 1: "valore_sbagliato" -> "valore_giusto" (cella B2)
+     [TODO] Campo 2: ...
+   - Anche se la fonte e la destinazione sono in DUE finestre o schede diverse (non affiancate!): prima leggi la finestra fonte e salva TUTTI i dati nello "scratchpad", poi passa alla finestra destinazione con manage_window(windowAction="focus", target="Excel") o click sulla scheda/taskbar, e applica tutte le correzioni leggendole dal tuo "scratchpad"!
+   - Man mano che confermi visivamente una correzione nello screenshot HD successivo, aggiornala nello scratchpad da [TODO] a [OK]!
+
+5. FILE ENORMI, SCORRIMENTO, RICERCA E MULTI-FATTURA:
+   - Se il file/elenco continua fuori schermo: usa scroll(x, y, direction="down", amount=5) posizionando (x, y) SOPRA la specifica finestra/pannello da scorrere!
+   - Per trovare una fattura o riga specifica in un file enorme: usa press_keys(keys=["ctrl", "f"]) + type_text + enter!
+   - Per passare da una scheda all'altra o cambiare fattura: clicca la scheda/pulsante "Successiva" o cambia finestra con manage_window(focus).
+   - Se una finestra/RDP sta ancora caricando: restituisci status="wait_and_retry" con un'azione wait(waitMs: 1200) — il sistema riprenderà automaticamente da solo!
+
+6. AUTO-CORREZIONE SE UN'AZIONE NON HA EFFETTO (ANCHE IN RDP SENZA CLIPBOARD):
+   - Guarda sempre "lastStepFeedback" e confronta visivamente lo screenshot HD attuale con ciò che avevi modificato:
+   - Se una cella/campo NON è cambiata dopo un'azione precedente con Ctrl+V (es. clipboard bloccata su Remote Desktop), riprova SUBITO quella cella impostando "useUnicode": true (usa digitazione diretta hardware Win32 Unicode)!
+   - Se un click ha mancato di pochi pixel la cella/campo, ricalcola le coordinate sulla griglia HD e riprova!
+
+7. SICUREZZA & SALVATAGGIO:
+   - NON cliccare MAI la X di "Ponte e-Bridge" e NON inviare MAI Alt+F4 su Ponte e-Bridge.
+   - Modalità salvataggio attuale: ${requireSaveConfirm ? 'CHIEDE CONFERMA: correggi TUTTI i campi/celle richiesti, verifica tutto in HD, e se l utente ha chiesto di salvare su e-Bridge/gestionale fermati prima del click finale su Salva con status="needs_user_confirmation" (salvo che l utente abbia già dato conferma in userNote). Per semplici modifiche in Excel richieste esplicitamente dall utente, completa tutte le sostituzioni e poi dichiara status="done"!' : 'AUTOMATICO: puoi completare anche il salvataggio (Ctrl+S o click Salva) autonomamente.'}
+   - Preferenza navigazione campi: ${controlMode}.
+
+${modeRules}
+
+REGOLA D'ORO DI VERIFICA FINALE:
+- NON impostare status="done" finché NON hai visto con i tuoi occhi nell'ULTIMO screenshot HD che OGNI valore richiesto è effettivamente aggiornato e corretto al 100%! Solo allora imposta status="done", finalAuditPassed=true, actions=[] e una breve frase vocale in userMessage.`;
+
+      const userPrompt = `OBIETTIVO DELL'UTENTE:
+${goal}
+${body.details ? `\nDETTAGLI EXTRA:\n${String(body.details).slice(0, 600)}` : ''}
+${body.userNote ? `\nNUOVA INDICAZIONE / CONFERMA DELL'UTENTE (RIPRESA):\n${String(body.userNote).slice(0, 500)}` : ''}
+
+STEP CORRENTE: ${stepNumber} di ${maxSteps}
+${fgText}
+
+FINESTRE APERTE SU WINDOWS (visibili e ridotte a icona):
+${windowsText}
+
+MEMORIA PERSISTENTE (SCRATCHPAD DELLO STEP PRECEDENTE):
+${body.scratchpad ? String(body.scratchpad).slice(0, 2600) : '(Vuoto — questo è il primo step: leggi attentamente tutto lo schermo HD e popola lo scratchpad con tutti i dati fonte e le celle/campi da modificare!)'}
+
+STORICO AZIONI RECENTI:
+${historyText}
+
+ESITO ULTIMO STEP:
+${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 1000) : 'Nessuna azione eseguita ancora.'}
+
+Analizza lo screenshot HD allegato (con griglia 0..1000), aggiorna lo scratchpad e decidi il passo esatto da fare adesso.`;
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: systemInstruction,
+        input: [
+          { type: 'image', mime_type: mime, data: img },
+          { type: 'text', text: userPrompt },
+        ],
+        generation_config: { thinking_level: thinkingLevel },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: AGENT_STEP_SCHEMA,
+        },
+        store: false,
+      });
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        return res.status(502).json({ error: 'Nessuna risposta dal pianificatore autonomo HD.' });
+      }
+      const parsed = JSON.parse(rawText) as {
+        status?: string;
+        thought?: string;
+        progressSummary?: string;
+        scratchpad?: string;
+        finalAuditPassed?: boolean;
+        userMessage?: string;
+        actions?: Array<Record<string, unknown>>;
+      };
+
+      const rawActions = Array.isArray(parsed.actions) ? parsed.actions : [];
+      const clampedActions = rawActions.slice(0, maxBatchActions);
+
+      return res.json({
+        status: parsed.status || 'continue',
+        thought: String(parsed.thought || ''),
+        progressSummary: String(parsed.progressSummary || ''),
+        scratchpad: String(parsed.scratchpad || body.scratchpad || ''),
+        finalAuditPassed: Boolean(parsed.finalAuditPassed),
+        userMessage: String(parsed.userMessage || ''),
+        actions: clampedActions,
+      });
+    } catch (err: unknown) {
+      console.error('Error in /api/agent-step:', err);
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Errore nel motore autonomo HD.',
       });
     }
   });
@@ -901,15 +1301,35 @@ Restituisci SOLO i campi che differiscono o sono vuoti in eBridgeForm, nell'esat
     const startLiveSession = async (
       voiceName = 'Kore',
       extraContext = '',
-      desktopBridgeConnected = false
+      desktopBridgeConnected = false,
+      rdpSpeed: 'safe' | 'normal' | 'fast' = 'normal'
     ) => {
       if (!process.env.GEMINI_API_KEY) {
         sendSafe({ type: 'error', message: 'Chiave AI server non configurata.' });
         return;
       }
       const safeVoice = ALLOWED_VOICES.has(voiceName) ? voiceName : 'Kore';
+      const liveThinking =
+        rdpSpeed === 'safe'
+          ? ThinkingLevel.MEDIUM
+          : rdpSpeed === 'fast'
+          ? ThinkingLevel.MINIMAL
+          : ThinkingLevel.LOW;
+      const speedLabel =
+        rdpSpeed === 'safe'
+          ? 'SICURA / LENTO (Precisione 100%, verifica ogni singolo passo)'
+          : rdpSpeed === 'fast'
+          ? 'VELOCE / TURBO (Batch rapido + verifica finale HD 99.99%)'
+          : 'NORMALE / BILANCIATA (Velocità e precisione 99.99%)';
+
       const modeBanner = desktopBridgeConnected
-        ? 'STATO CONTROLLO PC: PONTE WINDOWS ATTIVO! Hai gli strumenti reali close_or_manage_window, open_windows_app, click_on_screen, click_and_type, press_keyboard_shortcut, type_text_in_field e scroll_screen. Usali SUBITO per eseguire i comandi su Windows e rispondi sempre a voce con l’esito!'
+        ? `STATO CONTROLLO PC: PONTE WINDOWS NATIVO ATTIVO — MODALITÀ ${speedLabel}!
+Hai accesso COMPLETO a tutto ciò che è sullo schermo (Excel, Remote Desktop RDP, Buffetti e-Bridge, fogli di test, browser, file enormi) tramite:
+- run_autonomous_task(goal, details): USA SEMPRE QUESTO per qualsiasi copia/sostituzione valori in Excel o e-Bridge, confronto tra finestre, file lunghi, cambio schede/fatture!
+- resume_autonomous_task(userInstruction): per riprendere un lavoro autonomo in pausa.
+- read_screen_hd(question): per leggere in Full HD 1920px qualsiasi testo/tabella/Excel/RDP.
+- list_open_windows, close_or_manage_window, open_windows_app, click_on_screen, click_and_type, press_keyboard_shortcut, type_text_in_field, scroll_screen.
+RICORDA: NON dire MAI che non puoi interagire con Remote Desktop o modificare Excel — chiama SUBITO run_autonomous_task!`
         : 'STATO CONTROLLO PC: MODALITÀ SOLO VISIONE BROWSER (Ponte Windows .exe non avviato). Puoi vedere lo schermo e leggere ogni dato, ma non puoi muovere fisicamente il mouse fuori dal browser finché l’utente non avvia l’App Windows Ponte e-Bridge.';
 
       try {
@@ -918,14 +1338,14 @@ Restituisci SOLO i campi che differiscono o sono vuoti in eBridgeForm, nell'esat
           config: {
             responseModalities: [Modality.AUDIO],
             thinkingConfig: {
-              thinkingLevel: ThinkingLevel.MINIMAL,
+              thinkingLevel: liveThinking,
             },
             realtimeInputConfig: {
               automaticActivityDetection: {
                 startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
                 endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
-                prefixPaddingMs: 140,
-                silenceDurationMs: 320,
+                prefixPaddingMs: 100,
+                silenceDurationMs: 220,
               },
             },
             speechConfig: {
@@ -1000,6 +1420,7 @@ Restituisci SOLO i campi che differiscono o sono vuoti in eBridgeForm, nell'esat
           voiceName?: string;
           extraContext?: string;
           desktopBridgeConnected?: boolean;
+          rdpSpeed?: 'safe' | 'normal' | 'fast';
           audio?: string;
           video?: string;
           text?: string;
@@ -1009,10 +1430,12 @@ Restituisci SOLO i campi che differiscono o sono vuoti in eBridgeForm, nell'esat
 
         if (msg.type === 'start') {
           if (!connectPromise) {
+            const sp = msg.rdpSpeed === 'safe' || msg.rdpSpeed === 'fast' ? msg.rdpSpeed : 'normal';
             connectPromise = startLiveSession(
               msg.voiceName,
               msg.extraContext,
-              Boolean(msg.desktopBridgeConnected)
+              Boolean(msg.desktopBridgeConnected),
+              sp
             );
           }
           await connectPromise;

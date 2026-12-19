@@ -1,7 +1,7 @@
-export const APP_VERSION = '2.5.6';
+export const APP_VERSION = '2.5.8';
 export const APP_RELEASE_DATE = '2026-12-19';
 export const APP_RELEASE_NOTES =
-  'Avvio immediato e affidabile su Windows (risolto blocco/schermata ferma WebView2, eliminate dipendenze pythonnet/clr_loader mancanti nel .exe), icona ufficiale istantanea nella barra applicazioni fin dal primo frame senza flash generico e comandi finestra presenti anche nella schermata di accesso.';
+  'Nuovo motore autonomo Full HD Dual-Brain: legge e modifica senza mai rifiutarsi fogli Excel, sessioni Remote Desktop e file contabili molto grandi (con inserimento sicuro per cella Excel e digitazione hardware Unicode di riserva su RDP). Tutte e 3 le modalità (Sicura 100%, Normale, Veloce) calibrate e selezionabili al volo, più memoria automatica con Pausa e Riprendi.';
 
 /**
  * Compares two semantic version strings (e.g. "2.5.0" vs "2.4.0").
