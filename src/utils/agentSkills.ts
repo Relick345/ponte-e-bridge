@@ -115,6 +115,8 @@ const SKILL_ERP_EBRIDGE_RDP: AgentSkillPlugin = {
 - FatturaPA: leggi XML reale con read_local_file se su disco; correggi accenti UTF-8 ("SocietÃ"->"Società"), date GG/MM/AAAA, P.IVA 11 cifre, Natura IVA su 0%.
 - Se requireSaveConfirm=true fermati prima di "Salva" in e-Bridge (needs_user_confirmation).
 - PROCEDURA TIPICA Agenzia delle Entrate (portale Fatture e Corrispettivi): apri il browser -> login con le credenziali fornite dall'utente (SPID/CNS/Fisconline, MAI inventarle) -> attendi caricamento (wait_until_settled) -> entra nell'area "Consultazione" -> cerca la fattura per intervallo di date (spesso max 3 mesi) o per identificativo SdI -> apri il dettaglio (in genere visualizza/scarica file) -> leggi i dati mostrati prima di agire. ATTENZIONE: il portale ha cambiato veste grafica a marzo 2026 — non fidarti di una grafica "ricordata" da uno step precedente molto vecchio, guarda SEMPRE lo screenshot reale e i controlli Win32/UIA correnti, mai assumere un layout a memoria.
+- STRUTTURA NOTA area Consultazione (da documenti ufficiali Agenzia Entrate, ma PRECEDENTI al restyling di marzo 2026 — concetti probabili, grafica da riverificare sempre dal vivo): si apre con un riepilogo del periodo più recente (conteggio fatture emesse/ricevute), aggiornabile per altri intervalli di date; esiste una funzione "Dati rilevanti ai fini IVA" che totalizza fatture per trimestre/intervallo con filtro per P.IVA; dal 27/01/2026 esiste anche "Integrazione CUP" dentro la voce "Consultazione e acquisizione delle fatture elettroniche e dei loro duplicati informatici", con link nel box "Comunicazioni".
+- CONCETTI NOTI e-Bridge (da materiale commerciale Buffetti/Dylog — NON è una guida UI, nessun manuale o screenshot pubblico di e-Bridge esiste da nessuna parte, verificato con più ricerche mirate): il modulo contabilità ha UNA schermata di prima nota che gestisce ogni regime contabile, da cui si naviga agli altri moduli (ricerca conto, simulazione ammortamento cespiti, anteprima IVA); esiste anche una schermata separata di bilanci comparati per periodo/anno. Questi sono solo concetti generali, MAI posizioni o nomi esatti di pulsanti: l'unica libreria vera su QUESTA installazione è quella che costruisci passo passo con remember_location durante il lavoro reale, o materiale che l'utente carica direttamente (manuale PDF, screenshot, XML).
 - CONFRONTO AdE <-> e-Bridge: apri entrambe le finestre, poi manage_window(windowAction:"snap_left",target:"<finestra AdE>") e manage_window(windowAction:"snap_right",target:"<finestra e-Bridge>") per affiancarle a META schermo. Scorri (scroll) ciascuna fino alla sezione da confrontare, leggi campo per campo (read_selection quando serve) ed annota nello scratchpad [DIFF] ogni discrepanza PRIMA di correggere in e-Bridge.
 - LIBRERIA POSIZIONI: dopo aver trovato con successo un campo/pulsante ricorrente (es. "cerca fattura", "salva", "nuova registrazione"), chiama remember_location(label,x,y) per salvarlo in modo permanente (la chiave app viene rilevata da sola dalla finestra in primo piano, non va indicata). Al passo successivo controlla prima "LIBRERIA POSIZIONI CONOSCIUTE" nel prompt: se il label coincide, vacci DIRETTAMENTE invece di rifare vision/zoom da zero. Non hai ancora una libreria completa su QUESTA installazione di e-Bridge: costruiscila passo passo durante il lavoro reale, non inventare posizioni mai viste.`,
 };
@@ -130,14 +132,43 @@ const SKILL_WINDOWS_ORCHESTRATOR: AgentSkillPlugin = {
 - Finestre (anche minimizzate): manage_window(focus|maximize|minimize|close, target, closeAll). App: open_app + wait_until_settled. In Gestione attività clicca la barra ricerca in alto (mai Ctrl+A sulla lista!).`,
 };
 
+const SKILL_BROWSER_MASTER: AgentSkillPlugin = {
+  id: 'skill_browser_master',
+  name: 'Browser & Siti Web (Chrome/Edge, YouTube, Google)',
+  priority: 80,
+  match: (h, ctx) =>
+    Boolean(ctx.foregroundWindow?.isBrowser) ||
+    /(chrome|edge|browser|youtube|google|sito|url|indirizzo|nuova scheda|ricerca web)/i.test(h),
+  prompt: `[SKILL: BROWSER E SITI WEB]
+- Barra indirizzi: Ctrl+L (o F6) la seleziona SEMPRE pronta per scrivere, anche senza sapere dov'è sullo schermo: più affidabile di un click a occhio.
+- Nuova scheda Ctrl+T, chiudi scheda Ctrl+W, cambia scheda Ctrl+Tab o Ctrl+1..8, trova nella pagina Ctrl+F, ricarica F5.
+- Per scrivere in un campo di un sito (es. box "Cerca" di YouTube): clicca ESATTAMENTE sul campo e verifica (screenshot o focusLikelyMissed) prima di digitare. Se il click manca il campo il focus resta sulla pagina: Ctrl+A selezionerebbe tutto il contenuto della pagina, non il campo.
+- YouTube: Spazio o K = play/pausa, F = schermo intero, M = muto, J/L = indietro/avanti 10s, frecce sinistra/destra = salta 5s, frecce su/giù = volume, / = metti a fuoco la ricerca del sito.
+- Siti non standard (gestionali web proprietari, portali PA): non esiste un layout da "ricordare" a memoria, guarda SEMPRE lo screenshot reale prima di cliccare.`,
+};
+
+const SKILL_UNIVERSAL_APP_CONVENTIONS: AgentSkillPlugin = {
+  id: 'skill_universal_app_conventions',
+  name: 'Convenzioni universali app Windows',
+  priority: 90,
+  alwaysOn: true,
+  match: () => true,
+  prompt: `[SKILL: CONVENZIONI UNIVERSALI APP WINDOWS]
+- Quasi ogni app Windows rispetta: Ctrl+S salva, Ctrl+Z annulla, Ctrl+C/Ctrl+V copia/incolla, Esc chiude un popup/dialog senza salvare, Invio conferma il dialog attivo, Alt+Tab cambia finestra, Win+D mostra il desktop.
+- Dialog standard (Salva con nome, Apri file, conferma): quasi sempre OK/Salva è a destra o in basso a destra, Annulla/Cancel accanto. Non inventare pulsanti che non vedi: guarda lo screenshot reale.
+- App mai vista prima: open_app o click per aprirla -> wait_until_settled -> guarda i CONTROLLI WIN32/UIA reali (get_foreground_controls), MAI un layout immaginato dal training: ogni programma può essere diverso da quello che ti aspetti.`,
+};
+
 export const ENTERPRISE_SKILL_REGISTRY: AgentSkillPlugin[] = [
   SKILL_COGNITIVE_ARCHITECT,
   SKILL_PRECISION_GROUNDING,
   SKILL_WAIT_AND_MULTIFILE_QUEUE,
+  SKILL_UNIVERSAL_APP_CONVENTIONS,
   SKILL_ERP_EBRIDGE_RDP,
   SKILL_FILE_OPS_AND_COMPARE,
   SKILL_SPREADSHEET_MASTER,
   SKILL_WINDOWS_ORCHESTRATOR,
+  SKILL_BROWSER_MASTER,
 ];
 
 export function buildReflexionDirective(
