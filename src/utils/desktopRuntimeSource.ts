@@ -121,8 +121,9 @@ Ponte e-Bridge — App Desktop Windows (.exe) Standalone + Auto-Updater + Contro
 - Ponte Controllo Reale Windows (Per-Monitor DPI Aware 1:1 + Gestione Nativa Win32):
     GET  /status                -> stato ponte + rilevamento globale Ctrl+Space / F9 / ESC
     GET  /windows               -> elenco istantaneo di TUTTE le finestre aperte e ridotte a icona (con classe e processo)
-    POST /windows/manage        -> chiude/riduce/ingrandisce/porta in primo piano 1 o TUTTE le finestre (anche ridotte a icona, mai se stesso!)
+    POST /windows/manage        -> chiude/riduce/ingrandisce/porta in primo piano/affianca (snap_left/snap_right) 1 finestra o TUTTE (anche ridotte a icona, mai se stesso!)
     POST /apps/open             -> avvio istantaneo app Windows comuni senza attesa Menu Start
+    POST /ui/remember-location  -> salva su disco (persistente tra sessioni) la posizione di un elemento UI gia' trovato, per non doverlo ri-scoprire ogni volta
     GET  /screenshot            -> cattura schermo nativo Windows 1:1 senza popup browser
     POST /action/click          -> clic sinistro / doppio / destro ad alta precisione
     POST /action/keys           -> Tab, scorciatoie Windows / Remote Desktop (con blocco anti-autochiusura Alt+F4)
@@ -295,6 +296,8 @@ BUNDLED_WEBAPP_DIR = os.path.join(RESOURCE_DIR, "webapp")
 BUNDLED_CONFIG_PATH = os.path.join(RESOURCE_DIR, "config_studio.json")
 CONFIG_PATH = os.path.join(APP_DATA_DIR, "config_studio.json")
 STARTUP_LOG_PATH = os.path.join(APP_DATA_DIR, "startup.log")
+UI_MEMORY_PATH = os.path.join(APP_DATA_DIR, "ui_memory.json")
+UI_MEMORY_MAX_ENTRIES = 400
 
 os.makedirs(APP_DATA_DIR, exist_ok=True)
 os.makedirs(WEBVIEW_PROFILE_DIR, exist_ok=True)
@@ -535,6 +538,75 @@ class DesktopBridgeApi:
         self.window = None
         self.main_hwnd = None
         self.servers = []
+        self._ui_memory_cache = None
+
+    def _load_ui_memory(self) -> dict:
+        """Carica (con cache in RAM) la libreria persistente di posizioni UI imparate su disco,
+        cosi' l'IA non deve ri-scoprire da zero ogni volta dove si trova un pulsante/campo gia' visto."""
+        if self._ui_memory_cache is not None:
+            return self._ui_memory_cache
+        data = {}
+        try:
+            if os.path.isfile(UI_MEMORY_PATH):
+                with open(UI_MEMORY_PATH, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                    if isinstance(loaded, dict):
+                        data = loaded
+        except Exception:
+            data = {}
+        self._ui_memory_cache = data
+        return data
+
+    def _save_ui_memory(self) -> None:
+        try:
+            with open(UI_MEMORY_PATH, "w", encoding="utf-8") as fh:
+                json.dump(self._ui_memory_cache or {}, fh, ensure_ascii=False, indent=0)
+        except Exception:
+            pass
+
+    def remember_location(
+        self,
+        app_key: str = "",
+        label: str = "",
+        x: int = -1,
+        y: int = -1,
+        note: str = "",
+    ) -> dict:
+        """Salva in modo permanente (tra una sessione e l'altra) la posizione normalizzata 0..1000 di un
+        elemento UI gia' individuato con successo (es. 'e-bridge::Salva fattura' -> x,y), cosi' la prossima
+        volta l'IA puo' andarci direttamente invece di dover rifare vision/zoom da zero."""
+        key_app = str(app_key or "generico").strip().lower()[:80]
+        key_label = str(label or "").strip().lower()[:120]
+        if not key_label or x < 0 or y < 0:
+            return {"ok": False, "error": "app_key, label, x e y sono obbligatori per ricordare una posizione."}
+
+        memory = self._load_ui_memory()
+        bucket = memory.setdefault(key_app, {})
+        bucket[key_label] = {
+            "x": int(max(0, min(1000, x))),
+            "y": int(max(0, min(1000, y))),
+            "note": str(note or "")[:200],
+            "savedAt": time.time(),
+        }
+        # Evita crescita infinita: tiene solo le voci piu' recenti per app.
+        if len(bucket) > UI_MEMORY_MAX_ENTRIES:
+            ordered = sorted(bucket.items(), key=lambda kv: kv[1].get("savedAt", 0), reverse=True)
+            memory[key_app] = dict(ordered[:UI_MEMORY_MAX_ENTRIES])
+        self._save_ui_memory()
+        return {"ok": True, "appKey": key_app, "label": key_label, "x": x, "y": y}
+
+    def recall_ui_hints(self, app_key: str = "", max_hints: int = 20) -> list:
+        """Ritorna le posizioni gia' imparate per questa app/schermata (vuoto se non ancora vista)."""
+        key_app = str(app_key or "generico").strip().lower()[:80]
+        memory = self._load_ui_memory()
+        bucket = memory.get(key_app) or {}
+        hints = [
+            {"label": label, "x": entry.get("x"), "y": entry.get("y"), "note": entry.get("note", "")}
+            for label, entry in bucket.items()
+            if isinstance(entry, dict)
+        ]
+        hints.sort(key=lambda h: bucket.get(h["label"], {}).get("savedAt", 0), reverse=True)
+        return hints[:max_hints]
 
     def start_desktop_google_auth(self) -> dict:
         with self.auth_lock:
@@ -1388,7 +1460,15 @@ class DesktopBridgeApi:
                 if len(uia_controls) > len(controls):
                     controls = uia_controls
                     source = "uia"
-            return {"ok": True, "controls": controls, "foreground": fg, "controlsSource": source}
+            app_key = str(fg.get("processName") or (fg.get("title") or "").split(" ")[0] or "generico")
+            remembered_hints = self.recall_ui_hints(app_key)
+            return {
+                "ok": True,
+                "controls": controls,
+                "foreground": fg,
+                "controlsSource": source,
+                "rememberedHints": remembered_hints,
+            }
         except Exception as exc:
             return {"ok": False, "controls": [], "error": str(exc)}
 
@@ -1969,6 +2049,48 @@ class DesktopBridgeApi:
             return {
                 "ok": True,
                 "action": "focus",
+                "actedCount": 1,
+                "titles": [selected[0]["title"]],
+            }
+
+        if act in ("snap_left", "snap_right"):
+            from ctypes import wintypes
+
+            hwnd = int(selected[0]["hwnd"])
+            try:
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.SetForegroundWindow(hwnd)
+
+                class _MonitorInfo(ctypes.Structure):
+                    _fields_ = [
+                        ("cbSize", ctypes.c_ulong),
+                        ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT),
+                        ("dwFlags", ctypes.c_ulong),
+                    ]
+
+                MONITOR_DEFAULTTONEAREST = 2
+                monitor_handle = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                info = _MonitorInfo()
+                info.cbSize = ctypes.sizeof(_MonitorInfo)
+                user32.GetMonitorInfoW(monitor_handle, ctypes.byref(info))
+                work = info.rcWork
+                work_w = int(work.right - work.left)
+                work_h = int(work.bottom - work.top)
+                half_w = work_w // 2
+                new_x = int(work.left) if act == "snap_left" else int(work.left) + half_w
+                SWP_NOZORDER = 0x0004
+                user32.SetWindowPos(hwnd, 0, new_x, int(work.top), half_w, work_h, SWP_NOZORDER)
+            except Exception as snap_exc:
+                return {
+                    "ok": False,
+                    "action": act,
+                    "error": f"Impossibile affiancare la finestra '{selected[0]['title']}': {snap_exc}",
+                }
+            return {
+                "ok": True,
+                "action": act,
                 "actedCount": 1,
                 "titles": [selected[0]["title"]],
             }
@@ -3029,6 +3151,15 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                 self._send_json(200, res)
             elif route == "/apps/open":
                 res = api.open_direct_app(str(body.get("appName") or ""))
+                self._send_json(200, res)
+            elif route == "/ui/remember-location":
+                res = api.remember_location(
+                    app_key=str(body.get("appKey") or ""),
+                    label=str(body.get("label") or ""),
+                    x=int(body.get("x", -1)),
+                    y=int(body.get("y", -1)),
+                    note=str(body.get("note") or ""),
+                )
                 self._send_json(200, res)
             elif route == "/action/click":
                 res = api.execute_click(
