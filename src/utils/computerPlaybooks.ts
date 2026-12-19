@@ -1,4 +1,5 @@
-import { selectActiveSkillPlugins, SkillSelectionContext } from './agentSkills.ts';
+import { selectActiveSkillPlugins } from './agentSkills.ts';
+import type { SkillSelectionContext } from './agentSkills.ts';
 
 export type PlaybookContext = SkillSelectionContext;
 

@@ -16,12 +16,10 @@ import {
 import type { FunctionDeclaration, LiveServerMessage } from '@google/genai';
 import { APP_RELEASE_DATE, APP_RELEASE_NOTES, APP_VERSION } from './src/version.ts';
 import { buildAppDesktopPy } from './src/utils/desktopRuntimeSource.ts';
-import {
-  AgentQueueItem,
-  ForegroundControlBox,
-  selectActiveSkillPlugins,
-} from './src/utils/agentSkills.ts';
-import { CropBoundsNorm, mapCropLocalToGlobal } from './src/utils/microZoomMath.ts';
+import { selectActiveSkillPlugins } from './src/utils/agentSkills.ts';
+import type { AgentQueueItem, ForegroundControlBox } from './src/utils/agentSkills.ts';
+import { mapCropLocalToGlobal } from './src/utils/microZoomMath.ts';
+import type { CropBoundsNorm } from './src/utils/microZoomMath.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
