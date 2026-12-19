@@ -932,7 +932,7 @@ function PonteAppShell() {
                 title={`Aggiorna a v${updateResult.latestVersion}${updateResult.notes ? ` — ${updateResult.notes}` : ''}`}
                 disabled={applyingUpdate}
                 onClick={handleHeaderApplyUpdate}
-                className="flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-all active:scale-[0.96] disabled:opacity-60 animate-pulse"
+                className="flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-all active:scale-[0.96] disabled:opacity-60 animate-pulse focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-900"
               >
                 <Download className={`h-3.5 w-3.5 ${applyingUpdate ? 'animate-bounce' : ''}`} />
                 <span className="hidden sm:inline">

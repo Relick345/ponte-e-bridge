@@ -1548,7 +1548,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                 <button
                   type="button"
                   onClick={handleStartLiveScreen}
-                  className="flex items-center gap-2 rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2.5 text-sm font-semibold text-white shadow-xs hover:shadow-md active:scale-[0.97] transition-all whitespace-nowrap shrink-0"
+                  className="flex items-center gap-2 rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2.5 text-sm font-semibold text-white shadow-xs hover:shadow-md active:scale-[0.97] transition-all whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-900"
                 >
                   <Monitor className="h-4 w-4" />
                   Avvia Condivisione Schermo + AI Live
@@ -1593,7 +1593,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                       stopPtt();
                     }
                   }}
-                  className={`flex items-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold transition-all whitespace-nowrap shadow-xs hover:shadow-md active:scale-[0.97] select-none ${
+                  className={`flex items-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold transition-all whitespace-nowrap shadow-xs hover:shadow-md active:scale-[0.97] select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-900 ${
                     micIsOpen
                       ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
                       : liveAgent.isExecutingTool
@@ -1661,7 +1661,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                   type="button"
                   disabled={isAnalyzing}
                   onClick={handleAnalyzeScreenNow}
-                  className="flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 disabled:opacity-50 transition-all active:scale-[0.97] whitespace-nowrap shrink-0"
+                  className="flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 disabled:opacity-50 transition-all active:scale-[0.97] whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-900"
                 >
                   {isAnalyzing ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -1687,7 +1687,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                 <button
                   type="button"
                   onClick={stopSession}
-                  className="flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/30 px-3 py-2.5 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-950/50 transition-all active:scale-[0.97] whitespace-nowrap shrink-0"
+                  className="flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/30 px-3 py-2.5 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-950/50 transition-all active:scale-[0.97] whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-900"
                 >
                   <MonitorOff className="h-4 w-4" />
                   Ferma (ESC)
