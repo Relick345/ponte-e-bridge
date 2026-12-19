@@ -196,11 +196,13 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   const [autonomousCp, setAutonomousCp] = useState<AutonomousTaskCheckpoint | null>(() =>
     loadSavedAutonomousCheckpoint()
   );
-  const [quickCommand, setQuickCommand] = useState('');
   const autonomousCpRef = useRef<AutonomousTaskCheckpoint | null>(autonomousCp);
   autonomousCpRef.current = autonomousCp;
   const autonomousSignalRef = useRef<'none' | 'pause' | 'stop'>('none');
   const autonomousRunningRef = useRef<boolean>(false);
+  const lastToolCallAtRef = useRef<number>(0);
+  const lastAutoRoutedUserKeyRef = useRef<string>('');
+  const autoRouteTimerRef = useRef<number | null>(null);
   const settingsRef = useRef<UserSettingsState>(settings);
   settingsRef.current = settings;
   const isScreenSharingRef = useRef<boolean>(isScreenSharing);
@@ -348,6 +350,11 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
 
   const handleDesktopToolCalls = useCallback(
     async (calls: LiveToolCallPayload[]) => {
+      lastToolCallAtRef.current = Date.now();
+      if (autoRouteTimerRef.current) {
+        window.clearTimeout(autoRouteTimerRef.current);
+        autoRouteTimerRef.current = null;
+      }
       const responses = [];
       for (const call of calls) {
         const currentSettings = settingsRef.current;
@@ -479,15 +486,6 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
     onPttStarted: handlePttInterrupt,
   });
 
-  // Notify live agent immediately when user switches speed/precision mode during a session
-  useEffect(() => {
-    if (liveAgent.connected) {
-      liveAgent.pushWorkContext(
-        `MODALITÀ VELOCITÀ/PRECISIONE AGGIORNATA: ${SPEED_MODE_LABEL_MAP[settings.rdpSpeed]} (${settings.rdpSpeed}). Usa sempre run_autonomous_task per Excel, Remote Desktop, tabelle o sequenze multi-step.`
-      );
-    }
-  }, [liveAgent.connected, liveAgent.pushWorkContext, settings.rdpSpeed]);
-
   sendVideoFrameRef.current = liveAgent.sendVideoFrame;
   const { disconnect: disconnectLive, startPtt, stopPtt } = liveAgent;
 
@@ -553,16 +551,15 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
     saveAutonomousCheckpoint(null);
   }, []);
 
-  const handleRunQuickAutonomous = useCallback(
-    async (e?: React.FormEvent) => {
-      if (e) e.preventDefault();
-      const text = quickCommand.trim();
+  const startAutonomousGoal = useCallback(
+    async (goalText: string, details = 'Avviato dal Motore Autonomo HD.') => {
+      const text = goalText.trim();
       if (!text || !bridgeStatus.connected || autonomousRunningRef.current) return;
       const currentSettings = settingsRef.current;
       const newCp: AutonomousTaskCheckpoint = {
         taskId: `task_${Date.now()}`,
         goal: text,
-        details: 'Avviato da Comando Autonomo Rapido HD.',
+        details,
         speedMode: currentSettings.rdpSpeed,
         controlMode: currentSettings.controlMode,
         requireSaveConfirm: currentSettings.requireSaveConfirm,
@@ -576,14 +573,153 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         pauseReason: '',
         updatedAt: new Date().toISOString(),
       };
-      setQuickCommand('');
       const res = await launchAutonomousTask(newCp);
       if (liveAgent.connected && res.userMessage) {
         liveAgent.speakShortStatus(res.userMessage);
       }
     },
-    [bridgeStatus.connected, launchAutonomousTask, liveAgent, quickCommand]
+    [bridgeStatus.connected, launchAutonomousTask, liveAgent]
   );
+
+  // OUTSIDE-THE-BOX SAFETY NET: Direct Voice-Command Auto-Dispatcher!
+  // If Gemini Live ever hesitates, refuses ("non posso"), or fails internally ("errore di sistema")
+  // without emitting a toolCall, our server-side gemini-helium classifier intercepts the user's
+  // exact spoken transcript and launches the HD Autonomous Engine directly!
+  useEffect(() => {
+    if (!bridgeStatus.connected || !isScreenSharing || liveAgent.transcripts.length === 0) return;
+
+    let latestUserIdx = -1;
+    for (let i = liveAgent.transcripts.length - 1; i >= 0; i--) {
+      if (liveAgent.transcripts[i].role === 'user') {
+        latestUserIdx = i;
+        break;
+      }
+    }
+    if (latestUserIdx < 0) return;
+
+    const latestUser = liveAgent.transcripts[latestUserIdx];
+    const userText = latestUser.text.trim();
+    if (userText.length < 8) return;
+
+    const dedupeKey = `${latestUser.id}:${userText}`;
+    if (dedupeKey === lastAutoRoutedUserKeyRef.current) return;
+
+    const aiAfter = liveAgent.transcripts
+      .slice(latestUserIdx + 1)
+      .filter((t) => t.role === 'ai')
+      .map((t) => t.text)
+      .join(' ');
+    const aiFailedOrRefused =
+      /errore di sistema|problema di sistema|non posso|non riesco|non è accessibile|non ho accesso|riprova tra un/i.test(
+        aiAfter
+      );
+
+    if (autoRouteTimerRef.current) {
+      window.clearTimeout(autoRouteTimerRef.current);
+      autoRouteTimerRef.current = null;
+    }
+
+    const armedAt = Date.now();
+    const delayMs = aiFailedOrRefused ? 250 : 2400;
+
+    autoRouteTimerRef.current = window.setTimeout(async () => {
+      autoRouteTimerRef.current = null;
+      if (autonomousRunningRef.current) return;
+      if (lastToolCallAtRef.current >= armedAt - 1500) return;
+      if (dedupeKey === lastAutoRoutedUserKeyRef.current) return;
+
+      lastAutoRoutedUserKeyRef.current = dedupeKey;
+
+      try {
+        const resp = await fetch(resolveApiUrl('/api/route-voice-command'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            transcript: userText,
+            hasPausedTask: Boolean(
+              autonomousCpRef.current &&
+                autonomousCpRef.current.status !== 'completed' &&
+                autonomousCpRef.current.status !== 'idle'
+            ),
+          }),
+        });
+        if (!resp.ok) return;
+        const route = (await resp.json()) as {
+          intent?: string;
+          goal?: string;
+          windowAction?: string;
+          target?: string;
+          closeAll?: boolean;
+        };
+
+        // Re-check if Gemini Live emitted a toolCall while routing
+        if (autonomousRunningRef.current || lastToolCallAtRef.current >= armedAt - 1500) return;
+
+        if (route.intent === 'autonomous' && route.goal) {
+          appendActionLog({
+            ok: true,
+            toolName: 'voice_router',
+            label: `Router Diretto AI: avvio esecuzione autonoma HD ("${route.goal.slice(0, 62)}")`,
+          });
+          await startAutonomousGoal(route.goal, 'Avviato automaticamente da comando vocale.');
+        } else if (route.intent === 'resume') {
+          appendActionLog({
+            ok: true,
+            toolName: 'voice_router',
+            label: 'Router Diretto AI: ripresa lavoro autonomo dal checkpoint',
+          });
+          await handleManualResumeAutonomous();
+        } else if (route.intent === 'window' && route.windowAction) {
+          const outcome = await executeDesktopToolCall(
+            {
+              name: 'close_or_manage_window',
+              args: {
+                action: route.windowAction,
+                windowDescription: route.target || '',
+                closeAll: Boolean(route.closeAll),
+                includeMinimized: true,
+              },
+            },
+            { speedMode: settingsRef.current.rdpSpeed }
+          );
+          appendActionLog({
+            ok: outcome.ok,
+            toolName: 'close_or_manage_window',
+            label: outcome.label,
+          });
+        } else if (route.intent === 'open_app' && route.target) {
+          const outcome = await executeDesktopToolCall(
+            {
+              name: 'open_windows_app',
+              args: { appName: route.target },
+            },
+            { speedMode: settingsRef.current.rdpSpeed }
+          );
+          appendActionLog({
+            ok: outcome.ok,
+            toolName: 'open_windows_app',
+            label: outcome.label,
+          });
+        }
+      } catch {
+        // silent fallback
+      }
+    }, delayMs);
+
+    return () => {
+      if (autoRouteTimerRef.current) {
+        window.clearTimeout(autoRouteTimerRef.current);
+        autoRouteTimerRef.current = null;
+      }
+    };
+  }, [
+    appendActionLog,
+    bridgeStatus.connected,
+    handleManualResumeAutonomous,
+    isScreenSharing,
+    liveAgent.transcripts,
+    startAutonomousGoal,
+  ]);
 
   const onOverlayChangeRef = useRef(onLiveOverlayChange);
   onOverlayChangeRef.current = onLiveOverlayChange;
@@ -1406,31 +1542,6 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
             </button>
           </div>
         </div>
-
-        {/* Compact 1-click Autonomous Command Bar (optional direct text launch alongside voice) */}
-        {bridgeStatus.connected && (
-          <form
-            onSubmit={handleRunQuickAutonomous}
-            className="border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/60 dark:bg-slate-950/35 px-4 py-2.5 flex flex-wrap sm:flex-nowrap items-center gap-2"
-          >
-            <input
-              type="text"
-              value={quickCommand}
-              onChange={(e) => setQuickCommand(e.target.value)}
-              disabled={autonomousCp?.status === 'running'}
-              placeholder="Oppure scrivi qui un compito autonomo HD (es. Copia tutti i dati giusti nel foglio Excel rendendolo identico)..."
-              className="flex-1 min-w-[220px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40 disabled:opacity-60"
-            />
-            <button
-              type="submit"
-              disabled={!quickCommand.trim() || autonomousCp?.status === 'running'}
-              className="flex items-center gap-1.5 rounded-lg bg-[#0F2942] dark:bg-sky-600 hover:bg-[#173a5e] dark:hover:bg-sky-500 disabled:opacity-45 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap transition-colors"
-            >
-              <Play className="h-3.5 w-3.5" />
-              Esegui ora
-            </button>
-          </form>
-        )}
 
         {/* Dual-Brain Autonomous Task Progress & Pause/Resume Checkpoint Bar */}
         {autonomousCp && autonomousCp.status !== 'idle' && (

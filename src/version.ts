@@ -1,7 +1,7 @@
-export const APP_VERSION = '2.6.0';
+export const APP_VERSION = '2.8.0';
 export const APP_RELEASE_DATE = '2026-12-19';
 export const APP_RELEASE_NOTES =
-  'Risolto definitivamente l’errore istantaneo di sistema dei comandi vocali AI in modalità Normale e Sicura (protocollo NON_BLOCKING Live), aggiunta Enciclopedia Operativa modulare di Playbook Computer & Contabilità (Excel Online/Desktop, Remote Desktop, Buffetti e-Bridge, Agenzia delle Entrate, file grandi e auto-adattamento), griglia HD potenziata ogni 25/50 unità e barra Comando Autonomo Rapido.';
+  'Nuovo cervello autonomo enterprise con architettura modulare a Skill/Plugin, Micro-Zoom 4x sub-pixel per clic chirurgici, lettura nativa controlli Win32, verifica programmatica Read-Back dei testi inseriti, trascinamento/spostamento file (drag & drop), attesa intelligente dei caricamenti con ripartenza automatica, coda autonoma multi-file/multi-fattura (finisce il primo file e inizia subito il successivo da sola) e sistema Reflexion anti-blocco.';
 
 /**
  * Compares two semantic version strings (e.g. "2.5.0" vs "2.4.0").

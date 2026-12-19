@@ -865,6 +865,156 @@ class DesktopBridgeApi:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def capture_screen_crop(self, x_norm: float, y_norm: float, radius_norm: float = 120.0) -> dict:
+        """Cattura un ritaglio lossless 1:1 attorno a (x_norm, y_norm) per Micro-Zoom 4x ad altissima precisione."""
+        try:
+            cx = max(0.0, min(1000.0, float(x_norm)))
+            cy = max(0.0, min(1000.0, float(y_norm)))
+            rad = max(45.0, min(260.0, float(radius_norm or 120.0)))
+
+            xmin = max(0.0, cx - rad)
+            xmax = min(1000.0, cx + rad)
+            ymin = max(0.0, cy - rad)
+            ymax = min(1000.0, cy + rad)
+
+            # Mantieni finestra di zoom ampia anche vicino ai bordi dello schermo
+            if xmax - xmin < rad * 1.4:
+                if xmin <= 0.1:
+                    xmax = min(1000.0, rad * 2.0)
+                else:
+                    xmin = max(0.0, 1000.0 - rad * 2.0)
+            if ymax - ymin < rad * 1.4:
+                if ymin <= 0.1:
+                    ymax = min(1000.0, rad * 2.0)
+                else:
+                    ymin = max(0.0, 1000.0 - rad * 2.0)
+
+            with mss.mss() as sct:
+                monitor = sct.monitors[1]
+                shot = sct.grab(monitor)
+                img = Image.frombytes("RGB", shot.size, shot.rgb)
+
+            orig_w, orig_h = img.size
+            left = max(0, min(orig_w - 2, int(round((xmin / 1000.0) * orig_w))))
+            top = max(0, min(orig_h - 2, int(round((ymin / 1000.0) * orig_h))))
+            right = max(left + 2, min(orig_w, int(round((xmax / 1000.0) * orig_w))))
+            bottom = max(top + 2, min(orig_h, int(round((ymax / 1000.0) * orig_h))))
+
+            cropped = img.crop((left, top, right, bottom))
+            cw, ch = cropped.size
+            if cw < 720 and ch < 720:
+                scale = min(3.0, 720.0 / max(1, max(cw, ch)))
+                cropped = cropped.resize(
+                    (max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))),
+                    Image.Resampling.LANCZOS,
+                )
+
+            buf = io.BytesIO()
+            cropped.save(buf, format="JPEG", quality=92)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            return {
+                "ok": True,
+                "dataUrl": f"data:image/jpeg;base64,{b64}",
+                "bounds": {
+                    "xmin": round((left / float(orig_w)) * 1000.0, 2),
+                    "ymin": round((top / float(orig_h)) * 1000.0, 2),
+                    "xmax": round((right / float(orig_w)) * 1000.0, 2),
+                    "ymax": round((bottom / float(orig_h)) * 1000.0, 2),
+                },
+                "width": cropped.size[0],
+                "height": cropped.size[1],
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def get_foreground_controls(self, max_controls: int = 45) -> dict:
+        """Ispezione nativa Win32 (EnumChildWindows) dei controlli della finestra in primo piano
+        (pulsanti, caselle di testo, combobox, elenchi su Buffetti e-Bridge, Esplora File e dialoghi Windows)."""
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            fg = self._get_foreground_info()
+            fg_hwnd = int(fg.get("hwnd") or 0)
+            if not fg_hwnd or fg.get("isSelf"):
+                return {"ok": True, "controls": [], "foreground": fg}
+
+            screen_w, screen_h = pyautogui.size()
+            if screen_w <= 0 or screen_h <= 0:
+                return {"ok": True, "controls": [], "foreground": fg}
+
+            controls = []
+            seen_keys = set()
+            ENUM_CHILD_CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+            def _cb(child_hwnd, _lparam):
+                if len(controls) >= max_controls:
+                    return False
+                try:
+                    if not user32.IsWindowVisible(child_hwnd):
+                        return True
+                    rect = wintypes.RECT()
+                    if not user32.GetWindowRect(child_hwnd, ctypes.byref(rect)):
+                        return True
+                    w_px = rect.right - rect.left
+                    h_px = rect.bottom - rect.top
+                    if w_px < 10 or h_px < 10 or rect.right <= 0 or rect.bottom <= 0:
+                        return True
+                    if rect.left >= screen_w or rect.top >= screen_h:
+                        return True
+
+                    cls_buf = ctypes.create_unicode_buffer(128)
+                    user32.GetClassNameW(child_hwnd, cls_buf, 128)
+                    cls_name = cls_buf.value.strip()
+
+                    t_len = user32.GetWindowTextLengthW(child_hwnd)
+                    text_val = ""
+                    if 0 < t_len <= 180:
+                        t_buf = ctypes.create_unicode_buffer(t_len + 1)
+                        user32.GetWindowTextW(child_hwnd, t_buf, t_len + 1)
+                        text_val = t_buf.value.strip().replace("\\r", " ").replace("\\n", " ")[:120]
+
+                    cls_low = cls_name.lower()
+                    is_interactive = any(
+                        tok in cls_low
+                        for tok in ("edit", "button", "combo", "list", "tree", "tab", "grid", "toolbar", "menu")
+                    )
+                    if not is_interactive and not text_val:
+                        return True
+
+                    cx = int(round(((rect.left + rect.right) / 2.0 / screen_w) * 1000.0))
+                    cy = int(round(((rect.top + rect.bottom) / 2.0 / screen_h) * 1000.0))
+                    nw = max(1, int(round((w_px / float(screen_w)) * 1000.0)))
+                    nh = max(1, int(round((h_px / float(screen_h)) * 1000.0)))
+                    if cx < 0 or cx > 1000 or cy < 0 or cy > 1000:
+                        return True
+
+                    dedupe = (cls_name, text_val, cx // 4, cy // 4)
+                    if dedupe in seen_keys:
+                        return True
+                    seen_keys.add(dedupe)
+
+                    controls.append(
+                        {
+                            "id": f"c{len(controls) + 1}",
+                            "className": cls_name,
+                            "text": text_val,
+                            "x": cx,
+                            "y": cy,
+                            "w": nw,
+                            "h": nh,
+                            "enabled": bool(user32.IsWindowEnabled(child_hwnd)),
+                        }
+                    )
+                except Exception:
+                    pass
+                return True
+
+            user32.EnumChildWindows(fg_hwnd, ENUM_CHILD_CB(_cb), 0)
+            return {"ok": True, "controls": controls, "foreground": fg}
+        except Exception as exc:
+            return {"ok": False, "controls": [], "error": str(exc)}
+
     def _get_speed_profile(self, speed_override: str = "") -> dict:
         sp = str(speed_override or self.cfg.get("rdp_speed", "normal") or "normal").strip().lower()
         if sp == "safe":
@@ -1662,15 +1812,17 @@ class DesktopBridgeApi:
                     pyautogui.press("enter")
                     time.sleep(max(0.10, prof["settle"]))
 
-                # Svuota SOLO questa singola cella ed entra in modifica interna (sicuro su Excel Desktop, Online, Sheets, RDP!)
+                # Svuota SOLO questa singola cella (sicuro su Excel Desktop, Online, Sheets, RDP!)
                 pyautogui.press("delete")
                 time.sleep(prof["key_gap"])
 
-                # Su Excel Online / Google Sheets nel browser preferisce Unicode diretto (zero popup permessi appunti!)
+                # Su Excel Online / Google Sheets nel browser digita direttamente in Unicode SENZA F2
+                # (nei browser F2 puo essere intercettato, mentre scrivere sulla cella selezionata apre sempre la modifica pulita!).
                 should_unicode = bool(use_unicode or is_browser)
                 if val != "":
-                    pyautogui.press("f2")
-                    time.sleep(max(0.05, prof["key_gap"]))
+                    if not is_browser:
+                        pyautogui.press("f2")
+                        time.sleep(max(0.05, prof["key_gap"]))
                     if should_unicode:
                         char_gap = 0.008 if prof["name"] == "safe" else 0.003 if prof["name"] == "fast" else 0.005
                         self._send_unicode_text(val, char_delay=char_gap)
@@ -1696,6 +1848,123 @@ class DesktopBridgeApi:
                 return {"ok": False, "error": "Arresto d'emergenza attivo."}
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
+
+    def execute_drag(
+        self,
+        from_x: float,
+        from_y: float,
+        to_x: float,
+        to_y: float,
+        duration: float = 0.35,
+        button: str = "left",
+        speed: str = "",
+    ) -> dict:
+        """Trascinamento fluido mouse Win32 (spostamento file tra cartelle, selezione testo, ridimensionamento finestre)."""
+        with self.action_lock:
+            try:
+                prof = self._get_speed_profile(speed)
+                screen_w, screen_h = pyautogui.size()
+                sx = max(2, min(screen_w - 2, int((float(from_x) / 1000.0) * screen_w)))
+                sy = max(2, min(screen_h - 2, int((float(from_y) / 1000.0) * screen_h)))
+                tx = max(2, min(screen_w - 2, int((float(to_x) / 1000.0) * screen_w)))
+                ty = max(2, min(screen_h - 2, int((float(to_y) / 1000.0) * screen_h)))
+                btn = "right" if str(button or "left").lower() == "right" else "left"
+                dur = max(0.12, min(1.5, float(duration or (0.45 if prof["name"] == "safe" else 0.28))))
+
+                self._ensure_self_not_covering(sx, sy)
+                self._ensure_self_not_covering(tx, ty)
+
+                pyautogui.moveTo(sx, sy, duration=prof["move"])
+                time.sleep(0.05)
+                pyautogui.mouseDown(x=sx, y=sy, button=btn)
+                time.sleep(0.06)
+                pyautogui.moveTo(tx, ty, duration=dur)
+                time.sleep(0.06)
+                pyautogui.mouseUp(x=tx, y=ty, button=btn)
+                return {"ok": True, "from": [sx, sy], "to": [tx, ty], "button": btn}
+            except pyautogui.FailSafeException:
+                try:
+                    pyautogui.mouseUp()
+                except Exception:
+                    pass
+                self.stop_blue_border()
+                return {"ok": False, "error": "Arresto d'emergenza attivo."}
+            except Exception as exc:
+                try:
+                    pyautogui.mouseUp()
+                except Exception:
+                    pass
+                return {"ok": False, "error": str(exc)}
+
+    def execute_read_selection(
+        self,
+        x_norm=None,
+        y_norm=None,
+        double_click: bool = False,
+        speed: str = "",
+    ) -> dict:
+        """Verifica programmatica Read-Back: legge il testo esatto contenuto in una cella/campo tramite Ctrl+C
+        preservando gli appunti precedenti dell'utente."""
+        with self.action_lock:
+            prev_clip = None
+            try:
+                prof = self._get_speed_profile(speed)
+                try:
+                    prev_clip = pyperclip.paste()
+                except Exception:
+                    prev_clip = None
+
+                if x_norm is not None and y_norm is not None:
+                    screen_w, screen_h = pyautogui.size()
+                    px = max(2, min(screen_w - 2, int((float(x_norm) / 1000.0) * screen_w)))
+                    py = max(2, min(screen_h - 2, int((float(y_norm) / 1000.0) * screen_h)))
+                    self._ensure_self_not_covering(px, py)
+                    pyautogui.moveTo(px, py, duration=prof["move"])
+                    if double_click:
+                        pyautogui.doubleClick(px, py)
+                    else:
+                        pyautogui.click(px, py)
+                    time.sleep(max(0.10, prof["settle"]))
+
+                fg = self._get_foreground_info()
+                is_excel = bool(fg.get("isExcel"))
+
+                marker = f"__PONTE_RB_{secrets.token_hex(4)}__"
+                try:
+                    pyperclip.copy(marker)
+                except Exception:
+                    pass
+                time.sleep(0.03)
+
+                if not is_excel and not double_click:
+                    pyautogui.hotkey("ctrl", "a")
+                    time.sleep(max(0.04, prof["key_gap"]))
+
+                pyautogui.hotkey("ctrl", "c")
+                time.sleep(max(0.11, prof["paste_gap"] * 1.4))
+
+                copied = ""
+                try:
+                    raw_clip = pyperclip.paste()
+                    if raw_clip != marker:
+                        copied = str(raw_clip or "").strip()
+                except Exception:
+                    copied = ""
+
+                return {
+                    "ok": True,
+                    "text": copied[:1200],
+                    "length": len(copied),
+                    "isExcel": is_excel,
+                }
+            except Exception as exc:
+                return {"ok": False, "text": "", "error": str(exc)}
+            finally:
+                if prev_clip is not None:
+                    try:
+                        pyperclip.copy(prev_clip)
+                    except Exception:
+                        pass
 
     def execute_scroll(self, direction: str = "down", amount: int = 4, x_norm=None, y_norm=None) -> dict:
         with self.action_lock:
@@ -1888,6 +2157,11 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                 self._send_json(200, {"ok": True, "windows": wins, "foreground": fg})
                 return
 
+            if route == "/windows/controls":
+                res = api.get_foreground_controls(45)
+                self._send_json(200 if res.get("ok") else 500, res)
+                return
+
             if route == "/screenshot":
                 qs = urllib.parse.parse_qs(parsed.query)
                 hd = "hd=1" in (parsed.query or "")
@@ -2026,6 +2300,32 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     int(body.get("amount", 4)),
                     body.get("x", None),
                     body.get("y", None),
+                )
+                self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/screen/crop":
+                res = api.capture_screen_crop(
+                    body.get("x", 500),
+                    body.get("y", 500),
+                    body.get("radius", 120),
+                )
+                self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/action/drag":
+                res = api.execute_drag(
+                    body.get("fromX", 0),
+                    body.get("fromY", 0),
+                    body.get("toX", 0),
+                    body.get("toY", 0),
+                    body.get("duration", 0.35),
+                    str(body.get("button") or "left"),
+                    str(body.get("speed") or ""),
+                )
+                self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/action/read-selection":
+                res = api.execute_read_selection(
+                    body.get("x", None),
+                    body.get("y", None),
+                    bool(body.get("doubleClick", False)),
+                    str(body.get("speed") or ""),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/overlay":

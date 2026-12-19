@@ -191,6 +191,64 @@ export async function renderCoordinateGridOnImage(dataUrl: string): Promise<stri
 }
 
 /**
+ * Draws a crisp local 0..1000 micro-grid onto a 4x zoomed crop image for sub-pixel target localization.
+ */
+export async function renderMicroZoomGridOnImage(dataUrl: string): Promise<string> {
+  const img = await loadImageElement(dataUrl);
+  const w = img.naturalWidth || img.width || 720;
+  const h = img.naturalHeight || img.height || 720;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return dataUrl;
+
+  ctx.drawImage(img, 0, 0, w, h);
+
+  ctx.save();
+  ctx.strokeStyle = 'rgba(250, 204, 21, 0.34)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 4]);
+  for (let v = 100; v < 1000; v += 100) {
+    const px = Math.round((v / 1000) * w) + 0.5;
+    const py = Math.round((v / 1000) * h) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(px, 0);
+    ctx.lineTo(px, h);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(0, py);
+    ctx.lineTo(w, py);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  const fs = Math.max(10, Math.round(w * 0.017));
+  ctx.font = `700 ${fs}px ui-monospace, Consolas, monospace`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  const drawBadge = (text: string, cx: number, cy: number) => {
+    const tw = ctx.measureText(text).width + 6;
+    const th = fs + 4;
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.84)';
+    ctx.fillRect(cx - tw / 2, cy - th / 2, tw, th);
+    ctx.fillStyle = '#fde047';
+    ctx.fillText(text, cx, cy + 0.5);
+  };
+
+  for (let v = 100; v <= 900; v += 200) {
+    drawBadge(`X${v}`, Math.round((v / 1000) * w), Math.round(h * 0.94));
+    drawBadge(`Y${v}`, Math.max(22, Math.round(w * 0.05)), Math.round((v / 1000) * h));
+  }
+
+  ctx.restore();
+  return canvas.toDataURL('image/jpeg', 0.92);
+}
+
+/**
  * Computes % of visibly changed pixels between two screenshots (takes ~12ms).
  * Used to verify whether a click/shortcut/close ACTUALLY had an effect on Windows!
  */

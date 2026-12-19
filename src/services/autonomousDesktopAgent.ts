@@ -1,4 +1,6 @@
 import { ControlMode, RdpSpeed } from '../types/invoice';
+import { AgentQueueItem, ForegroundControlBox } from '../utils/agentSkills';
+import { CropBoundsNorm, mapCropLocalToGlobal } from '../utils/microZoomMath';
 import { resolveApiUrl } from './apiConfig';
 import {
   computeScreenDiffPercent,
@@ -6,6 +8,7 @@ import {
   getBridgeJson,
   postBridgeAction,
   renderCoordinateGridOnImage,
+  renderMicroZoomGridOnImage,
 } from './desktopBridgeClient';
 
 const CHECKPOINT_STORAGE_KEY = 'ponte_autonomous_checkpoint_v1';
@@ -34,13 +37,23 @@ export interface AutonomousTaskCheckpoint {
   status: AutonomousTaskStatus;
   pauseReason: string;
   updatedAt: string;
+  queueState?: AgentQueueItem[];
+  stuckCount?: number;
+  episodicMemory?: string[];
+  lastReadBack?: string;
+  activeSkills?: string[];
 }
 
 export interface AgentActionItem {
   type:
+    | 'zoom_click'
+    | 'zoom_set_cell'
     | 'excel_set_cell'
     | 'click_and_type'
     | 'click'
+    | 'drag'
+    | 'read_selection'
+    | 'wait_until_settled'
     | 'type_text'
     | 'press_keys'
     | 'scroll'
@@ -50,6 +63,12 @@ export interface AgentActionItem {
   label: string;
   x?: number;
   y?: number;
+  fromX?: number;
+  fromY?: number;
+  toX?: number;
+  toY?: number;
+  duration?: number;
+  button?: 'left' | 'right';
   cellRef?: string;
   text?: string;
   confirmKey?: 'enter' | 'tab' | 'down' | 'none';
@@ -66,14 +85,18 @@ export interface AgentActionItem {
   target?: string;
   closeAll?: boolean;
   waitMs?: number;
+  maxWaitMs?: number;
+  expectChange?: boolean;
   useUnicode?: boolean;
 }
 
-interface AgentStepApiResponse {
+export interface AgentStepApiResponse {
   status: 'continue' | 'done' | 'needs_user_confirmation' | 'wait_and_retry' | 'blocked';
   thought: string;
   progressSummary: string;
   scratchpad: string;
+  queueState?: AgentQueueItem[];
+  activeSkills?: string[];
   finalAuditPassed: boolean;
   userMessage: string;
   actions: AgentActionItem[];
@@ -96,12 +119,49 @@ export interface AutonomousRunResult {
   checkpoint: AutonomousTaskCheckpoint;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
+export interface AutonomousEngineDeps {
+  sleep: (ms: number) => Promise<void>;
+  fetchScreenshot: (
+    hd?: boolean,
+    timeoutMs?: number,
+    opts?: { maxSide?: number; quality?: number }
+  ) => Promise<string | null>;
+  getBridgeJson: (
+    path: string,
+    timeoutMs?: number
+  ) => Promise<{ ok: boolean; status?: number; error?: string; [key: string]: unknown }>;
+  postBridgeAction: (
+    path: string,
+    payload: Record<string, unknown>,
+    timeoutMs?: number
+  ) => Promise<{ ok: boolean; status?: number; error?: string; [key: string]: unknown }>;
+  renderGrid: (dataUrl: string) => Promise<string>;
+  renderMicroZoomGrid: (dataUrl: string) => Promise<string>;
+  computeDiff: (
+    beforeDataUrl: string | null,
+    afterDataUrl: string | null
+  ) => Promise<{ changePercent: number; changed: boolean }>;
+  requestAgentStep: (
+    payload: Record<string, unknown>,
+    timeoutMs: number
+  ) => Promise<{ ok: boolean; data?: AgentStepApiResponse; error?: string }>;
+  requestMicroZoomLocate: (payload: {
+    imageBase64: string;
+    mimeType: string;
+    targetDescription: string;
+    bounds: CropBoundsNorm;
+  }) => Promise<{ found: boolean; x: number; y: number; confidence: number; matchedLabel?: string } | null>;
+  saveCheckpoint: (cp: AutonomousTaskCheckpoint | null) => void;
+  pollIntervalMs: number;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => globalThis.setTimeout(resolve, ms));
 }
 
 export function loadSavedAutonomousCheckpoint(): AutonomousTaskCheckpoint | null {
   try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
     const raw = window.localStorage.getItem(CHECKPOINT_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<AutonomousTaskCheckpoint>;
@@ -122,6 +182,11 @@ export function loadSavedAutonomousCheckpoint(): AutonomousTaskCheckpoint | null
       status: (parsed.status as AutonomousTaskStatus) || 'paused',
       pauseReason: String(parsed.pauseReason || ''),
       updatedAt: String(parsed.updatedAt || new Date().toISOString()),
+      queueState: Array.isArray(parsed.queueState) ? parsed.queueState.slice(0, 40) : [],
+      stuckCount: Number(parsed.stuckCount || 0),
+      episodicMemory: Array.isArray(parsed.episodicMemory) ? parsed.episodicMemory.slice(-8) : [],
+      lastReadBack: String(parsed.lastReadBack || ''),
+      activeSkills: Array.isArray(parsed.activeSkills) ? parsed.activeSkills : [],
     };
   } catch {
     return null;
@@ -130,6 +195,7 @@ export function loadSavedAutonomousCheckpoint(): AutonomousTaskCheckpoint | null
 
 export function saveAutonomousCheckpoint(cp: AutonomousTaskCheckpoint | null): void {
   try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
     if (!cp) {
       window.localStorage.removeItem(CHECKPOINT_STORAGE_KEY);
       return;
@@ -138,6 +204,95 @@ export function saveAutonomousCheckpoint(cp: AutonomousTaskCheckpoint | null): v
   } catch {
     // ignore storage quota errors
   }
+}
+
+async function defaultRequestAgentStep(
+  payload: Record<string, unknown>,
+  timeoutMs: number
+): Promise<{ ok: boolean; data?: AgentStepApiResponse; error?: string }> {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(resolveApiUrl('/api/agent-step'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    if (resp.ok) {
+      const data = (await resp.json()) as AgentStepApiResponse;
+      return { ok: true, data };
+    }
+    const rawBody = await resp.text().catch(() => '');
+    let errMsg = `HTTP ${resp.status}`;
+    try {
+      const errJson = JSON.parse(rawBody) as { error?: string };
+      if (errJson?.error) errMsg = `${resp.status}: ${errJson.error}`;
+    } catch {
+      if (rawBody.trim()) errMsg = `${resp.status}: ${rawBody.trim().slice(0, 140)}`;
+    }
+    return { ok: false, error: `Errore server pianificatore (${errMsg})` };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: `Timeout/rete pianificatore: ${err instanceof Error ? err.message : 'errore di rete'}`,
+    };
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
+async function defaultRequestMicroZoomLocate(payload: {
+  imageBase64: string;
+  mimeType: string;
+  targetDescription: string;
+  bounds: CropBoundsNorm;
+}): Promise<{ found: boolean; x: number; y: number; confidence: number; matchedLabel?: string } | null> {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), 11000);
+  try {
+    const resp = await fetch(resolveApiUrl('/api/micro-zoom-locate'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      found?: boolean;
+      x?: number;
+      y?: number;
+      confidence?: number;
+      matchedLabel?: string;
+    };
+    return {
+      found: Boolean(data.found),
+      x: Math.max(0, Math.min(1000, Math.round(Number(data.x ?? 0)))),
+      y: Math.max(0, Math.min(1000, Math.round(Number(data.y ?? 0)))),
+      confidence: Number(data.confidence ?? 0),
+      matchedLabel: data.matchedLabel,
+    };
+  } catch {
+    return null;
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
+function createDefaultDeps(): AutonomousEngineDeps {
+  return {
+    sleep: defaultSleep,
+    fetchScreenshot: fetchDesktopScreenshot,
+    getBridgeJson,
+    postBridgeAction,
+    renderGrid: renderCoordinateGridOnImage,
+    renderMicroZoomGrid: renderMicroZoomGridOnImage,
+    computeDiff: computeScreenDiffPercent,
+    requestAgentStep: defaultRequestAgentStep,
+    requestMicroZoomLocate: defaultRequestMicroZoomLocate,
+    saveCheckpoint: saveAutonomousCheckpoint,
+    pollIntervalMs: 420,
+  };
 }
 
 function getSpeedTimings(speed: RdpSpeed) {
@@ -152,45 +307,247 @@ function getSpeedTimings(speed: RdpSpeed) {
   }
   if (speed === 'fast') {
     return {
-      maxSide: 1440,
-      quality: 82,
-      betweenActionsMs: 55,
-      postStepWaitMs: 190,
-      clickSettleMs: 65,
+      maxSide: 1920,
+      quality: 84,
+      betweenActionsMs: 65,
+      postStepWaitMs: 210,
+      clickSettleMs: 70,
     };
   }
   return {
-    maxSide: 1680,
-    quality: 86,
-    betweenActionsMs: 110,
-    postStepWaitMs: 260,
-    clickSettleMs: 105,
+    maxSide: 1920,
+    quality: 88,
+    betweenActionsMs: 115,
+    postStepWaitMs: 270,
+    clickSettleMs: 110,
   };
+}
+
+/**
+ * Autonomous Screen Stability Watcher:
+ * Monitors screen frames until a loading/opening transition starts (when expectChange=true)
+ * and then settles for 2 consecutive calm frames (<0.25% pixel delta), then automatically resumes!
+ */
+export async function waitUntilScreenSettled(
+  baselineFrame: string | null,
+  options: {
+    expectChange?: boolean;
+    maxWaitMs?: number;
+    shouldStopOrPause: () => 'none' | 'pause' | 'stop';
+  },
+  deps: Pick<AutonomousEngineDeps, 'sleep' | 'fetchScreenshot' | 'computeDiff' | 'pollIntervalMs'>
+): Promise<{ settled: boolean; sawChange: boolean; waitedMs: number; interrupted: boolean; lastFrame: string | null }> {
+  const maxWaitMs = Math.max(1200, Math.min(25000, Number(options.maxWaitMs || 12000)));
+  const expectChange = options.expectChange !== false;
+  const pollMs = Math.max(10, deps.pollIntervalMs || 420);
+
+  let elapsed = 0;
+  let sawChange = !expectChange;
+  let calmStreak = 0;
+  let prevFrame = baselineFrame;
+  let lastFrame = baselineFrame;
+
+  while (elapsed < maxWaitMs) {
+    const sig = options.shouldStopOrPause();
+    if (sig === 'pause' || sig === 'stop') {
+      return { settled: false, sawChange, waitedMs: elapsed, interrupted: true, lastFrame };
+    }
+
+    await deps.sleep(pollMs);
+    elapsed += pollMs;
+
+    const current = await deps.fetchScreenshot(false, 2500);
+    if (!current) continue;
+    lastFrame = current;
+
+    if (!sawChange && baselineFrame) {
+      const fromStart = await deps.computeDiff(baselineFrame, current);
+      if (fromStart.changePercent >= 0.55 || fromStart.changed) {
+        sawChange = true;
+        calmStreak = 0;
+        prevFrame = current;
+        continue;
+      }
+    }
+
+    if (sawChange && prevFrame) {
+      const stepDiff = await deps.computeDiff(prevFrame, current);
+      if (stepDiff.changePercent < 0.25) {
+        calmStreak++;
+        if (calmStreak >= 2) {
+          return { settled: true, sawChange, waitedMs: elapsed, interrupted: false, lastFrame };
+        }
+      } else {
+        calmStreak = 0;
+      }
+    }
+
+    prevFrame = current;
+  }
+
+  return { settled: false, sawChange, waitedMs: elapsed, interrupted: false, lastFrame };
+}
+
+/**
+ * 2-Stage Micro-Zoom Grounding:
+ * Captures a lossless 4x zoomed crop around coarse (x, y), overlays a local 0..1000 grid,
+ * queries /api/micro-zoom-locate, and maps back to pinpoint global screen coordinates (±2px).
+ */
+async function resolveMicroZoomCoords(
+  coarseX: number,
+  coarseY: number,
+  targetDescription: string,
+  deps: AutonomousEngineDeps
+): Promise<{ x: number; y: number; zoomed: boolean; confidence: number }> {
+  const cropRes = await deps.postBridgeAction(
+    '/screen/crop',
+    { x: coarseX, y: coarseY, radius: 120 },
+    4500
+  );
+  if (!cropRes.ok || typeof cropRes.dataUrl !== 'string' || !cropRes.bounds) {
+    return { x: coarseX, y: coarseY, zoomed: false, confidence: 0.5 };
+  }
+  const bounds = cropRes.bounds as CropBoundsNorm;
+  const griddedCrop = await deps.renderMicroZoomGrid(cropRes.dataUrl);
+  const located = await deps.requestMicroZoomLocate({
+    imageBase64: griddedCrop,
+    mimeType: 'image/jpeg',
+    targetDescription,
+    bounds,
+  });
+  if (located && located.found && located.confidence >= 0.5) {
+    // Sanity check: located point must lie inside the crop bounds
+    const clampedX = Math.max(Math.floor(bounds.xmin), Math.min(Math.ceil(bounds.xmax), located.x));
+    const clampedY = Math.max(Math.floor(bounds.ymin), Math.min(Math.ceil(bounds.ymax), located.y));
+    return { x: clampedX, y: clampedY, zoomed: true, confidence: located.confidence };
+  }
+  // Fallback safely to coarse point mapped through bounds center if needed
+  const fallback = mapCropLocalToGlobal(bounds, 500, 500);
+  return {
+    x: Number.isFinite(coarseX) ? coarseX : fallback.x,
+    y: Number.isFinite(coarseY) ? coarseY : fallback.y,
+    zoomed: false,
+    confidence: located?.confidence || 0.4,
+  };
+}
+
+interface ActionExecutionResult {
+  ok: boolean;
+  detail: string;
+  usedUnicode?: boolean;
+  readBackText?: string;
+  settledInfo?: { settled: boolean; sawChange: boolean; waitedMs: number; interrupted: boolean };
 }
 
 async function executeSingleAgentAction(
   action: AgentActionItem,
   speedMode: RdpSpeed,
-  callbacks: AutonomousRunCallbacks
-): Promise<{ ok: boolean; detail: string; usedUnicode?: boolean }> {
+  baselineFrame: string | null,
+  callbacks: AutonomousRunCallbacks,
+  deps: AutonomousEngineDeps
+): Promise<ActionExecutionResult> {
   const timings = getSpeedTimings(speedMode);
   const label = action.label || action.type;
 
   if (action.type === 'wait') {
-    const ms = Math.max(250, Math.min(4000, Number(action.waitMs || 1000)));
-    await sleep(ms);
+    const ms = Math.max(250, Math.min(5000, Number(action.waitMs || 1000)));
+    await deps.sleep(ms);
     return { ok: true, detail: `Attesa ${ms}ms (${label})` };
   }
 
+  if (action.type === 'wait_until_settled') {
+    const watchRes = await waitUntilScreenSettled(
+      baselineFrame,
+      {
+        expectChange: action.expectChange !== false,
+        maxWaitMs: action.maxWaitMs || action.waitMs || 12000,
+        shouldStopOrPause: callbacks.shouldStopOrPause,
+      },
+      deps
+    );
+    if (watchRes.lastFrame) {
+      callbacks.onFrame?.(watchRes.lastFrame);
+    }
+    return {
+      ok: !watchRes.interrupted,
+      detail: watchRes.settled
+        ? `Caricamento terminato e schermata stabile dopo ${watchRes.waitedMs}ms (${label})`
+        : watchRes.interrupted
+        ? `Attesa interrotta dall'utente (${watchRes.waitedMs}ms)`
+        : `Attesa completata (${watchRes.waitedMs}ms, cambio=${watchRes.sawChange ? 'SÌ' : 'NO'}) — riprendo analisi`,
+      settledInfo: {
+        settled: watchRes.settled,
+        sawChange: watchRes.sawChange,
+        waitedMs: watchRes.waitedMs,
+        interrupted: watchRes.interrupted,
+      },
+    };
+  }
+
+  if (action.type === 'read_selection') {
+    const hasCoords = typeof action.x === 'number' && typeof action.y === 'number';
+    if (hasCoords) {
+      callbacks.onTargetLocated?.({ x: action.x!, y: action.y!, label: `Read-Back: ${label}`, ok: true });
+    }
+    const res = await deps.postBridgeAction(
+      '/action/read-selection',
+      {
+        ...(hasCoords ? { x: action.x, y: action.y } : {}),
+        doubleClick: Boolean(action.doubleClick),
+        speed: speedMode,
+      },
+      5500
+    );
+    if (res.ok) {
+      const txt = String(res.text ?? '');
+      return {
+        ok: true,
+        detail: `Read-Back "${label}": "${txt.slice(0, 65)}"`,
+        readBackText: txt,
+      };
+    }
+    return {
+      ok: false,
+      detail: `Read-Back non riuscito (${res.error || 'aggiorna App Windows alla v2.8.0'})`,
+    };
+  }
+
+  if (action.type === 'drag') {
+    const fromX = Number(action.fromX ?? action.x ?? 0);
+    const fromY = Number(action.fromY ?? action.y ?? 0);
+    const toX = Number(action.toX ?? 0);
+    const toY = Number(action.toY ?? 0);
+    callbacks.onTargetLocated?.({ x: toX, y: toY, label: `Drag -> ${label}`, ok: true });
+    const dRes = await deps.postBridgeAction(
+      '/action/drag',
+      {
+        fromX,
+        fromY,
+        toX,
+        toY,
+        duration: Number(action.duration || (speedMode === 'safe' ? 0.45 : 0.28)),
+        button: action.button || 'left',
+        speed: speedMode,
+      },
+      7000
+    );
+    return {
+      ok: dRes.ok,
+      detail: dRes.ok
+        ? `Trascinato (${fromX},${fromY}) -> (${toX},${toY}) — ${label}`
+        : `Errore drag: ${dRes.error || ''}`,
+    };
+  }
+
   if (action.type === 'manage_window') {
-    const res = await postBridgeAction('/windows/manage', {
+    const res = await deps.postBridgeAction('/windows/manage', {
       action: action.windowAction || 'focus',
       target: action.target || '',
       closeAll: Boolean(action.closeAll),
       includeMinimized: true,
     });
     if (res.ok) {
-      await sleep(speedMode === 'safe' ? 260 : 140);
+      await deps.sleep(speedMode === 'safe' ? 260 : 140);
       return { ok: true, detail: `Finestra ${action.windowAction || 'focus'} "${action.target || ''}"` };
     }
     return { ok: false, detail: `Finestra "${action.target || ''}" non trovata: ${res.error || 'errore'}` };
@@ -198,37 +555,75 @@ async function executeSingleAgentAction(
 
   if (action.type === 'open_app') {
     const appName = String(action.target || '').trim();
-    const res = await postBridgeAction('/apps/open', { appName });
+    const res = await deps.postBridgeAction('/apps/open', { appName });
     if (res.ok) {
-      await sleep(speedMode === 'safe' ? 500 : 320);
+      await deps.sleep(speedMode === 'safe' ? 500 : 320);
       return { ok: true, detail: `Aperto "${appName}"` };
     }
     return { ok: false, detail: `Impossibile aprire "${appName}": ${res.error || ''}` };
   }
 
-  if (action.type === 'excel_set_cell') {
-    const hasCoords = typeof action.x === 'number' && typeof action.y === 'number';
+  if (action.type === 'zoom_click') {
+    const coarseX = Number(action.x ?? 500);
+    const coarseY = Number(action.y ?? 500);
+    const refined = await resolveMicroZoomCoords(coarseX, coarseY, label, deps);
+    callbacks.onTargetLocated?.({
+      x: refined.x,
+      y: refined.y,
+      label: refined.zoomed ? `Zoom 4x: ${label}` : label,
+      ok: true,
+    });
+    const cRes = await deps.postBridgeAction('/action/click', {
+      x: refined.x,
+      y: refined.y,
+      doubleClick: Boolean(action.doubleClick),
+      rightClick: Boolean(action.rightClick),
+      speed: speedMode,
+    });
+    return {
+      ok: cRes.ok,
+      detail: cRes.ok
+        ? `${refined.zoomed ? 'Micro-Zoom 4x ' : ''}Click (${refined.x},${refined.y}) — ${label}`
+        : `Errore Micro-Zoom click: ${cRes.error || ''}`,
+    };
+  }
+
+  if (action.type === 'zoom_set_cell' || action.type === 'excel_set_cell') {
+    let targetX = action.x;
+    let targetY = action.y;
+    let zoomedUsed = false;
+
+    if (action.type === 'zoom_set_cell' && typeof targetX === 'number' && typeof targetY === 'number') {
+      const refined = await resolveMicroZoomCoords(targetX, targetY, label, deps);
+      targetX = refined.x;
+      targetY = refined.y;
+      zoomedUsed = refined.zoomed;
+    }
+
+    const hasCoords = typeof targetX === 'number' && typeof targetY === 'number';
     if (hasCoords) {
       callbacks.onTargetLocated?.({
-        x: action.x!,
-        y: action.y!,
-        label: action.cellRef ? `${action.cellRef}: ${action.text ?? ''}` : label,
+        x: targetX!,
+        y: targetY!,
+        label: action.cellRef
+          ? `${action.cellRef}: ${action.text ?? ''}`
+          : `${zoomedUsed ? 'Zoom 4x ' : ''}${label}`,
         ok: true,
       });
     }
     const payload = {
       text: String(action.text ?? ''),
-      ...(hasCoords ? { x: action.x, y: action.y } : {}),
+      ...(hasCoords ? { x: targetX, y: targetY } : {}),
       cellRef: action.cellRef || '',
       confirmKey: action.confirmKey || 'enter',
       speed: speedMode,
       useUnicode: Boolean(action.useUnicode),
     };
-    const res = await postBridgeAction('/action/excel-cell', payload, 7000);
+    const res = await deps.postBridgeAction('/action/excel-cell', payload, 7000);
     if (res.ok) {
       return {
         ok: true,
-        detail: `Excel ${action.cellRef || `(${action.x},${action.y})`} = "${String(action.text ?? '').slice(0, 38)}"`,
+        detail: `${zoomedUsed ? 'Zoom 4x ' : ''}Cella ${action.cellRef || `(${targetX},${targetY})`} = "${String(action.text ?? '').slice(0, 38)}"`,
         usedUnicode: Boolean(res.usedUnicode),
       };
     }
@@ -236,14 +631,14 @@ async function executeSingleAgentAction(
     // Fallback for older .exe builds without /action/excel-cell (pre-v2.5.8)
     if (res.status === 404) {
       if (hasCoords) {
-        await postBridgeAction('/action/click', { x: action.x, y: action.y, speed: speedMode });
-        await sleep(timings.clickSettleMs);
+        await deps.postBridgeAction('/action/click', { x: targetX, y: targetY, speed: speedMode });
+        await deps.sleep(timings.clickSettleMs);
       }
-      await postBridgeAction('/action/keys', { keys: ['delete'], repeat: 1, speed: speedMode });
-      await sleep(60);
-      await postBridgeAction('/action/keys', { keys: ['f2'], repeat: 1, speed: speedMode });
-      await sleep(60);
-      const tRes = await postBridgeAction('/action/type', {
+      await deps.postBridgeAction('/action/keys', { keys: ['delete'], repeat: 1, speed: speedMode });
+      await deps.sleep(60);
+      await deps.postBridgeAction('/action/keys', { keys: ['f2'], repeat: 1, speed: speedMode });
+      await deps.sleep(60);
+      const tRes = await deps.postBridgeAction('/action/type', {
         text: String(action.text ?? ''),
         replaceExisting: false,
         pressTabAfter: action.confirmKey === 'tab',
@@ -254,24 +649,24 @@ async function executeSingleAgentAction(
       return {
         ok: tRes.ok,
         detail: tRes.ok
-          ? `Excel fallback (${action.x},${action.y}) = "${String(action.text ?? '').slice(0, 38)}"`
-          : `Errore Excel fallback: ${tRes.error || ''}`,
+          ? `Cella fallback (${targetX},${targetY}) = "${String(action.text ?? '').slice(0, 38)}"`
+          : `Errore cella fallback: ${tRes.error || ''}`,
       };
     }
 
-    return { ok: false, detail: `Errore cella Excel: ${res.error || ''}` };
+    return { ok: false, detail: `Errore cella: ${res.error || ''}` };
   }
 
   if (action.type === 'click_and_type') {
     const x = Number(action.x ?? 0);
     const y = Number(action.y ?? 0);
     callbacks.onTargetLocated?.({ x, y, label, ok: true });
-    const cRes = await postBridgeAction('/action/click', { x, y, speed: speedMode });
+    const cRes = await deps.postBridgeAction('/action/click', { x, y, speed: speedMode });
     if (!cRes.ok) {
       return { ok: false, detail: `Errore click (${x},${y}): ${cRes.error || ''}` };
     }
-    await sleep(timings.clickSettleMs);
-    const tRes = await postBridgeAction('/action/type', {
+    await deps.sleep(timings.clickSettleMs);
+    const tRes = await deps.postBridgeAction('/action/type', {
       text: String(action.text ?? ''),
       replaceExisting: action.replaceExisting !== false,
       pressTabAfter: Boolean(action.pressTabAfter && !action.pressEnter),
@@ -293,7 +688,7 @@ async function executeSingleAgentAction(
     const x = Number(action.x ?? 0);
     const y = Number(action.y ?? 0);
     callbacks.onTargetLocated?.({ x, y, label, ok: true });
-    const cRes = await postBridgeAction('/action/click', {
+    const cRes = await deps.postBridgeAction('/action/click', {
       x,
       y,
       doubleClick: Boolean(action.doubleClick),
@@ -307,7 +702,7 @@ async function executeSingleAgentAction(
   }
 
   if (action.type === 'type_text') {
-    const tRes = await postBridgeAction('/action/type', {
+    const tRes = await deps.postBridgeAction('/action/type', {
       text: String(action.text ?? ''),
       replaceExisting: action.replaceExisting !== false,
       pressTabAfter: Boolean(action.pressTabAfter && !action.pressEnter),
@@ -327,7 +722,7 @@ async function executeSingleAgentAction(
   if (action.type === 'press_keys') {
     const keys = Array.isArray(action.keys) ? action.keys.map((k) => String(k)) : [];
     const repeat = Math.max(1, Math.min(15, Number(action.repeat || 1)));
-    const kRes = await postBridgeAction('/action/keys', { keys, repeat, speed: speedMode });
+    const kRes = await deps.postBridgeAction('/action/keys', { keys, repeat, speed: speedMode });
     return {
       ok: kRes.ok,
       detail: kRes.ok
@@ -339,7 +734,7 @@ async function executeSingleAgentAction(
   if (action.type === 'scroll') {
     const dir = action.direction === 'up' ? 'up' : 'down';
     const amt = Math.max(1, Math.min(12, Number(action.amount || 5)));
-    const sRes = await postBridgeAction('/action/scroll', {
+    const sRes = await deps.postBridgeAction('/action/scroll', {
       direction: dir,
       amount: amt,
       ...(typeof action.x === 'number' ? { x: action.x } : {}),
@@ -357,10 +752,18 @@ async function executeSingleAgentAction(
 export async function runAutonomousDesktopLoop(
   initialCheckpoint: AutonomousTaskCheckpoint,
   callbacks: AutonomousRunCallbacks,
-  userNote = ''
+  userNote = '',
+  customDeps?: Partial<AutonomousEngineDeps>
 ): Promise<AutonomousRunResult> {
+  const deps: AutonomousEngineDeps = { ...createDefaultDeps(), ...(customDeps || {}) };
+
   const cp: AutonomousTaskCheckpoint = {
     ...initialCheckpoint,
+    queueState: Array.isArray(initialCheckpoint.queueState) ? [...initialCheckpoint.queueState] : [],
+    stuckCount: Number(initialCheckpoint.stuckCount || 0),
+    episodicMemory: Array.isArray(initialCheckpoint.episodicMemory) ? [...initialCheckpoint.episodicMemory] : [],
+    lastReadBack: String(initialCheckpoint.lastReadBack || ''),
+    activeSkills: Array.isArray(initialCheckpoint.activeSkills) ? [...initialCheckpoint.activeSkills] : [],
     status: 'running',
     pauseReason: '',
     updatedAt: new Date().toISOString(),
@@ -369,20 +772,25 @@ export async function runAutonomousDesktopLoop(
   let pendingUserNote = userNote.trim();
   let stepsInThisBurst = 0;
   let consecutiveFailures = 0;
-  let consecutiveNoChange = 0;
+  let consecutiveNoChange = Number(cp.stuckCount || 0);
 
   const commit = (patch?: Partial<AutonomousTaskCheckpoint>) => {
     if (patch) Object.assign(cp, patch);
+    cp.stuckCount = consecutiveNoChange;
     cp.updatedAt = new Date().toISOString();
-    saveAutonomousCheckpoint(cp);
+    deps.saveCheckpoint(cp);
     callbacks.onCheckpointUpdate({ ...cp });
   };
 
   commit({ status: 'running', progressSummary: cp.progressSummary || 'Analisi schermo Full HD...' });
+  callbacks.onActionLog({
+    ok: true,
+    toolName: 'run_autonomous_task',
+    label: `Motore Autonomo Enterprise avviato (${cp.speedMode}): ${cp.goal.slice(0, 75)}`,
+  });
 
-  // Abbassa Ponte e-Bridge dietro Excel / Remote Desktop (senza ridurre a icona WebView2!)
-  // così i click e la digitazione colpiscono SEMPRE le finestre di lavoro reali!
-  await postBridgeAction('/windows/lower-self', {}, 1500).catch(() => {});
+  // Lower Ponte e-Bridge behind target windows (without minimizing WebView2)
+  await deps.postBridgeAction('/windows/lower-self', {}, 1500).catch(() => {});
 
   const timings = getSpeedTimings(cp.speedMode);
 
@@ -405,10 +813,11 @@ export async function runAutonomousDesktopLoop(
       };
     }
 
-    // 2. Capture Full HD screenshot + real Windows window list in parallel
-    const [hdImg, winRes] = await Promise.all([
-      fetchDesktopScreenshot(true, 4500, { maxSide: timings.maxSide, quality: timings.quality }),
-      getBridgeJson('/windows', 1800),
+    // 2. Capture Full HD screenshot + real Windows window list + Win32 foreground controls in parallel
+    const [hdImg, winRes, ctrlRes] = await Promise.all([
+      deps.fetchScreenshot(true, 4500, { maxSide: timings.maxSide, quality: timings.quality }),
+      deps.getBridgeJson('/windows', 1800),
+      deps.getBridgeJson('/windows/controls', 1200).catch(() => ({ ok: false, controls: [] })),
     ]);
 
     if (!hdImg) {
@@ -424,12 +833,12 @@ export async function runAutonomousDesktopLoop(
           checkpoint: { ...cp },
         };
       }
-      await sleep(500);
+      await deps.sleep(500);
       continue;
     }
 
     callbacks.onFrame?.(hdImg);
-    const griddedImg = await renderCoordinateGridOnImage(hdImg);
+    const griddedImg = await deps.renderGrid(hdImg);
 
     const openWindows = Array.isArray(winRes.windows)
       ? (winRes.windows as Array<{
@@ -454,70 +863,61 @@ export async function runAutonomousDesktopLoop(
 
     const foregroundWindow =
       winRes.foreground && typeof winRes.foreground === 'object'
-        ? (winRes.foreground as { title?: string; processName?: string; isExcel?: boolean })
+        ? (winRes.foreground as {
+            title?: string;
+            processName?: string;
+            isExcel?: boolean;
+            isDesktopExcel?: boolean;
+            isBrowser?: boolean;
+          })
         : undefined;
 
-    // 3. Query Dual-Brain HD Step Planner (/api/agent-step)
+    const foregroundControls: ForegroundControlBox[] = Array.isArray(ctrlRes.controls)
+      ? (ctrlRes.controls as ForegroundControlBox[]).slice(0, 40)
+      : [];
+
+    // 3. Query Enterprise HD Step Planner (/api/agent-step)
     const nextStepNum = cp.stepCount + 1;
-    let plan: AgentStepApiResponse | null = null;
-    try {
-      const controller = new AbortController();
-      const timeoutMs = cp.speedMode === 'safe' ? 55000 : cp.speedMode === 'normal' ? 40000 : 28000;
-      const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        const resp = await fetch(resolveApiUrl('/api/agent-step'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            imageBase64: griddedImg,
-            mimeType: 'image/jpeg',
-            goal: cp.goal,
-            details: cp.details,
-            stepNumber: nextStepNum,
-            maxSteps: cp.maxSteps,
-            speedMode: cp.speedMode,
-            controlMode: cp.controlMode,
-            requireSaveConfirm: cp.requireSaveConfirm,
-            scratchpad: cp.scratchpad,
-            openWindows,
-            foregroundWindow,
-            recentHistory: cp.recentHistory.slice(-10),
-            lastStepFeedback: cp.lastStepFeedback,
-            userNote: pendingUserNote,
-          }),
-          signal: controller.signal,
-        });
-        if (resp.ok) {
-          plan = (await resp.json()) as AgentStepApiResponse;
-        } else {
-          const rawBody = await resp.text().catch(() => '');
-          let errMsg = `HTTP ${resp.status}`;
-          try {
-            const errJson = JSON.parse(rawBody) as { error?: string };
-            if (errJson?.error) errMsg = `${resp.status}: ${errJson.error}`;
-          } catch {
-            if (rawBody.trim()) errMsg = `${resp.status}: ${rawBody.trim().slice(0, 140)}`;
-          }
-          cp.lastStepFeedback = `Errore server pianificatore (${errMsg})`;
-          callbacks.onActionLog({
-            ok: false,
-            toolName: 'agent_step',
-            label: `Tentativo ${consecutiveFailures + 1}/3 — ${cp.lastStepFeedback}`,
-          });
-        }
-      } finally {
-        window.clearTimeout(timer);
-      }
-    } catch (err: unknown) {
-      cp.lastStepFeedback = `Timeout/rete pianificatore: ${err instanceof Error ? err.message : 'errore di rete'}`;
+    const timeoutMs =
+      consecutiveNoChange >= 2 || cp.speedMode === 'safe'
+        ? 55000
+        : cp.speedMode === 'normal'
+        ? 40000
+        : 28000;
+
+    const stepResp = await deps.requestAgentStep(
+      {
+        imageBase64: griddedImg,
+        mimeType: 'image/jpeg',
+        goal: cp.goal,
+        details: cp.details,
+        stepNumber: nextStepNum,
+        maxSteps: cp.maxSteps,
+        speedMode: cp.speedMode,
+        controlMode: cp.controlMode,
+        requireSaveConfirm: cp.requireSaveConfirm,
+        scratchpad: cp.scratchpad,
+        openWindows,
+        foregroundWindow,
+        foregroundControls,
+        queueState: cp.queueState || [],
+        stuckCount: consecutiveNoChange,
+        episodicMemory: cp.episodicMemory || [],
+        lastReadBack: cp.lastReadBack || '',
+        recentHistory: cp.recentHistory.slice(-10),
+        lastStepFeedback: cp.lastStepFeedback,
+        userNote: pendingUserNote,
+      },
+      timeoutMs
+    );
+
+    if (!stepResp.ok || !stepResp.data) {
+      cp.lastStepFeedback = stepResp.error || 'Errore di connessione al server AI.';
       callbacks.onActionLog({
         ok: false,
         toolName: 'agent_step',
         label: `Tentativo ${consecutiveFailures + 1}/3 — ${cp.lastStepFeedback}`,
       });
-    }
-
-    if (!plan) {
       consecutiveFailures++;
       if (consecutiveFailures >= 3) {
         const reasonText = cp.lastStepFeedback || 'Errore di connessione al server AI.';
@@ -527,24 +927,49 @@ export async function runAutonomousDesktopLoop(
           status: 'paused',
           stepsExecuted: stepsInThisBurst,
           summary: reasonText,
-          userMessage: `Mi sono fermato perché il server AI ha risposto con un errore (${reasonText.slice(0, 110)}). Riprova tra un attimo o verifica che l'app sia pubblicata e aggiornata.`,
+          userMessage: `Mi sono fermato perché il server AI ha risposto con un errore (${reasonText.slice(0, 110)}). Riprova tra un attimo.`,
           checkpoint: { ...cp },
         };
       }
-      await sleep(750);
+      await deps.sleep(750);
       continue;
     }
 
+    const plan = stepResp.data;
     consecutiveFailures = 0;
     pendingUserNote = '';
 
-    // Always persist updated scratchpad & progress immediately
+    // Persist updated scratchpad, queueState, activeSkills & progress immediately
     cp.stepCount = nextStepNum;
     stepsInThisBurst++;
     if (plan.scratchpad) cp.scratchpad = plan.scratchpad;
     if (plan.progressSummary) cp.progressSummary = plan.progressSummary;
+    if (Array.isArray(plan.queueState) && plan.queueState.length > 0) {
+      cp.queueState = plan.queueState;
+    }
+    if (Array.isArray(plan.activeSkills) && plan.activeSkills.length > 0) {
+      cp.activeSkills = plan.activeSkills;
+    }
 
-    // 4. Handle terminal or pause statuses returned by the Brain
+    // 4. Client-side Anti-Premature-Done Guard for Multi-File Autonomous Queue
+    const pendingInQueue = (cp.queueState || []).filter(
+      (q) => q.status === 'pending' || q.status === 'active'
+    );
+    if (plan.status === 'done' && pendingInQueue.length > 0) {
+      const nextItem = pendingInQueue[0];
+      cp.lastStepFeedback = `CODA MULTI-FILE NON TERMINATA: resta ancora "${nextItem.name}" (${pendingInQueue.length} file rimanenti). Apri subito "${nextItem.name}" e continua autonomamente!`;
+      commit({
+        progressSummary: `File completato — passo automaticamente a "${nextItem.name}"`,
+      });
+      callbacks.onActionLog({
+        ok: true,
+        toolName: 'queue_orchestrator',
+        label: `Avvio automatico file successivo in coda: ${nextItem.name}`,
+      });
+      continue;
+    }
+
+    // 5. Handle terminal or pause statuses returned by the Brain
     if (plan.status === 'done') {
       const msg = plan.userMessage || 'Fatto! Tutto verificato e completato al 100%.';
       commit({ status: 'completed', pauseReason: '', progressSummary: plan.progressSummary || msg });
@@ -588,15 +1013,32 @@ export async function runAutonomousDesktopLoop(
     }
 
     if (plan.status === 'wait_and_retry' && (!plan.actions || plan.actions.length === 0)) {
-      commit({ progressSummary: plan.progressSummary || 'Attendo caricamento schermo...' });
-      await sleep(1100);
+      commit({ progressSummary: plan.progressSummary || 'Attendo caricamento schermo e riparto da solo...' });
+      const settleRes = await waitUntilScreenSettled(
+        hdImg,
+        { expectChange: false, maxWaitMs: 8000, shouldStopOrPause: callbacks.shouldStopOrPause },
+        deps
+      );
+      if (settleRes.interrupted) {
+        commit({ status: 'paused', pauseReason: 'In pausa durante attesa caricamento.' });
+        return {
+          ok: true,
+          status: 'paused',
+          stepsExecuted: stepsInThisBurst,
+          summary: cp.progressSummary,
+          userMessage: 'Ok, messo in pausa mentre attendevo il caricamento.',
+          checkpoint: { ...cp },
+        };
+      }
+      cp.lastStepFeedback = `Attesa intelligente completata (${settleRes.waitedMs}ms, stabile=${settleRes.settled ? 'SÌ' : 'NO'}) — schermata pronta.`;
+      commit();
       continue;
     }
 
-    // 5. Execute planned atomic action(s) on Windows
+    // 6. Execute planned atomic action(s) on Windows
     const actions = Array.isArray(plan.actions) ? plan.actions : [];
     if (actions.length === 0) {
-      await sleep(350);
+      await deps.sleep(350);
       continue;
     }
 
@@ -605,6 +1047,8 @@ export async function runAutonomousDesktopLoop(
     const stepDetails: string[] = [];
     let allOk = true;
     let lastTypingAction: AgentActionItem | null = null;
+    let latestReadBack = '';
+    let hadWaitOrReadOnly = true;
 
     for (let i = 0; i < actions.length; i++) {
       const midSignal = callbacks.shouldStopOrPause();
@@ -627,11 +1071,23 @@ export async function runAutonomousDesktopLoop(
       }
 
       const act = actions[i];
-      if (act.type === 'excel_set_cell' || act.type === 'click_and_type' || act.type === 'type_text') {
+      if (act.type !== 'wait' && act.type !== 'wait_until_settled' && act.type !== 'read_selection') {
+        hadWaitOrReadOnly = false;
+      }
+      if (
+        act.type === 'excel_set_cell' ||
+        act.type === 'zoom_set_cell' ||
+        act.type === 'click_and_type' ||
+        act.type === 'type_text'
+      ) {
         lastTypingAction = act;
       }
-      const res = await executeSingleAgentAction(act, cp.speedMode, callbacks);
+
+      const res = await executeSingleAgentAction(act, cp.speedMode, hdImg, callbacks, deps);
       if (!res.ok) allOk = false;
+      if (typeof res.readBackText === 'string') {
+        latestReadBack = res.readBackText;
+      }
       stepDetails.push(`${res.ok ? 'OK' : 'ERR'}: ${res.detail}`);
       callbacks.onActionLog({
         ok: res.ok,
@@ -639,34 +1095,51 @@ export async function runAutonomousDesktopLoop(
         label: `[Step ${cp.stepCount}] ${res.detail}`,
       });
 
+      if (res.settledInfo?.interrupted) {
+        commit({ status: 'paused', pauseReason: 'In pausa durante attesa schermata.' });
+        return {
+          ok: true,
+          status: 'paused',
+          stepsExecuted: stepsInThisBurst,
+          summary: cp.progressSummary,
+          userMessage: 'Ok, messo in pausa. Dimmi "continua" per riprendere!',
+          checkpoint: { ...cp },
+        };
+      }
+
       if (i < actions.length - 1) {
-        await sleep(timings.betweenActionsMs);
+        await deps.sleep(timings.betweenActionsMs);
       }
     }
 
-    // 6. Post-step visual diff verification + Auto-Unicode retry if clipboard paste failed in RDP!
-    await sleep(timings.postStepWaitMs);
-    let afterImg = await fetchDesktopScreenshot(false, 2500);
-    let diff = await computeScreenDiffPercent(hdImg, afterImg);
+    if (latestReadBack !== '') {
+      cp.lastReadBack = latestReadBack;
+    }
+
+    // 7. Post-step visual diff verification + Auto-Unicode retry if clipboard paste failed in RDP!
+    await deps.sleep(timings.postStepWaitMs);
+    let afterImg = await deps.fetchScreenshot(false, 2500);
+    let diff = await deps.computeDiff(hdImg, afterImg);
 
     if (
       !diff.changed &&
       actions.length === 1 &&
       lastTypingAction &&
       !lastTypingAction.useUnicode &&
-      (lastTypingAction.type === 'excel_set_cell' || lastTypingAction.type === 'click_and_type')
+      (lastTypingAction.type === 'excel_set_cell' ||
+        lastTypingAction.type === 'zoom_set_cell' ||
+        lastTypingAction.type === 'click_and_type')
     ) {
-      // Automatic hardware Unicode SendInput fallback (solves RDP clipboard-disabled scenarios automatically!)
       const retryAct: AgentActionItem = { ...lastTypingAction, useUnicode: true };
-      const retryRes = await executeSingleAgentAction(retryAct, cp.speedMode, callbacks);
+      const retryRes = await executeSingleAgentAction(retryAct, cp.speedMode, hdImg, callbacks, deps);
       callbacks.onActionLog({
         ok: retryRes.ok,
         toolName: `${retryAct.type}_unicode`,
         label: `[Retry Unicode RDP] ${retryRes.detail}`,
       });
-      await sleep(timings.postStepWaitMs);
-      afterImg = await fetchDesktopScreenshot(false, 2500);
-      diff = await computeScreenDiffPercent(hdImg, afterImg);
+      await deps.sleep(timings.postStepWaitMs);
+      afterImg = await deps.fetchScreenshot(false, 2500);
+      diff = await deps.computeDiff(hdImg, afterImg);
       stepDetails.push(`AUTO-RETRY UNICODE: ${retryRes.ok ? 'OK' : 'ERR'} (Δ${diff.changePercent}%)`);
     }
 
@@ -674,15 +1147,17 @@ export async function runAutonomousDesktopLoop(
       callbacks.onFrame?.(afterImg);
     }
 
-    if (!diff.changed && actions.every((a) => a.type !== 'wait')) {
+    if (!diff.changed && !hadWaitOrReadOnly) {
       consecutiveNoChange++;
+      const lesson = `Step ${cp.stepCount} (${actions.map((a) => `${a.type}:${a.label}`).join(', ')}) ha prodotto Δ0% senza effetto — cambia strategia (zoom_click / manage_window / useUnicode / wait_until_settled)!`;
+      cp.episodicMemory = [...(cp.episodicMemory || []).slice(-7), lesson];
     } else {
       consecutiveNoChange = 0;
     }
 
     const feedbackLine = `Step ${cp.stepCount}: ${stepDetails.join(' | ')} (Schermo cambiato: ${diff.changed ? 'SÌ' : 'NO'}, Δ${diff.changePercent}%)${
       consecutiveNoChange >= 2
-        ? ' — ATTENZIONE: 2 step consecutivi senza cambio visivo! Verifica focus finestra, coordinate griglia o usa useUnicode=true / cellRef!'
+        ? ' — REFLEXION ATTIVA: 2+ step senza cambio visivo! Cambia subito strategia (zoom_click, read_selection, manage_window focus o useUnicode=true)!'
         : ''
     }`;
 
@@ -704,8 +1179,8 @@ export async function runAutonomousDesktopLoop(
     }
   }
 
-  // Reached maxSteps chunk limit cleanly (huge file / many invoices): save full checkpoint for seamless continuation!
-  const chunkMsg = `Ho completato ${stepsInThisBurst} passaggi e salvato il punto esatto. Dimmi "continua" per proseguire col resto del file!`;
+  // Reached maxSteps chunk limit cleanly (huge file / many files): save full checkpoint for seamless continuation!
+  const chunkMsg = `Ho completato ${stepsInThisBurst} passaggi e salvato il punto esatto. Dimmi "continua" per proseguire col resto della coda!`;
   commit({
     status: 'paused',
     maxSteps: cp.stepCount + 45,
