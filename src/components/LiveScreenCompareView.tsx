@@ -196,6 +196,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   const [autonomousCp, setAutonomousCp] = useState<AutonomousTaskCheckpoint | null>(() =>
     loadSavedAutonomousCheckpoint()
   );
+  const [quickCommand, setQuickCommand] = useState('');
   const autonomousCpRef = useRef<AutonomousTaskCheckpoint | null>(autonomousCp);
   autonomousCpRef.current = autonomousCp;
   const autonomousSignalRef = useRef<'none' | 'pause' | 'stop'>('none');
@@ -551,6 +552,38 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
     setAutonomousCp(null);
     saveAutonomousCheckpoint(null);
   }, []);
+
+  const handleRunQuickAutonomous = useCallback(
+    async (e?: React.FormEvent) => {
+      if (e) e.preventDefault();
+      const text = quickCommand.trim();
+      if (!text || !bridgeStatus.connected || autonomousRunningRef.current) return;
+      const currentSettings = settingsRef.current;
+      const newCp: AutonomousTaskCheckpoint = {
+        taskId: `task_${Date.now()}`,
+        goal: text,
+        details: 'Avviato da Comando Autonomo Rapido HD.',
+        speedMode: currentSettings.rdpSpeed,
+        controlMode: currentSettings.controlMode,
+        requireSaveConfirm: currentSettings.requireSaveConfirm,
+        stepCount: 0,
+        maxSteps: 60,
+        scratchpad: '',
+        recentHistory: [],
+        lastStepFeedback: '',
+        progressSummary: `Avvio (${SPEED_MODE_LABEL_MAP[currentSettings.rdpSpeed]}): ${text.slice(0, 70)}`,
+        status: 'running',
+        pauseReason: '',
+        updatedAt: new Date().toISOString(),
+      };
+      setQuickCommand('');
+      const res = await launchAutonomousTask(newCp);
+      if (liveAgent.connected && res.userMessage) {
+        liveAgent.speakShortStatus(res.userMessage);
+      }
+    },
+    [bridgeStatus.connected, launchAutonomousTask, liveAgent, quickCommand]
+  );
 
   const onOverlayChangeRef = useRef(onLiveOverlayChange);
   onOverlayChangeRef.current = onLiveOverlayChange;
@@ -1373,6 +1406,31 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Compact 1-click Autonomous Command Bar (optional direct text launch alongside voice) */}
+        {bridgeStatus.connected && (
+          <form
+            onSubmit={handleRunQuickAutonomous}
+            className="border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/60 dark:bg-slate-950/35 px-4 py-2.5 flex flex-wrap sm:flex-nowrap items-center gap-2"
+          >
+            <input
+              type="text"
+              value={quickCommand}
+              onChange={(e) => setQuickCommand(e.target.value)}
+              disabled={autonomousCp?.status === 'running'}
+              placeholder="Oppure scrivi qui un compito autonomo HD (es. Copia tutti i dati giusti nel foglio Excel rendendolo identico)..."
+              className="flex-1 min-w-[220px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40 disabled:opacity-60"
+            />
+            <button
+              type="submit"
+              disabled={!quickCommand.trim() || autonomousCp?.status === 'running'}
+              className="flex items-center gap-1.5 rounded-lg bg-[#0F2942] dark:bg-sky-600 hover:bg-[#173a5e] dark:hover:bg-sky-500 disabled:opacity-45 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap transition-colors"
+            >
+              <Play className="h-3.5 w-3.5" />
+              Esegui ora
+            </button>
+          </form>
+        )}
 
         {/* Dual-Brain Autonomous Task Progress & Pause/Resume Checkpoint Bar */}
         {autonomousCp && autonomousCp.status !== 'idle' && (

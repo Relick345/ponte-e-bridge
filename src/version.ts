@@ -1,7 +1,7 @@
-export const APP_VERSION = '2.5.9';
+export const APP_VERSION = '2.6.0';
 export const APP_RELEASE_DATE = '2026-12-19';
 export const APP_RELEASE_NOTES =
-  'Risolto errore bloccante del motore autonomo AI, aggiunto auto-abbassamento automatico di Ponte e-Bridge dietro Excel/Remote Desktop prima di ogni clic (zero clic a vuoto!), playbook dedicato per Excel Online nel browser (Brave/Chrome/Edge) e Excel Desktop con digitazione Unicode pulita, e modalità Veloce fino a 10 celle in un solo passaggio con verifica finale Full HD.';
+  'Risolto definitivamente l’errore istantaneo di sistema dei comandi vocali AI in modalità Normale e Sicura (protocollo NON_BLOCKING Live), aggiunta Enciclopedia Operativa modulare di Playbook Computer & Contabilità (Excel Online/Desktop, Remote Desktop, Buffetti e-Bridge, Agenzia delle Entrate, file grandi e auto-adattamento), griglia HD potenziata ogni 25/50 unità e barra Comando Autonomo Rapido.';
 
 /**
  * Compares two semantic version strings (e.g. "2.5.0" vs "2.4.0").

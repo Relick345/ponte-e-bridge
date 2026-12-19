@@ -1545,7 +1545,12 @@ class DesktopBridgeApi:
             try:
                 prof = self._get_speed_profile(speed)
                 fg = self._get_foreground_info()
+                if fg.get("isSelf"):
+                    self.lower_self_behind()
+                    time.sleep(0.08)
+                    fg = self._get_foreground_info()
                 is_excel = bool(excel_safe and fg.get("isExcel"))
+                is_browser = bool(fg.get("isBrowser"))
                 val = str(text if text is not None else "")
 
                 if is_excel:
@@ -1554,20 +1559,22 @@ class DesktopBridgeApi:
                     if replace_existing:
                         pyautogui.press("delete")
                         time.sleep(prof["key_gap"])
-                    pyautogui.press("f2")
-                    time.sleep(prof["key_gap"])
-                    if use_unicode:
-                        self._send_unicode_text(val, char_delay=0.012 if prof["name"] == "safe" else 0.005)
-                    else:
-                        pyperclip.copy(val)
-                        time.sleep(0.02)
-                        pyautogui.hotkey("ctrl", "v")
-                    time.sleep(prof["paste_gap"])
+                    should_unicode = bool(use_unicode or is_browser)
+                    if val != "":
+                        pyautogui.press("f2")
+                        time.sleep(prof["key_gap"])
+                        if should_unicode:
+                            self._send_unicode_text(val, char_delay=0.010 if prof["name"] == "safe" else 0.004)
+                        else:
+                            pyperclip.copy(val)
+                            time.sleep(0.02)
+                            pyautogui.hotkey("ctrl", "v")
+                        time.sleep(prof["paste_gap"])
                     if press_enter:
                         pyautogui.press("enter")
                     elif press_tab_after:
                         pyautogui.press("tab")
-                    return {"ok": True, "excelSafe": True, "usedUnicode": bool(use_unicode)}
+                    return {"ok": True, "excelSafe": True, "usedUnicode": should_unicode}
 
                 if replace_existing:
                     pyautogui.hotkey("ctrl", "a")
@@ -1658,19 +1665,20 @@ class DesktopBridgeApi:
                 # Svuota SOLO questa singola cella ed entra in modifica interna (sicuro su Excel Desktop, Online, Sheets, RDP!)
                 pyautogui.press("delete")
                 time.sleep(prof["key_gap"])
-                pyautogui.press("f2")
-                time.sleep(max(0.05, prof["key_gap"]))
 
                 # Su Excel Online / Google Sheets nel browser preferisce Unicode diretto (zero popup permessi appunti!)
                 should_unicode = bool(use_unicode or is_browser)
-                if should_unicode:
-                    char_gap = 0.008 if prof["name"] == "safe" else 0.003 if prof["name"] == "fast" else 0.005
-                    self._send_unicode_text(val, char_delay=char_gap)
-                else:
-                    pyperclip.copy(val)
-                    time.sleep(0.025)
-                    pyautogui.hotkey("ctrl", "v")
-                time.sleep(prof["paste_gap"])
+                if val != "":
+                    pyautogui.press("f2")
+                    time.sleep(max(0.05, prof["key_gap"]))
+                    if should_unicode:
+                        char_gap = 0.008 if prof["name"] == "safe" else 0.003 if prof["name"] == "fast" else 0.005
+                        self._send_unicode_text(val, char_delay=char_gap)
+                    else:
+                        pyperclip.copy(val)
+                        time.sleep(0.025)
+                        pyautogui.hotkey("ctrl", "v")
+                    time.sleep(prof["paste_gap"])
 
                 if ck in ("enter", "tab", "down", "up", "left", "right"):
                     pyautogui.press(ck)

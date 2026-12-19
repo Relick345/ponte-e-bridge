@@ -118,58 +118,76 @@ export async function renderCoordinateGridOnImage(dataUrl: string): Promise<stri
     ctx.stroke();
   }
 
-  // Tiny non-intrusive top-edge & bottom-edge ticks every 25 units (especially useful for top-right X/- buttons)
-  ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
+  // Tiny non-intrusive 25-unit ticks on all 4 outer edges (X top/bottom + Y left/right) for ±3-unit precision
+  ctx.strokeStyle = 'rgba(250, 204, 21, 0.9)';
   ctx.lineWidth = 1.5;
   for (let v = 25; v < 1000; v += 25) {
     const px = Math.round((v / 1000) * w) + 0.5;
-    const tickLen = v % 100 === 0 ? 10 : v % 50 === 0 ? 7 : 4;
+    const py = Math.round((v / 1000) * h) + 0.5;
+    const tickLen = v % 100 === 0 ? 11 : v % 50 === 0 ? 8 : 4;
+    // Top & bottom X ticks
     ctx.beginPath();
     ctx.moveTo(px, 0);
     ctx.lineTo(px, tickLen);
+    ctx.moveTo(px, h - tickLen);
+    ctx.lineTo(px, h);
+    ctx.stroke();
+    // Left & right Y ticks
+    ctx.beginPath();
+    ctx.moveTo(0, py);
+    ctx.lineTo(tickLen, py);
+    ctx.moveTo(w - tickLen, py);
+    ctx.lineTo(w, py);
     ctx.stroke();
   }
 
-  // High-contrast coordinate badges (positioned at safe zones: mid-height & above taskbar)
-  const fontSize = Math.max(11, Math.round(w * 0.0095));
-  ctx.font = `700 ${fontSize}px ui-monospace, Consolas, monospace`;
+  // High-contrast coordinate badges (positioned at safe zones so no Excel cell or button is obscured)
+  const fontSize = Math.max(11, Math.round(w * 0.0085));
+  const smallFontSize = Math.max(9, Math.round(w * 0.0068));
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
-  const drawLabel = (text: string, cx: number, cy: number) => {
-    const padX = 4;
+  const drawLabel = (text: string, cx: number, cy: number, small = false) => {
+    const fs = small ? smallFontSize : fontSize;
+    ctx.font = `700 ${fs}px ui-monospace, Consolas, monospace`;
+    const padX = small ? 3 : 4;
     const tw = ctx.measureText(text).width + padX * 2;
-    const th = fontSize + 5;
-    ctx.fillStyle = 'rgba(2, 6, 23, 0.84)';
+    const th = fs + 4;
+    ctx.fillStyle = small ? 'rgba(2, 6, 23, 0.72)' : 'rgba(2, 6, 23, 0.86)';
     ctx.fillRect(cx - tw / 2, cy - th / 2, tw, th);
-    ctx.fillStyle = '#fde047';
+    ctx.fillStyle = small ? '#7dd3fc' : '#fde047';
     ctx.fillText(text, cx, cy + 0.5);
   };
 
-  // X coordinate labels at y=50% and y=92% (never covering top window title bars or bottom taskbar!)
+  // X coordinate labels at y=50% and y=93% (major every 100 + minor every 50 at bottom safe band)
   const yBand1 = Math.round(h * 0.5);
-  const yBand2 = Math.round(h * 0.92);
-  for (let x = 100; x <= 900; x += 100) {
+  const yBand2 = Math.round(h * 0.93);
+  for (let x = 50; x <= 950; x += 50) {
     const px = Math.round((x / 1000) * w);
-    drawLabel(`X${x}`, px, yBand1);
-    drawLabel(`X${x}`, px, yBand2);
+    if (x % 100 === 0) {
+      drawLabel(`X${x}`, px, yBand1, false);
+      drawLabel(`X${x}`, px, yBand2, false);
+    } else {
+      drawLabel(`${x}`, px, yBand2, true);
+    }
   }
-  // Extra precision marker at X950 in safe lower band
-  drawLabel('X950', Math.round(0.95 * w), yBand2);
 
-  // Y coordinate labels at x=2.5% and x=50%
-  const xBand1 = Math.max(24, Math.round(w * 0.024));
+  // Y coordinate labels at left margin (x=1.8%) and center (x=50%) — every 50 units along center & left edge!
+  const xBand1 = Math.max(20, Math.round(w * 0.018));
   const xBand2 = Math.round(w * 0.5);
-  for (let y = 100; y <= 900; y += 100) {
+  for (let y = 50; y <= 950; y += 50) {
     const py = Math.round((y / 1000) * h);
-    drawLabel(`Y${y}`, xBand1, py);
-    drawLabel(`Y${y}`, xBand2, py);
+    if (y % 100 === 0) {
+      drawLabel(`Y${y}`, xBand1, py, false);
+      drawLabel(`Y${y}`, xBand2, py, false);
+    } else {
+      drawLabel(`${y}`, xBand1, py, true);
+      drawLabel(`Y${y}`, xBand2, py, true);
+    }
   }
-  drawLabel('Y50', xBand2, Math.round(0.05 * h));
-  drawLabel('Y950', xBand2, Math.round(0.95 * h));
 
   ctx.restore();
-  return canvas.toDataURL('image/jpeg', 0.86);
+  return canvas.toDataURL('image/jpeg', 0.88);
 }
 
 /**

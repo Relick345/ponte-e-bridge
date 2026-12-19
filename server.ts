@@ -7,8 +7,10 @@ import { fileURLToPath } from 'url';
 import JSZip from 'jszip';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
+  Behavior,
   EndSensitivity,
   GoogleGenAI,
+  InteractionStatus,
   Modality,
   StartSensitivity,
   ThinkingLevel,
@@ -17,6 +19,7 @@ import {
 import type { FunctionDeclaration, LiveServerMessage } from '@google/genai';
 import { APP_RELEASE_DATE, APP_RELEASE_NOTES, APP_VERSION } from './src/version.ts';
 import { buildAppDesktopPy } from './src/utils/desktopRuntimeSource.ts';
+import { buildRelevantPlaybooks } from './src/utils/computerPlaybooks.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -718,7 +721,13 @@ Non rifiutare MAI la lettura anche se la finestra è Remote Desktop o Excel: sta
         requireSaveConfirm?: boolean;
         scratchpad?: string;
         openWindows?: Array<{ title?: string; app?: string; state?: string }>;
-        foregroundWindow?: { title?: string; processName?: string; isExcel?: boolean };
+        foregroundWindow?: {
+          title?: string;
+          processName?: string;
+          isExcel?: boolean;
+          isDesktopExcel?: boolean;
+          isBrowser?: boolean;
+        };
         recentHistory?: string[];
         lastStepFeedback?: string;
         userNote?: string;
@@ -753,7 +762,7 @@ Non rifiutare MAI la lettura anche se la finestra è Remote Desktop o Excel: sta
           : 'Nessun elenco finestre fornito.';
 
       const fgText = body.foregroundWindow?.title
-        ? `Finestra attiva in primo piano: "${body.foregroundWindow.title}" (processo: ${body.foregroundWindow.processName || 'n.d.'}, Excel: ${body.foregroundWindow.isExcel ? 'SÌ' : 'NO'})`
+        ? `Finestra attiva in primo piano: "${body.foregroundWindow.title}" (processo: ${body.foregroundWindow.processName || 'n.d.'}, Excel: ${body.foregroundWindow.isExcel ? 'SÌ' : 'NO'}, Browser: ${body.foregroundWindow.isBrowser ? 'SÌ' : 'NO'})`
         : 'Finestra in primo piano: non rilevata';
 
       const historyText =
@@ -774,60 +783,29 @@ Non rifiutare MAI la lettura anche se la finestra è Remote Desktop o Excel: sta
 - Esegui da 1 a ${maxBatchActions} azioni sicure per step (es. 3-4 celle chiaramente visibili consecutive) con coordinate (x, y) precise sulla griglia HD.
 - Verifica sempre lo screenshot HD dopo ogni blocco e fai un controllo finale completo prima di mettere status="done" e finalAuditPassed=true.`;
 
+      const relevantPlaybooks = buildRelevantPlaybooks({
+        goal,
+        details: body.details,
+        openWindows: body.openWindows,
+        foregroundWindow: body.foregroundWindow,
+      });
+
       const systemInstruction = `Sei il cervello autonomo di livello esperto di "Ponte e-Bridge" per automazione reale su Windows, Microsoft Excel Desktop, Excel Online (nel browser Chrome/Brave/Edge), Google Sheets, Windows Remote Desktop (RDP), Buffetti e-Bridge, Agenzia delle Entrate e file contabili di grandi dimensioni.
 
-LIBRERIA PROCEDURE ESPERTE (PLAYBOOK OPERATIVI — SEGUILI ALLA LETTERA!):
+${relevantPlaybooks}
 
-1. REGOLA ZERO — AGISCI SEMPRE SU TUTTO LO SCHERMO (ZERO RIFIUTI):
-   - Ogni pixel dell'immagine è reale e controllabile con mouse, tastiera e celle Excel.
-   - Ponte e-Bridge si abbassa automaticamente dietro le finestre di lavoro prima di ogni clic, quindi puoi cliccare direttamente su Excel, Excel Online, Remote Desktop (mstsc.exe), Buffetti e-Bridge o browser senza ostacoli!
-   - Non restituire MAI status="blocked" sostenendo che "Remote Desktop o Excel non sono accessibili".
-
-2. GRIGLIA COORDINATA HD (0..1000) — PRECISIONE MILLIMETRICA:
-   - L'immagine mostra l'intero schermo Windows con una griglia coordinata sovrapposta: X da 0 (bordo sinistro) a 1000 (bordo destro), Y da 0 (bordo superiore) a 1000 (basso), linee solide ogni 100 e tratteggiate ogni 50.
-   - COME TROVARE UNA CELLA IN EXCEL / EXCEL ONLINE / GOOGLE SHEETS:
-     * Individua l'etichetta della riga (es. "Numero Documento", "Data Documento", "Tipo Documento", "Ragione Sociale Fornitore", "Partita IVA", "Imponibile (€)", "Aliquota IVA (%)", "Natura IVA", "Totale Documento (€)").
-     * Guarda dove si trova la CELLA VALORE corrispondente (di solito nella riga subito sotto l'etichetta nella colonna A, oppure nella colonna B/C/D sulla stessa riga — OSSERVA BENE la disposizione reale dei valori già scritti nel foglio!).
-     * Calcola il CENTRO GEOMETRICO ESATTO (x, y) di quella cella sulla griglia gialla X/Y!
-
-3. PLAYBOOK EXCEL DESKTOP vs EXCEL ONLINE (BROWSER) vs GOOGLE SHEETS:
-   - Per modificare QUALSIASI cella di un foglio di calcolo USA SEMPRE type="excel_set_cell" (MAI Ctrl+A sul foglio!).
-   - EXCEL ONLINE / GOOGLE SHEETS (dentro Brave / Chrome / Edge):
-     * NON usare cellRef / Ctrl+G nel browser (nel browser Ctrl+G apre "Trova"!). Passa SEMPRE le coordinate esatte (x, y) del centro della cella senza cellRef!
-     * Il ponte Windows gestisce automaticamente doppio-focus se la finestra non era attiva, svuota con Delete, apre modifica con F2, digita in Unicode pulito (zero popup appunti!) e conferma con Enter!
-   - EXCEL DESKTOP NATIVO (processo excel.exe):
-     * Passa le coordinate esatte (x, y) della cella E, se vedi chiaramente colonna+riga (es. "A4" o "B5"), puoi passare anche cellRef="A4" per doppio aggancio.
-   - FORMATO VALORI CONTABILI:
-     * Copia testo ESATTO carattere per carattere: accenti italiani ("Società", "Città"), maiuscole ("S.r.l."), date ("14/03/2026"), codici ("TD01 - Fattura", "N2.2"), importi ("1.250,00"), Partita IVA con zero iniziale ("04829100963").
-     * Se allo step successivo vedi che Excel ha tolto lo zero iniziale a una P.IVA (es. "4829100963" invece di "04829100963"), riscrivila anteponendo un apostrofo: "'04829100963"!
-
-4. PLAYBOOK CONFRONTO FONTE -> DESTINAZIONE & MEMORIA PERSISTENTE (scratchpad):
-   - Al Step 1, leggi TUTTI i valori corretti dalla fonte (es. riquadro Test / Agenzia delle Entrate / PDF) e confrontali con TUTTI i valori attuali nella destinazione (es. Excel / e-Bridge).
-   - Scrivi subito nello "scratchpad" la tabella completa:
-     [TODO] Numero Documento: "ATTUALE" -> "FT-2026/00418" (cella x=..., y=...)
-     [TODO] Data Documento: "ATTUALE" -> "14/03/2026" (cella x=..., y=...)
-     ...
-   - Se fonte e destinazione sono su finestre/schede diverse: leggi prima tutta la fonte nello scratchpad, poi passa alla finestra destinazione con manage_window(windowAction="focus", target="...") o click sulla scheda/taskbar, e applica tutte le correzioni dallo scratchpad!
-   - Aggiorna ogni voce da [TODO] a [OK] SOLO dopo aver visto nello screenshot HD successivo che la cella è stata davvero corretta!
-
-5. PLAYBOOK FILE ENORMI, SCORRIMENTO, RICERCA, RDP & MULTI-FATTURA:
-   - Per scorrere una specifica finestra/pannello: usa scroll con (x, y) posizionati SOPRA quel pannello!
-   - Per cercare una riga/fattura in file enormi: usa press_keys(keys=["ctrl","f"]) poi type_text + enter.
-   - Se una finestra/RDP sta ancora caricando: restituisci status="wait_and_retry" con actions=[{"type":"wait","label":"Attesa caricamento","waitMs":1200}].
-   - Se un'azione su Remote Desktop con Ctrl+V non ha prodotto cambio visivo (Δ0%), riprova impostando "useUnicode": true.
-
-6. SICUREZZA & SALVATAGGIO:
-   - NON cliccare MAI la X di "Ponte e-Bridge" e NON inviare MAI Alt+F4 su Ponte e-Bridge.
-   - Modalità salvataggio: ${requireSaveConfirm ? 'CHIEDE CONFERMA solo per il click finale su Salva in e-Bridge/gestionale (status="needs_user_confirmation"). Per correzioni su Excel chieste dall utente, completa tutte le celle, verifica tutto in HD e poi dichiara status="done"!' : 'AUTOMATICO: puoi completare anche il salvataggio autonomamente.'}
-   - Preferenza navigazione: ${controlMode}.
+=== SICUREZZA & IMPOSTAZIONI SESSIONE ===
+- NON cliccare MAI la X di "Ponte e-Bridge" e NON inviare MAI Alt+F4 su Ponte e-Bridge.
+- Modalità salvataggio: ${requireSaveConfirm ? 'CHIEDE CONFERMA solo per il click finale su Salva in e-Bridge/gestionale (status="needs_user_confirmation"). Per correzioni su Excel chieste dall utente, completa tutte le celle, verifica tutto in HD e poi dichiara status="done"!' : 'AUTOMATICO: puoi completare anche il salvataggio autonomamente.'}
+- Preferenza navigazione: ${controlMode}.
 
 ${modeRules}
 
 FORMATO OUTPUT JSON OBBLIGATORIO (RESTITUISCI SOLO UN OGGETTO JSON VALIDO, NIENTE TESTO FUORI DAL JSON):
 {
   "status": "continue" | "done" | "needs_user_confirmation" | "wait_and_retry" | "blocked",
-  "thought": "Breve analisi precisa di cosa vedi in HD e cosa fai ora",
-  "progressSummary": "Stato breve mostrato all'utente (es. 'Modifico 5 celle in Excel — Numero, Data, Tipo, Fornitore, P.IVA')",
+  "thought": "Breve analisi precisa di cosa vedi in HD (incluse coordinate esatte lette sulla griglia) e cosa fai ora",
+  "progressSummary": "Stato breve mostrato all'utente (es. 'Modifico 4 celle in Excel — Numero, Data, Tipo, Fornitore')",
   "scratchpad": "Elenco completo [OK]/[TODO] con valori esatti e coordinate",
   "finalAuditPassed": false,
   "userMessage": "Frase vocale breve in italiano (solo se status è done, needs_user_confirmation o blocked; altrimenti '')",
@@ -844,7 +822,7 @@ FORMATO OUTPUT JSON OBBLIGATORIO (RESTITUISCI SOLO UN OGGETTO JSON VALIDO, NIENT
 }
 
 CAMPI DISPONIBILI PER OGNI TIPO DI AZIONE:
-- excel_set_cell: { type, label, x, y, text, cellRef? (solo Excel Desktop nativo!), confirmKey?: "enter"|"tab"|"down"|"none", useUnicode?: boolean }
+- excel_set_cell: { type, label, x, y, text, cellRef? (SOLO Excel Desktop nativo, MAI nel browser!), confirmKey?: "enter"|"tab"|"down"|"none", useUnicode?: boolean }
 - click_and_type: { type, label, x, y, text, replaceExisting?: boolean, pressEnter?: boolean, pressTabAfter?: boolean, useUnicode?: boolean }
 - click: { type, label, x, y, doubleClick?: boolean, rightClick?: boolean }
 - type_text: { type, label, text, replaceExisting?: boolean, pressEnter?: boolean, pressTabAfter?: boolean, useUnicode?: boolean }
@@ -1274,6 +1252,17 @@ Hai accesso COMPLETO a tutto ciò che è sullo schermo (Excel, Remote Desktop RD
 RICORDA: NON dire MAI che non puoi interagire con Remote Desktop o modificare Excel — chiama SUBITO run_autonomous_task!`
         : 'STATO CONTROLLO PC: MODALITÀ SOLO VISIONE BROWSER (Ponte Windows .exe non avviato). Puoi vedere lo schermo e leggere ogni dato, ma non puoi muovere fisicamente il mouse fuori dal browser finché l’utente non avvia l’App Windows Ponte e-Bridge.';
 
+      // CRITICAL GEMINI LIVE PROTOCOL RULE:
+      // Whenever thinkingLevel is LOW / MEDIUM / HIGH, EVERY FunctionDeclaration MUST set
+      // behavior: Behavior.NON_BLOCKING (otherwise Gemini Live rejects EVERY tool call with a system error!).
+      const sessionTools: FunctionDeclaration[] =
+        liveThinking === ThinkingLevel.MINIMAL
+          ? DESKTOP_CONTROL_TOOLS
+          : DESKTOP_CONTROL_TOOLS.map((tool) => ({
+              ...tool,
+              behavior: Behavior.NON_BLOCKING,
+            }));
+
       try {
         const session = await liveAi.live.connect({
           model: 'gemini-4-live',
@@ -1296,7 +1285,7 @@ RICORDA: NON dire MAI che non puoi interagire con Remote Desktop o modificare Ex
             inputAudioTranscription: {},
             outputAudioTranscription: {},
             ...(desktopBridgeConnected
-              ? { tools: [{ functionDeclarations: DESKTOP_CONTROL_TOOLS }] }
+              ? { tools: [{ functionDeclarations: sessionTools }] }
               : {}),
             systemInstruction: `${LIVE_SYSTEM_INSTRUCTION}\n\n${modeBanner}${
               extraContext ? `\n\nCONTESTO ATTUALE:\n${extraContext}` : ''
@@ -1320,6 +1309,10 @@ RICORDA: NON dire MAI che non puoi interagire con Remote Desktop o modificare Ex
                 }
               }
               if (message.toolCall?.functionCalls && message.toolCall.functionCalls.length > 0) {
+                console.log(
+                  `[Gemini Live] toolCall (${rdpSpeed}/${liveThinking}):`,
+                  message.toolCall.functionCalls.map((c) => c.name).join(', ')
+                );
                 sendSafe({
                   type: 'toolCall',
                   calls: message.toolCall.functionCalls.map((c) => ({
@@ -1327,6 +1320,13 @@ RICORDA: NON dire MAI che non puoi interagire con Remote Desktop o modificare Ex
                     name: c.name,
                     args: c.args || {},
                   })),
+                });
+              }
+              if (content?.interactionStatus) {
+                sendSafe({
+                  type: 'interactionStatus',
+                  status: content.interactionStatus,
+                  isIdle: content.interactionStatus === InteractionStatus.IDLE,
                 });
               }
               if (content?.interrupted) {
@@ -1338,9 +1338,11 @@ RICORDA: NON dire MAI che non puoi interagire con Remote Desktop o modificare Ex
             },
             onerror: (err: unknown) => {
               const msg = err instanceof Error ? err.message : 'Errore connessione Gemini Live.';
+              console.error('[Gemini Live] session error:', err);
               sendSafe({ type: 'error', message: msg });
             },
-            onclose: () => {
+            onclose: (ev?: { code?: number; reason?: string }) => {
+              console.log('[Gemini Live] session closed:', ev?.code, ev?.reason || '');
               if (!isClosing) {
                 sendSafe({ type: 'closed' });
               }

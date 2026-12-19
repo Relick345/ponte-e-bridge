@@ -561,6 +561,8 @@ export function useGeminiLiveAgent({
               data?: string;
               text?: string;
               message?: string;
+              status?: string;
+              isIdle?: boolean;
               calls?: LiveToolCallPayload[];
             };
             if (msg.type === 'ready') {
@@ -580,21 +582,38 @@ export function useGeminiLiveAgent({
               }
             } else if (msg.type === 'inputTranscript' && msg.text) {
               appendTranscript('user', msg.text);
+            } else if (msg.type === 'interactionStatus') {
+              if (msg.isIdle) {
+                clearProcessingState();
+              } else if (msg.status === 'IN_PROGRESS') {
+                setIsProcessingReply(true);
+              }
             } else if (msg.type === 'toolCall' && Array.isArray(msg.calls) && msg.calls.length > 0) {
               clearProcessingState();
               setIsExecutingTool(true);
               try {
                 const handler = onToolCallsRef.current;
-                const responses: LiveToolResponsePayload[] = handler
-                  ? await handler(msg.calls)
-                  : msg.calls.map((c) => ({
-                      id: c.id,
-                      name: c.name,
-                      response: {
-                        success: false,
-                        error: 'Ponte Windows non collegato.',
-                      },
-                    }));
+                let responses: LiveToolResponsePayload[];
+                try {
+                  responses = handler
+                    ? await handler(msg.calls)
+                    : msg.calls.map((c) => ({
+                        id: c.id,
+                        name: c.name,
+                        response: {
+                          success: false,
+                          error: 'Ponte Windows non collegato.',
+                        },
+                      }));
+                } catch (toolErr: unknown) {
+                  const errMsg =
+                    toolErr instanceof Error ? toolErr.message : 'Errore imprevisto durante esecuzione azione.';
+                  responses = msg.calls.map((c) => ({
+                    id: c.id,
+                    name: c.name,
+                    response: { success: false, error: errMsg },
+                  }));
+                }
                 if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
                   // Always wake audio output right before Gemini speaks its confirmation ("Fatto!", "Chiuso!", ...)
                   unlockAudio();
