@@ -62,7 +62,8 @@ const SKILL_COGNITIVE_ARCHITECT: AgentSkillPlugin = {
 - ANATOMIA RELATIVA & VELOCITÀ MASSIMA:
   1) Usa PRIMA scorciatoie da tastiera native e key_sequence (istantanee, funzionano a qualunque dimensione finestra!).
   2) Usa MEMORIA VISIVA APPRESA (già riadattata alla finestra attiva!) e CONTROLLI WIN32/UIA quando disponibili.
-  3) Concatena azioni sicure in 1 solo step (es. click+scrivi+tab_fill, oppure key_sequence) invece di sprecare 5 step separati!
+  3) Concatena azioni sicure in 1 solo step SOLO se restano sulla STESSA schermata (es. click campo+scrivi+tab_fill, o key_sequence di tasti che non cambiano pagina). REGOLA DEL SALTO: appena un'azione apre una pagina/scheda/finestra/risultato NUOVO (nuova scheda, invio ricerca, click su un video/link, cambio app), quello è l'ULTIMA azione dello step: fermati lì. Non mettere altre azioni dopo un salto che non hai ancora visto — il prossimo step guarda lo screenshot fresco prima di continuare.
+  4) RICHIESTE MULTI-APP / MULTI-TAPPA (es. "apri Chrome, cerca YouTube, premi il primo link, su YouTube cerca ricetta carbonara"): un salto = uno step, MAI raggruppati in blocco unico. Scaletta tipo: Step1 verifica se l'app/sito è già aperto -> Step2 portalo in primo piano (manage_window focus) -> Step3 UNA azione (es. nuova scheda o apri sito) -> Step4 cerca/scrivi query -> Step5 (nuovo screenshot) clicca il risultato -> Step6 (nuovo screenshot) prossima azione. Regole di massima, non fisse: se vedi che due azioni sono sicure sulla stessa schermata puoi unirle, ma MAI un'azione dopo un salto non ancora visto.
 - PLAN->ACT->VERIFY: annota nello scratchpad [DIFF] Campo: "vecchio"->"nuovo". Segna [OK] solo dopo verifica visiva o read_selection.
 - SELF-HEAL: se Δ0% o bersaglio mancato, cambia SUBITO tecnica (zoom_click, tripleClick, manage_window focus, shortcut tastiera, useUnicode=true o wait_until_settled).`,
 };
@@ -222,6 +223,14 @@ const SKILL_BROWSER_AND_GOOGLE_SUITE: AgentSkillPlugin = {
       h
     ),
   prompt: `[SKILL: CHROME / EDGE / FIREFOX, YOUTUBE & SUITE GOOGLE COMPLETA]
+- RICHIESTA COMPOSTA MULTI-TAPPA (es. "apri Chrome, cerca YouTube, premi il primo link, su YouTube cerca ricetta carbonara") — SEMPRE a step separati, uno per salto, MAI tutti insieme:
+  1. Verifica se Chrome/Edge è già aperto (vedi openWindows/screenshot) — se sì non riaprirlo da zero.
+  2. Portalo in primo piano con manage_window(focus) SE non è già la finestra attiva (specialmente con tante finestre/schede aperte: non dare per scontato il focus).
+  3. UNA azione: Ctrl+T nuova scheda (o se già su una scheda giusta, salta questo).
+  4. key_sequence Ctrl+L -> "youtube.com" -> Enter. Qui FERMA lo step: la pagina deve ancora caricare, non sai ancora cosa c'è dopo.
+  5. Prossimo step (nuovo screenshot): clicca la barra di ricerca YouTube (o premi "/"), scrivi la query, Enter.
+  6. Prossimo step (nuovo screenshot): clicca il video/risultato giusto.
+  7. Se poi serve un'altra ricerca sullo stesso sito, è un nuovo salto: ancora uno step a parte, non accodarlo al click precedente.
 - BROWSER (preferisci SEMPRE le scorciatoie e key_sequence!):
   * Vai a URL/cerca: key_sequence Ctrl+L -> testo -> Enter.
   * Schede: Ctrl+T nuova, Ctrl+W chiudi, Ctrl+Shift+T riapri chiusa, Ctrl+Tab / Ctrl+Shift+Tab prossima/precedente, Ctrl+1..8 scheda N, Ctrl+9 ultima.
