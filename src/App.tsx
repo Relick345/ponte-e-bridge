@@ -932,7 +932,7 @@ function PonteAppShell() {
                 title={`Aggiorna a v${updateResult.latestVersion}${updateResult.notes ? ` — ${updateResult.notes}` : ''}`}
                 disabled={applyingUpdate}
                 onClick={handleHeaderApplyUpdate}
-                className="flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors disabled:opacity-60 animate-pulse"
+                className="flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-all active:scale-[0.96] disabled:opacity-60 animate-pulse"
               >
                 <Download className={`h-3.5 w-3.5 ${applyingUpdate ? 'animate-bounce' : ''}`} />
                 <span className="hidden sm:inline">
@@ -949,7 +949,7 @@ function PonteAppShell() {
                 }
                 disabled={checkingUpdate}
                 onClick={handleHeaderCheckUpdates}
-                className="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0 transition-colors disabled:opacity-60"
+                className="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0 transition-all active:scale-[0.96] disabled:opacity-60"
               >
                 {updateResult?.ok ? (
                   <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -964,7 +964,7 @@ function PonteAppShell() {
             <button
               type="button"
               onClick={() => setSection('test_lab')}
-              className="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0 transition-colors"
+              className="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0 transition-all active:scale-[0.96]"
             >
               <FlaskConical className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
               Test Reale RDP
