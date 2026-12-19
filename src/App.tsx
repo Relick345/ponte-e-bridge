@@ -7,6 +7,7 @@ import {
   CalendarClock,
   CheckCircle2,
   CloudCheck,
+  Download,
   FileCheck2,
   FilePlus2,
   FlaskConical,
@@ -17,6 +18,7 @@ import {
   MonitorCheck,
   Moon,
   Plus,
+  RefreshCw,
   Search,
   Settings2,
   Square,
@@ -73,10 +75,14 @@ import { ExportBridgeView } from './components/ExportBridgeView';
 import { DittaModal } from './components/DittaModal';
 import { APP_VERSION } from './version';
 import {
+  applyStandaloneExeUpdate,
+  checkForAppUpdates,
   controlDesktopWindow,
   isInitialFramelessDesktop,
   isRunningInsideStandaloneExe,
   loadDesktopRuntimeConfig,
+  restartStandaloneExe,
+  UpdateCheckResult,
 } from './services/apiConfig';
 
 type ActiveSection = 'live_ai' | 'test_lab' | 'archive' | 'windows_exe' | 'settings';
@@ -130,6 +136,10 @@ function PonteAppShell() {
   const [isFramelessDesktop, setIsFramelessDesktop] = useState<boolean>(() =>
     isInitialFramelessDesktop()
   );
+  const [updateManifestUrl, setUpdateManifestUrl] = useState<string>('');
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const [applyingUpdate, setApplyingUpdate] = useState<boolean>(false);
 
   const [settings, setSettings] = useState<UserSettingsState>(() => ({
     ...DEFAULT_USER_SETTINGS,
@@ -216,9 +226,38 @@ function PonteAppShell() {
         setInstalledVersion(cfg.installedVersion || APP_VERSION);
         setIsStandaloneExe(cfg.isStandaloneExe);
         setIsFramelessDesktop(Boolean(cfg.frameless));
+        setUpdateManifestUrl(cfg.updateManifestUrl || '');
+        // Controllo silenzioso all'avvio: se c'è un aggiornamento il tastino in alto si accende da solo.
+        checkForAppUpdates(cfg.installedVersion || APP_VERSION, cfg.updateManifestUrl || undefined)
+          .then(setUpdateResult)
+          .catch(() => {});
       })
       .catch(() => {});
   }, []);
+
+  const handleHeaderCheckUpdates = useCallback(async () => {
+    setCheckingUpdate(true);
+    const res = await checkForAppUpdates(installedVersion, updateManifestUrl.trim() || undefined);
+    setUpdateResult(res);
+    setCheckingUpdate(false);
+  }, [installedVersion, updateManifestUrl]);
+
+  const handleHeaderApplyUpdate = useCallback(async () => {
+    if (!updateResult?.bundleUrl || !updateResult.latestVersion) return;
+    if (!isStandaloneExe) {
+      window.open(updateResult.bundleUrl, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    setApplyingUpdate(true);
+    const res = await applyStandaloneExeUpdate(updateResult.bundleUrl, updateResult.latestVersion);
+    setApplyingUpdate(false);
+    if (res.ok) {
+      window.setTimeout(async () => {
+        const restarted = await restartStandaloneExe();
+        if (!restarted) window.location.reload();
+      }, 900);
+    }
+  }, [updateResult, isStandaloneExe]);
 
   // Persist local XML batch & registry caches
   useEffect(() => {
@@ -887,6 +926,41 @@ function PonteAppShell() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0 no-drag">
+            {updateResult?.ok && updateResult.hasUpdate ? (
+              <button
+                type="button"
+                title={`Aggiorna a v${updateResult.latestVersion}${updateResult.notes ? ` — ${updateResult.notes}` : ''}`}
+                disabled={applyingUpdate}
+                onClick={handleHeaderApplyUpdate}
+                className="flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors disabled:opacity-60 animate-pulse"
+              >
+                <Download className={`h-3.5 w-3.5 ${applyingUpdate ? 'animate-bounce' : ''}`} />
+                <span className="hidden sm:inline">
+                  {applyingUpdate ? 'Aggiornamento...' : `Aggiorna a v${updateResult.latestVersion}`}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                title={
+                  updateResult?.ok
+                    ? `Sei già all'ultima versione (v${installedVersion})`
+                    : 'Verifica aggiornamenti disponibili'
+                }
+                disabled={checkingUpdate}
+                onClick={handleHeaderCheckUpdates}
+                className="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0 transition-colors disabled:opacity-60"
+              >
+                {updateResult?.ok ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                ) : (
+                  <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                )}
+                <span className="hidden sm:inline">
+                  {checkingUpdate ? 'Verifica...' : updateResult?.ok ? 'Aggiornato' : 'Aggiorna'}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setSection('test_lab')}
