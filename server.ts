@@ -47,13 +47,26 @@ const liveAi = new GoogleGenAI({
 // ANTHROPIC_BASE_URL is optional: it lets this same client talk to ANY Anthropic-Messages-API
 // compatible local proxy/router (e.g. a self-hosted multi-model gateway) instead of api.anthropic.com —
 // just point it at the proxy's host root (no trailing "/v1", the SDK appends "/v1/messages" itself).
-const anthropicClient = process.env.ANTHROPIC_API_KEY
+const normalizedAnthropicBaseUrl = process.env.ANTHROPIC_BASE_URL
+  ? process.env.ANTHROPIC_BASE_URL.trim().replace(/\/+$/, '').replace(/\/v1$/i, '')
+  : '';
+const anthropicApiKey = process.env.ANTHROPIC_API_KEY?.trim() || '';
+const anthropicClient = anthropicApiKey
   ? new Anthropic({
-      apiKey: process.env.ANTHROPIC_API_KEY,
-      ...(process.env.ANTHROPIC_BASE_URL ? { baseURL: process.env.ANTHROPIC_BASE_URL } : {}),
+      apiKey: anthropicApiKey,
+      ...(normalizedAnthropicBaseUrl
+        ? {
+            baseURL: normalizedAnthropicBaseUrl,
+            defaultHeaders: {
+              Authorization: `Bearer ${anthropicApiKey}`,
+            },
+          }
+        : {}),
     })
   : null;
-const CLAUDE_PLANNER_MODEL = process.env.CLAUDE_PLANNER_MODEL || 'claude-sonnet-5-5';
+const CLAUDE_PLANNER_MODEL =
+  process.env.CLAUDE_PLANNER_MODEL?.trim() ||
+  (normalizedAnthropicBaseUrl ? 'auto' : 'claude-sonnet-5-5');
 
 /**
  * Runs one autonomous-agent planning step on Claude, used as a fallback when the Gemini
