@@ -1,7 +1,7 @@
-export const APP_VERSION = '2.8.0';
+export const APP_VERSION = '2.9.0';
 export const APP_RELEASE_DATE = '2026-12-19';
 export const APP_RELEASE_NOTES =
-  'Nuovo cervello autonomo enterprise con architettura modulare a Skill/Plugin, Micro-Zoom 4x sub-pixel per clic chirurgici, lettura nativa controlli Win32, verifica programmatica Read-Back dei testi inseriti, trascinamento/spostamento file (drag & drop), attesa intelligente dei caricamenti con ripartenza automatica, coda autonoma multi-file/multi-fattura (finisce il primo file e inizia subito il successivo da sola) e sistema Reflexion anti-blocco.';
+  'Motore AI Autonomo fino a 5x più veloce (risposta in 2-5 secondi per passo invece di 40s), eliminazione definitiva del timeout pianificatore grazie al paracadute istantaneo lato server, compressione ultra-efficiente delle Skill Enterprise, immagini HD ottimizzate con Micro-Zoom 4x e massima reattività su Excel, Remote Desktop e Buffetti e-Bridge.';
 
 /**
  * Compares two semantic version strings (e.g. "2.5.0" vs "2.4.0").

@@ -233,9 +233,13 @@ async function defaultRequestAgentStep(
     }
     return { ok: false, error: `Errore server pianificatore (${errMsg})` };
   } catch (err: unknown) {
+    const isAbort =
+      err instanceof Error && (err.name === 'AbortError' || /aborted/i.test(err.message));
     return {
       ok: false,
-      error: `Timeout/rete pianificatore: ${err instanceof Error ? err.message : 'errore di rete'}`,
+      error: isAbort
+        ? 'Timeout richiesta al server AI (nessuna risposta entro il limite)'
+        : `Errore rete pianificatore: ${err instanceof Error ? err.message : 'errore di rete'}`,
     };
   } finally {
     globalThis.clearTimeout(timer);
@@ -249,7 +253,7 @@ async function defaultRequestMicroZoomLocate(payload: {
   bounds: CropBoundsNorm;
 }): Promise<{ found: boolean; x: number; y: number; confidence: number; matchedLabel?: string } | null> {
   const controller = new AbortController();
-  const timer = globalThis.setTimeout(() => controller.abort(), 11000);
+  const timer = globalThis.setTimeout(() => controller.abort(), 18000);
   try {
     const resp = await fetch(resolveApiUrl('/api/micro-zoom-locate'), {
       method: 'POST',
@@ -298,28 +302,28 @@ function createDefaultDeps(): AutonomousEngineDeps {
 function getSpeedTimings(speed: RdpSpeed) {
   if (speed === 'safe') {
     return {
-      maxSide: 1920,
-      quality: 90,
-      betweenActionsMs: 180,
-      postStepWaitMs: 360,
-      clickSettleMs: 170,
+      maxSide: 1600,
+      quality: 85,
+      betweenActionsMs: 160,
+      postStepWaitMs: 320,
+      clickSettleMs: 150,
     };
   }
   if (speed === 'fast') {
     return {
-      maxSide: 1920,
-      quality: 84,
-      betweenActionsMs: 65,
-      postStepWaitMs: 210,
-      clickSettleMs: 70,
+      maxSide: 1280,
+      quality: 78,
+      betweenActionsMs: 55,
+      postStepWaitMs: 190,
+      clickSettleMs: 65,
     };
   }
   return {
-    maxSide: 1920,
-    quality: 88,
-    betweenActionsMs: 115,
-    postStepWaitMs: 270,
-    clickSettleMs: 110,
+    maxSide: 1440,
+    quality: 82,
+    betweenActionsMs: 100,
+    postStepWaitMs: 240,
+    clickSettleMs: 100,
   };
 }
 
@@ -878,12 +882,9 @@ export async function runAutonomousDesktopLoop(
 
     // 3. Query Enterprise HD Step Planner (/api/agent-step)
     const nextStepNum = cp.stepCount + 1;
-    const timeoutMs =
-      consecutiveNoChange >= 2 || cp.speedMode === 'safe'
-        ? 55000
-        : cp.speedMode === 'normal'
-        ? 40000
-        : 28000;
+    // Server enforces an 18s fast-fallback race to minimal thinking (~2-5s/step),
+    // so give the HTTP socket 70s to never prematurely abort a valid in-flight plan.
+    const timeoutMs = 70000;
 
     const stepResp = await deps.requestAgentStep(
       {

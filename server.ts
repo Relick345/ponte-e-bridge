@@ -253,6 +253,24 @@ function extractJsonObject(rawText: string): Record<string, unknown> | null {
   return null;
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Timeout ${label} (${ms}ms)`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 function sanitizeBase64(data?: string): string | null {
   if (!data || typeof data !== 'string') return null;
   const cleaned = data.includes(',') ? data.split(',')[1] : data;
@@ -688,7 +706,7 @@ Se l'elemento non è visibile nel ritaglio, restituisci found: false.`,
             text: `Trova il centro ESATTO nella griglia locale 0..1000 di questo bersaglio ingrandito:\n"${targetDesc}"`,
           },
         ],
-        generation_config: { thinking_level: 'low' },
+        generation_config: { thinking_level: 'minimal' },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -749,7 +767,8 @@ Se l'elemento non è visibile nel ritaglio, restituisci found: false.`,
         return res.status(400).json({ ok: false, error: 'Screenshot HD mancante.' });
       }
       const speed = String(body?.rdpSpeed || 'normal').toLowerCase();
-      const thinkingLevel = speed === 'safe' ? 'high' : speed === 'fast' ? 'low' : 'medium';
+      const thinkingLevel: 'minimal' | 'low' | 'medium' =
+        speed === 'safe' ? 'medium' : speed === 'fast' ? 'minimal' : 'low';
 
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
@@ -904,67 +923,67 @@ Regole FERREE:
             }))
         : [];
 
-      // Mode-calibrated intelligence + Automatic Reflexion Escalation:
-      // If stuckCount >= 2, automatically elevate reasoning depth to HIGH and restrict batching to 1 atomic verified action!
-      const thinkingLevel: 'low' | 'medium' | 'high' =
-        stuckCount >= 2 || speedMode === 'safe'
-          ? 'high'
+      // Speed-calibrated reasoning depth (2-6s per step) + Automatic Reflexion escalation:
+      // - fast: 'minimal' (~1.5-3s, batch up to 10)
+      // - normal: 'low' (~2.5-5s, batch up to 6)
+      // - safe: 'medium' on Step 1 / Reflexion, 'low' on verified single-action steps (~3-6s, 1 atomic action)
+      // - stuckCount >= 2 (Reflexion): 'medium' + 1 surgical action (never 60s 'high'!)
+      const thinkingLevel: 'minimal' | 'low' | 'medium' =
+        stuckCount >= 2
+          ? 'medium'
+          : speedMode === 'safe'
+          ? stepNumber === 1
+            ? 'medium'
+            : 'low'
           : speedMode === 'fast'
-          ? 'low'
-          : 'medium';
-      const maxBatchActions = stuckCount >= 2 || speedMode === 'safe' ? 1 : speedMode === 'fast' ? 10 : 4;
+          ? 'minimal'
+          : 'low';
+      const maxBatchActions =
+        stuckCount >= 2 || speedMode === 'safe' ? 1 : speedMode === 'fast' ? 10 : 6;
 
       const windowsText =
         Array.isArray(body.openWindows) && body.openWindows.length > 0
           ? body.openWindows
-              .slice(0, 20)
+              .slice(0, 15)
               .map((w) => `- "${w.title}" [${w.app || 'app'}] (${w.state || 'visibile'})`)
               .join('\n')
-          : 'Nessun elenco finestre fornito.';
+          : 'Nessuna finestra elencata.';
 
       const fgText = body.foregroundWindow?.title
-        ? `Finestra attiva in primo piano: "${body.foregroundWindow.title}" (processo: ${body.foregroundWindow.processName || 'n.d.'}, Excel: ${body.foregroundWindow.isExcel ? 'SÌ' : 'NO'}, Browser: ${body.foregroundWindow.isBrowser ? 'SÌ' : 'NO'})`
-        : 'Finestra in primo piano: non rilevata';
+        ? `Finestra attiva: "${body.foregroundWindow.title}" (${body.foregroundWindow.processName || 'n.d.'}, Excel=${body.foregroundWindow.isExcel ? 'SÌ' : 'NO'}, Browser=${body.foregroundWindow.isBrowser ? 'SÌ' : 'NO'})`
+        : 'Finestra attiva: n.d.';
 
       const controlsText =
         Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0
           ? body.foregroundControls
-              .slice(0, 35)
+              .slice(0, 25)
               .map(
                 (c) =>
-                  `- [${c.id}] ${c.className}${c.text ? ` "${c.text}"` : ''} -> centro (${c.x}, ${c.y}) dim ${c.w}x${c.h}${c.enabled === false ? ' [DISABILITATO]' : ''}`
+                  `- [${c.id}] ${c.className}${c.text ? ` "${c.text}"` : ''} (${c.x},${c.y} ${c.w}x${c.h})${c.enabled === false ? ' [OFF]' : ''}`
               )
               .join('\n')
-          : '(Nessun controllo child Win32 esposto — usa griglia HD 0..1000 o Micro-Zoom 4x)';
+          : '(Usa griglia 0..1000 o Micro-Zoom 4x)';
 
       const queueText =
         incomingQueue.length > 0
           ? incomingQueue
               .map((q) => `- [${q.status.toUpperCase()}] #${q.id} ${q.name}${q.note ? ` (${q.note})` : ''}`)
               .join('\n')
-          : '(Nessuna coda multi-file ancora inizializzata — se ci sono 2 o più file/fatture/documenti da lavorare in sequenza, popola "queueState" adesso!)';
+          : '(Nessuna coda: se ci sono 2+ file/fatture da fare in sequenza, popola "queueState"!)';
 
       const historyText =
         Array.isArray(body.recentHistory) && body.recentHistory.length > 0
-          ? body.recentHistory.slice(-10).join('\n')
-          : 'Primo step della sessione.';
+          ? body.recentHistory.slice(-6).join('\n')
+          : 'Step 1.';
 
       const modeRules =
         stuckCount >= 2
-          ? `MODALITÀ EMERGENZA REFLEXION (AUTO-GUARIGIONE):
-- Esegui 1 SOLA azione chirurgica con una strategia DIVERSA dal tentativo fallito (preferisci zoom_click, zoom_set_cell, read_selection, manage_window(focus), wait_until_settled o useUnicode=true).`
+          ? `MODALITÀ REFLEXION: 1 SOLA azione chirurgica DIVERSA dalla precedente (zoom_click, zoom_set_cell, read_selection, manage_window focus, wait_until_settled o useUnicode=true).`
           : speedMode === 'safe'
-          ? `MODALITÀ ATTIVA: SICURA / LENTO (OBIETTIVO PRECISIONE 100.00% ASSOLUTA):
-- Esegui AL MASSIMO 1 singola azione atomica per step, così allo step successivo rivedi subito lo screenshot HD e verifichi con certezza assoluta che il valore/spostamento sia perfetto al 100%!
-- Usa "read_selection" o "zoom_click" ogni volta che un dato è critico o un bersaglio è piccolo.
-- Prima di dichiarare status="done", verifica OGNI SINGOLO elemento sullo screenshot HD e conferma finalAuditPassed=true.`
+          ? `MODALITÀ SICURA (100%): max 1 azione atomica per step; usa read_selection/zoom_click sui campi critici; prima di "done" verifica TUTTO sullo screenshot.`
           : speedMode === 'fast'
-          ? `MODALITÀ ATTIVA: VELOCE / TURBO (OBIETTIVO PRECISIONE 99.99% + MASSIMA RAPIDITÀ):
-- Quando più celle/campi sono TUTTI chiaramente visibili nello screenshot HD, concatena fino a ${maxBatchActions} azioni in UN SOLO STEP con coordinate esatte (x, y) lette sulla griglia HD!
-- NON dichiarare MAI status="done" nello stesso step in cui fai modifiche: lascia sempre 1 ultimo step finale di verifica HD sullo screenshot risultante per controllare che TUTTO sia perfetto (e correggere subito eventuali errori) prima di passare al file successivo o chiudere!`
-          : `MODALITÀ ATTIVA: NORMALE / BILANCIATA (OBIETTIVO PRECISIONE 99.99%):
-- Esegui da 1 a ${maxBatchActions} azioni sicure per step con coordinate (x, y) precise sulla griglia HD (o zoom_click / zoom_set_cell per bersagli piccoli).
-- Verifica sempre lo screenshot HD dopo ogni blocco e fai un controllo finale completo prima di passare al file successivo o dichiarare status="done".`;
+          ? `MODALITÀ VELOCE: concatena fino a ${maxBatchActions} azioni visibili in 1 solo step! Lascia sempre 1 step finale di sola verifica visiva prima di "done".`
+          : `MODALITÀ NORMALE: concatena da 1 a ${maxBatchActions} azioni sicure per step (es. 4-6 celle visibili insieme). Fai 1 step finale di verifica visiva prima di "done".`;
 
       const skillSelection = selectActiveSkillPlugins({
         goal,
@@ -978,89 +997,43 @@ Regole FERREE:
         lastReadBack: body.lastReadBack,
       });
 
-      const systemInstruction = `Sei il cervello autonomo enterprise di "Ponte e-Bridge" per automazione completa su Windows, Buffetti e-Bridge, Remote Desktop (RDP), Agenzia delle Entrate, Esplora File, documenti PDF/XML, browser e fogli di calcolo.
-
-SKILL PLUGIN ATTIVI IN QUESTO STEP: ${skillSelection.activeSkillNames.join(' | ')}
+      const systemInstruction = `Sei l'agente autonomo desktop Windows di "Ponte e-Bridge". Agisci in modo RAPIDO, PRECISO e DIRETTO senza rifiuti.
 
 ${skillSelection.promptBlock}
 
-=== SICUREZZA & IMPOSTAZIONI SESSIONE ===
-- NON cliccare MAI la X di "Ponte e-Bridge" e NON inviare MAI Alt+F4 su Ponte e-Bridge.
-- Modalità salvataggio: ${requireSaveConfirm ? 'CHIEDE CONFERMA solo per il click finale su Salva in Buffetti e-Bridge / gestionale (status="needs_user_confirmation"). Per operazioni di spostamento/confronto/modifica file richieste esplicitamente dall utente, completa tutti i file nella coda, verifica tutto in HD e poi dichiara status="done"!' : 'AUTOMATICO: completa anche il salvataggio e passa autonomamente al file/fattura successivo fino a esaurire tutta la coda!'}
-- Preferenza navigazione: ${controlMode}.
+[SICUREZZA & MODALITÀ]
+- MAI chiudere "Ponte e-Bridge" né premere Alt+F4 su Ponte e-Bridge.
+- Salvataggio: ${requireSaveConfirm ? 'chiedi conferma (needs_user_confirmation) SOLO prima del click finale su Salva in Buffetti e-Bridge; su Excel/file/spostamenti completa e verifica tutto fino a status="done".' : 'AUTOMATICO: salva e passa subito al file/fattura successivo.'}
+- Controllo: ${controlMode}. ${modeRules}
 
-${modeRules}
+[JSON OUTPUT OBBLIGATORIO — SOLO JSON VALIDO]
+{"status":"continue"|"done"|"needs_user_confirmation"|"wait_and_retry"|"blocked","thought":"breve analisi + coordinate","progressSummary":"stato breve","scratchpad":"[DIFF]/[OK]/[TODO] compatto","queueState":[{"id":"1","name":"...","status":"active"|"pending"|"done"|"failed"}],"finalAuditPassed":false,"userMessage":"solo se done/needs_user_confirmation/blocked","actions":[...]}
 
-FORMATO OUTPUT JSON OBBLIGATORIO (RESTITUISCI SOLO UN OGGETTO JSON VALIDO, NIENTE TESTO FUORI DAL JSON):
-{
-  "status": "continue" | "done" | "needs_user_confirmation" | "wait_and_retry" | "blocked",
-  "thought": "Ragionamento sintetico Plan-Observe-Reflect: cosa vedi, diagnosi eventuale errore, coordinate esatte e strategia scelta",
-  "progressSummary": "Stato breve mostrato all'utente (es. 'File 2/5: confronto e correzione dati in corso')",
-  "scratchpad": "Memoria persistente aggiornata [OBIETTIVO]/[CODA]/[OK]/[TODO] con valori e coordinate",
-  "queueState": [
-    { "id": "1", "name": "Nome file o fattura", "status": "done" | "active" | "pending" | "failed", "note": "" }
-  ],
-  "finalAuditPassed": false,
-  "userMessage": "Frase vocale breve in italiano (solo se status è done, needs_user_confirmation o blocked; altrimenti '')",
-  "actions": [
-    {
-      "type": "zoom_click" | "zoom_set_cell" | "excel_set_cell" | "click_and_type" | "click" | "drag" | "read_selection" | "wait_until_settled" | "type_text" | "press_keys" | "scroll" | "manage_window" | "open_app" | "wait",
-      "label": "Descrizione chiara del bersaglio visivo"
-    }
-  ]
-}
+[AZIONI DISPONIBILI]
+- excel_set_cell: {type,label,x,y,text,cellRef?(SOLO Excel Desktop, MAI browser!),confirmKey?:"enter"|"tab"|"down"|"none",useUnicode?}
+- zoom_set_cell / zoom_click: {type,label(descrizione visiva!),x,y,text?,doubleClick?,rightClick?,confirmKey?,useUnicode?}
+- click_and_type: {type,label,x,y,text,replaceExisting?,pressEnter?,pressTabAfter?,useUnicode?}
+- click: {type,label,x,y,doubleClick?,rightClick?}
+- drag: {type,label,fromX,fromY,toX,toY,duration?:0.3}
+- read_selection: {type,label,x?,y?,doubleClick?}
+- wait_until_settled: {type,label,expectChange?:true,maxWaitMs?:12000}
+- type_text: {type,label,text,replaceExisting?,pressEnter?,pressTabAfter?,useUnicode?}
+- press_keys: {type,label,keys:["ctrl","f"],repeat?:1}
+- scroll: {type,label,x,y,direction:"down"|"up",amount?:5}
+- manage_window: {type,label,windowAction:"focus"|"maximize"|"minimize"|"close",target,closeAll?:false}
+- open_app: {type,label,target} | wait: {type,label,waitMs:1000}
 
-CATALOGO AZIONI ENTERPRISE DISPONIBILI:
-- zoom_click: { type, label (descrizione visiva precisa per il Micro-Zoom 4x!), x, y, doubleClick?: boolean, rightClick?: boolean }
-- zoom_set_cell: { type, label (descrizione visiva precisa della cella!), x, y, text, cellRef?: string, confirmKey?: "enter"|"tab"|"down"|"none", useUnicode?: boolean }
-- excel_set_cell: { type, label, x, y, text, cellRef? (SOLO Excel Desktop nativo, MAI nel browser!), confirmKey?: "enter"|"tab"|"down"|"none", useUnicode?: boolean }
-- click_and_type: { type, label, x, y, text, replaceExisting?: boolean, pressEnter?: boolean, pressTabAfter?: boolean, useUnicode?: boolean }
-- click: { type, label, x, y, doubleClick?: boolean, rightClick?: boolean }
-- drag: { type, label, fromX, fromY, toX, toY, duration?: 0.35 }
-- read_selection: { type, label, x?: number, y?: number, doubleClick?: boolean }
-- wait_until_settled: { type, label, expectChange?: boolean, maxWaitMs?: 12000 }
-- type_text: { type, label, text, replaceExisting?: boolean, pressEnter?: boolean, pressTabAfter?: boolean, useUnicode?: boolean }
-- press_keys: { type, label, keys: ["ctrl","f"], repeat?: 1 }
-- scroll: { type, label, x, y, direction: "down"|"up", amount?: 5 }
-- manage_window: { type, label, windowAction: "focus"|"maximize"|"minimize"|"close", target: "Esplora file", closeAll?: false }
-- open_app: { type, label, target: "Esplora file" }
-- wait: { type, label, waitMs: 1200 }
+MAI status="done" finché esistono elementi pending/active in queueState o senza verifica visiva finale (finalAuditPassed:true, actions:[]).`;
 
-REGOLA D'ORO FINALE:
-- NON impostare status="done" finché:
-  1) TUTTI gli elementi nella coda queueState non sono "done", E
-  2) NON hai verificato visivamente nell'ULTIMO screenshot HD (o con read_selection) che ogni modifica/spostamento/confronto è riuscito al 100% (finalAuditPassed: true, actions: [])!`;
+      const userPrompt = `OBIETTIVO: ${goal}
+${body.details ? `DETTAGLI: ${String(body.details).slice(0, 450)}\n` : ''}${body.userNote ? `NOTA UTENTE: ${String(body.userNote).slice(0, 350)}\n` : ''}STEP: ${stepNumber}/${maxSteps} (Stuck=${stuckCount}) | ${fgText}
+FINESTRE:\n${windowsText}
+${Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0 ? `CONTROLLI WIN32:\n${controlsText}\n` : ''}CODA:\n${queueText}
+${body.lastReadBack ? `READ-BACK: "${String(body.lastReadBack).slice(0, 500)}"\n` : ''}SCRATCHPAD:\n${body.scratchpad ? String(body.scratchpad).slice(0, 1800) : '(Vuoto — Step 1: confronta sorgente e destinazione, annota le differenze e agisci subito!)'}
+STORICO:\n${historyText}
+ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 600) : 'Avvio.'}`;
 
-      const userPrompt = `OBIETTIVO DELL'UTENTE:
-${goal}
-${body.details ? `\nDETTAGLI EXTRA:\n${String(body.details).slice(0, 700)}` : ''}
-${body.userNote ? `\nNUOVA INDICAZIONE / CONFERMA DELL'UTENTE (RIPRESA):\n${String(body.userNote).slice(0, 500)}` : ''}
-
-STEP CORRENTE: ${stepNumber} di ${maxSteps} (StuckCount: ${stuckCount})
-${fgText}
-
-FINESTRE APERTE SU WINDOWS (visibili e ridotte a icona):
-${windowsText}
-
-CONTROLLI WIN32 NATIVI DELLA FINESTRA ATTIVA (coordinate 0..1000 dirette da Windows):
-${controlsText}
-
-CODA MULTI-FILE / MULTI-ATTIVITÀ (queueState):
-${queueText}
-
-${body.lastReadBack ? `TESTO ESATTO LETTO CON READ-BACK (read_selection):\n"${String(body.lastReadBack).slice(0, 900)}"\n` : ''}
-MEMORIA PERSISTENTE (SCRATCHPAD DELLO STEP PRECEDENTE):
-${body.scratchpad ? String(body.scratchpad).slice(0, 3000) : '(Vuoto — questo è il primo step: analizza tutto lo schermo HD, costruisci il piano completo e popola scratchpad e queueState se ci sono più file!)'}
-
-STORICO AZIONI RECENTI:
-${historyText}
-
-ESITO ULTIMO STEP:
-${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 1200) : 'Nessuna azione eseguita ancora.'}
-
-Analizza lo screenshot HD allegato (con griglia 0..1000), aggiorna scratchpad e queueState, e restituisci il JSON del passo esatto da eseguire adesso.`;
-
-      const runPlannerInteraction = async (level: 'low' | 'medium' | 'high') =>
+      const runPlannerInteraction = async (level: 'minimal' | 'low' | 'medium') =>
         ai.interactions.create({
           model: 'gemini-helium',
           system_instruction: systemInstruction,
@@ -1078,11 +1051,22 @@ Analizza lo screenshot HD allegato (con griglia 0..1000), aggiorna scratchpad e 
 
       let interaction;
       try {
-        interaction = await runPlannerInteraction(thinkingLevel);
+        const primaryBudgetMs = thinkingLevel === 'minimal' ? 24000 : 18000;
+        interaction = await withTimeout(
+          runPlannerInteraction(thinkingLevel),
+          primaryBudgetMs,
+          `agent-step(${thinkingLevel})`
+        );
       } catch (firstErr: unknown) {
-        console.warn('Primary /api/agent-step interaction failed, retrying with medium/low thinking:', firstErr);
-        const fallbackLevel = thinkingLevel === 'high' ? 'medium' : 'low';
-        interaction = await runPlannerInteraction(fallbackLevel);
+        console.warn(
+          `Primary /api/agent-step (${thinkingLevel}) failed or timed out, falling back immediately to minimal:`,
+          firstErr instanceof Error ? firstErr.message : firstErr
+        );
+        interaction = await withTimeout(
+          runPlannerInteraction('minimal'),
+          24000,
+          'agent-step(minimal-fallback)'
+        );
       }
 
       const rawText = interaction.output_text?.trim();

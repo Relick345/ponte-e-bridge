@@ -187,7 +187,7 @@ export async function renderCoordinateGridOnImage(dataUrl: string): Promise<stri
   }
 
   ctx.restore();
-  return canvas.toDataURL('image/jpeg', 0.88);
+  return canvas.toDataURL('image/jpeg', 0.82);
 }
 
 /**
