@@ -131,6 +131,7 @@ const SKILL_AGENZIA_ENTRATE_PORTALE: AgentSkillPlugin = {
       h
     ),
   prompt: `[SKILL: AGENZIA DELLE ENTRATE PRO — FATTURE E CORRISPETTIVI 2026, CASSETTO FISCALE, F24 & BOLLO]
+0. UN SALTO = UNO STEP (MAI ALLA CIECA): login/invio credenziali, invio ricerca/filtri, apertura dettaglio fattura, cambio pagina tabella, passaggio AdE <-> e-Bridge sono tutti "salti" — fermati lì, guarda lo screenshot fresco prima di continuare. Esempio ciclo completo: Step1 verifica/apri portale -> Step2 login (poi STOP, attendi caricamento) -> Step3 imposta filtri -> Step4 invio ricerca (poi STOP) -> Step5 (nuovo screenshot) apri dettaglio fattura -> Step6 scarica XML -> Step7 passa a e-Bridge (manage_window focus) -> Step8 incolla/verifica dati. Solo azioni sulla STESSA schermata (es. compilare 2 campi vicini) si possono unire in 1 step.
 1. ACCESSO AREA RISERVATA (Fisconline / Entratel / SPID / CIE / CNS):
    - Vai su https://ivaservizi.agenziaentrate.gov.it/portale/ (oppure https://telematici.agenziaentrate.gov.it per Cassetto Fiscale / F24 / Ricevute) con key_sequence Ctrl+L -> URL -> Enter.
    - Se compare login e nei DETTAGLI ci sono Codice Utente e Password Fisconline/Entratel: seleziona tab "Entratel / Fisconline", compila i due campi con zoom_click + useUnicode=true (MAI inventare credenziali!).
@@ -165,6 +166,7 @@ const SKILL_BUFFETTI_EBRIDGE_CONTABILITA: AgentSkillPlugin = {
       h
     ),
   prompt: `[SKILL: BUFFETTI e-BRIDGE PRO (DYLOG / LOCALE & RDP) — CONTABILITÀ & FATTURE]
+0. UN SALTO = UNO STEP (MAI ALLA CIECA): apertura/cambio maschera (es. da elenco a Prima Nota), F2 che apre una tabella di ricerca collegata, salvataggio/registrazione, cambio fattura nel lotto sono tutti "salti" — fermati lì, il prossimo step guarda lo screenshot fresco. Solo compilare più campi vicini nella STESSA griglia (es. Data->Causale->Conto con INVIO) si può fare in 1 step: lì il layout non cambia, quindi è sicuro concatenare.
 1. AVVIO, DITTA, ESERCIZIO & AFFIANCAMENTO:
    - Porta in primo piano Buffetti e-Bridge / Desktop Remoto (mstsc.exe) o affiancalo a destra con manage_window(windowAction:"snap_right", target:"<e-Bridge/RDP>") con AdE a sinistra (snap_left).
    - Controlla SEMPRE nella barra alta di e-Bridge: Codice Ditta, Ragione Sociale e Anno/Esercizio contabile prima di modificare qualsiasi movimento!
