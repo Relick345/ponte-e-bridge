@@ -93,7 +93,6 @@ export interface AgentActionItem {
   windowAction?: 'focus' | 'maximize' | 'minimize' | 'close' | 'snap_left' | 'snap_right';
   target?: string;
   closeAll?: boolean;
-  appKey?: string;
   note?: string;
   waitMs?: number;
   maxWaitMs?: number;
@@ -732,7 +731,6 @@ async function executeSingleAgentAction(
     const res = await deps.postBridgeAction(
       '/ui/remember-location',
       {
-        appKey: String(action.appKey || action.target || ''),
         label: String(action.label || ''),
         x: Number(action.x ?? -1),
         y: Number(action.y ?? -1),

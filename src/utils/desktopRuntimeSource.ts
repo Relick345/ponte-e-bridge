@@ -564,9 +564,16 @@ class DesktopBridgeApi:
         except Exception:
             pass
 
+    def _foreground_app_key(self) -> str:
+        """Deriva la stessa chiave app usata da get_foreground_controls per recall_ui_hints, cosi'
+        remember_location salva sotto l'identico identificatore che verra' poi usato per il recupero
+        (mai fidarsi di una stringa inventata dal modello: finestre diverse o nomi processo diversi
+        da quelli immaginati dall'IA renderebbero i salvataggi irrecuperabili in silenzio)."""
+        fg = self._get_foreground_info()
+        return str(fg.get("processName") or (fg.get("title") or "").split(" ")[0] or "generico")
+
     def remember_location(
         self,
-        app_key: str = "",
         label: str = "",
         x: int = -1,
         y: int = -1,
@@ -574,11 +581,13 @@ class DesktopBridgeApi:
     ) -> dict:
         """Salva in modo permanente (tra una sessione e l'altra) la posizione normalizzata 0..1000 di un
         elemento UI gia' individuato con successo (es. 'e-bridge::Salva fattura' -> x,y), cosi' la prossima
-        volta l'IA puo' andarci direttamente invece di dover rifare vision/zoom da zero."""
-        key_app = str(app_key or "generico").strip().lower()[:80]
+        volta l'IA puo' andarci direttamente invece di dover rifare vision/zoom da zero. La chiave app e'
+        sempre derivata dalla finestra realmente in primo piano in questo momento, MAI da un nome inventato
+        dal modello, cosi' combacia sempre con quella usata da get_foreground_controls per il recupero."""
+        key_app = str(self._foreground_app_key() or "generico").strip().lower()[:80]
         key_label = str(label or "").strip().lower()[:120]
         if not key_label or x < 0 or y < 0:
-            return {"ok": False, "error": "app_key, label, x e y sono obbligatori per ricordare una posizione."}
+            return {"ok": False, "error": "label, x e y sono obbligatori per ricordare una posizione."}
 
         memory = self._load_ui_memory()
         bucket = memory.setdefault(key_app, {})
@@ -1460,7 +1469,7 @@ class DesktopBridgeApi:
                 if len(uia_controls) > len(controls):
                     controls = uia_controls
                     source = "uia"
-            app_key = str(fg.get("processName") or (fg.get("title") or "").split(" ")[0] or "generico")
+            app_key = str(fg.get("processName") or (fg.get("title") or "").split(" ")[0] or "generico")  # stessa logica di _foreground_app_key, su fg gia' letto qui
             remembered_hints = self.recall_ui_hints(app_key)
             return {
                 "ok": True,
@@ -2071,13 +2080,20 @@ class DesktopBridgeApi:
                     ]
 
                 MONITOR_DEFAULTTONEAREST = 2
+                user32.MonitorFromWindow.restype = wintypes.HANDLE
                 monitor_handle = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                if not monitor_handle:
+                    raise RuntimeError("MonitorFromWindow ha restituito un handle nullo")
                 info = _MonitorInfo()
                 info.cbSize = ctypes.sizeof(_MonitorInfo)
-                user32.GetMonitorInfoW(monitor_handle, ctypes.byref(info))
+                user32.GetMonitorInfoW.restype = wintypes.BOOL
+                if not user32.GetMonitorInfoW(monitor_handle, ctypes.byref(info)):
+                    raise RuntimeError("GetMonitorInfoW fallito, impossibile leggere l'area di lavoro del monitor")
                 work = info.rcWork
                 work_w = int(work.right - work.left)
                 work_h = int(work.bottom - work.top)
+                if work_w <= 0 or work_h <= 0:
+                    raise RuntimeError(f"Area di lavoro del monitor non valida ({work_w}x{work_h})")
                 half_w = work_w // 2
                 new_x = int(work.left) if act == "snap_left" else int(work.left) + half_w
                 SWP_NOZORDER = 0x0004
@@ -3154,7 +3170,6 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                 self._send_json(200, res)
             elif route == "/ui/remember-location":
                 res = api.remember_location(
-                    app_key=str(body.get("appKey") or ""),
                     label=str(body.get("label") or ""),
                     x=int(body.get("x", -1)),
                     y=int(body.get("y", -1)),

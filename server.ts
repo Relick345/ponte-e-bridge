@@ -1099,7 +1099,7 @@ ${skillSelection.promptBlock}
 - press_keys: {type,label,keys:["ctrl","f"],repeat?:1}
 - scroll: {type,label,x,y,direction:"down"|"up",amount?:5}
 - manage_window: {type,label,windowAction:"focus"|"maximize"|"minimize"|"close"|"snap_left"|"snap_right",target,closeAll?:false} (snap_left/snap_right affiancano la finestra a META schermo — usali per confrontare AdE ed e-Bridge fianco a fianco!)
-- remember_location: {type,label,appKey,x,y,note?} (SALVA PERMANENTEMENTE su disco la posizione 0..1000 di un campo/pulsante appena trovato con successo, es. appKey:"e-bridge",label:"pulsante salva fattura". La prossima volta che vedi "LIBRERIA POSIZIONI CONOSCIUTE" nel prompt con questo label, vacci DIRETTAMENTE invece di rifare vision da zero!)
+- remember_location: {type,label,x,y,note?} (SALVA PERMANENTEMENTE su disco la posizione 0..1000 di un campo/pulsante appena trovato con successo, es. label:"pulsante salva fattura". La chiave dell'app viene rilevata automaticamente dalla finestra realmente in primo piano, non va indicata. La prossima volta che vedi "LIBRERIA POSIZIONI CONOSCIUTE" nel prompt con questo label, vacci DIRETTAMENTE invece di rifare vision da zero!)
 - open_app: {type,label,target} | wait: {type,label,waitMs:1000}
 
 MAI status="done" finché esistono elementi pending/active in queueState o senza verifica visiva finale (finalAuditPassed:true, actions:[]).`;
