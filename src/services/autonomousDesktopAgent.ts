@@ -2,7 +2,7 @@ import { ControlMode, RdpSpeed } from '../types/invoice';
 import { AgentQueueItem, ForegroundControlBox, ForegroundWindowRect } from '../utils/agentSkills';
 import { CropBoundsNorm, mapCropLocalToGlobal } from '../utils/microZoomMath';
 import { resolveApiUrl } from './apiConfig';
-import { AiLearnedInsightInput, uiLearningMemory } from './uiLearningMemory';
+import { AiLearnedInsightInput, LearnedPromptHint, uiLearningMemory } from './uiLearningMemory';
 import {
   computeScreenDiffPercent,
   DesktopScreenshotMeta,
@@ -495,6 +495,38 @@ async function resolveMicroZoomCoords(
   };
 }
 
+function simpleLabelKey(label: string): string {
+  return label
+    .toLowerCase()
+    .replace(/[^a-z0-9àèéìòù]+/gi, ' ')
+    .trim();
+}
+
+/**
+ * shortcut: trusts a remembered click spot only when the model's OWN fresh guess already
+ * landed within 15/1000 of it (both agree) AND it was confirmed right 3+ times with zero
+ * misses (confidence>=90) — skips the extra micro-zoom vision round-trip in that narrow case.
+ * Upgrade: replace with a real crop-match (compare actual pixels, not just coordinates) if
+ * this coordinate-only heuristic ever causes a wrong click in practice.
+ */
+function findTrustedHintNear(
+  label: string,
+  coarseX: number,
+  coarseY: number,
+  hints: LearnedPromptHint[]
+): LearnedPromptHint | null {
+  const key = simpleLabelKey(label);
+  if (!key) return null;
+  for (const hint of hints) {
+    if (hint.confidence < 90 || hint.hits < 3) continue;
+    if (typeof hint.x !== 'number' || typeof hint.y !== 'number') continue;
+    if (simpleLabelKey(hint.label) !== key) continue;
+    const dist = Math.hypot(hint.x - coarseX, hint.y - coarseY);
+    if (dist <= 15) return hint;
+  }
+  return null;
+}
+
 interface ActionExecutionResult {
   ok: boolean;
   detail: string;
@@ -511,7 +543,8 @@ async function executeSingleAgentAction(
   speedMode: RdpSpeed,
   baselineFrame: string | null,
   callbacks: AutonomousRunCallbacks,
-  deps: AutonomousEngineDeps
+  deps: AutonomousEngineDeps,
+  trustedHints: LearnedPromptHint[] = []
 ): Promise<ActionExecutionResult> {
   const timings = getSpeedTimings(speedMode);
   const label = action.label || action.type;
@@ -790,11 +823,14 @@ async function executeSingleAgentAction(
   if (action.type === 'zoom_click') {
     const coarseX = Number(action.x ?? 500);
     const coarseY = Number(action.y ?? 500);
-    const refined = await resolveMicroZoomCoords(coarseX, coarseY, label, deps);
+    const trusted = findTrustedHintNear(label, coarseX, coarseY, trustedHints);
+    const refined = trusted
+      ? { x: trusted.x as number, y: trusted.y as number, zoomed: false, confidence: trusted.confidence / 100 }
+      : await resolveMicroZoomCoords(coarseX, coarseY, label, deps);
     callbacks.onTargetLocated?.({
       x: refined.x,
       y: refined.y,
-      label: refined.zoomed ? `Zoom 4x: ${label}` : label,
+      label: trusted ? `Memoria: ${label}` : refined.zoomed ? `Zoom 4x: ${label}` : label,
       ok: true,
     });
     const cRes = await deps.postBridgeAction('/action/click', {
@@ -808,7 +844,7 @@ async function executeSingleAgentAction(
     return {
       ok: cRes.ok,
       detail: cRes.ok
-        ? `${refined.zoomed ? 'Micro-Zoom 4x ' : ''}${action.tripleClick ? 'Triplo ' : ''}Click (${refined.x},${refined.y}) — ${label}`
+        ? `${trusted ? 'Memoria (no re-scan) ' : refined.zoomed ? 'Micro-Zoom 4x ' : ''}${action.tripleClick ? 'Triplo ' : ''}Click (${refined.x},${refined.y}) — ${label}`
         : `Errore Micro-Zoom click: ${cRes.error || ''}`,
       resolvedCoords: { x: refined.x, y: refined.y },
     };
@@ -1536,7 +1572,7 @@ export async function runAutonomousDesktopLoop(
         lastClickAction = act;
       }
 
-      const res = await executeSingleAgentAction(act, cp.speedMode, hdImg, callbacks, deps);
+      const res = await executeSingleAgentAction(act, cp.speedMode, hdImg, callbacks, deps, learnedKnowledge.hints);
       if (!res.ok) allOk = false;
       if (res.ok && act.type === 'remember_location' && typeof act.x === 'number' && typeof act.y === 'number') {
         uiLearningMemory.learnElement({
