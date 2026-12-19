@@ -120,6 +120,8 @@ export interface AgentStepApiResponse {
   finalAuditPassed: boolean;
   userMessage: string;
   actions: AgentActionItem[];
+  /** Which AI provider actually answered this step ('gemini' normally, 'claude' only on automatic fallback). */
+  plannerProvider?: 'gemini' | 'claude';
 }
 
 export interface AutonomousRunCallbacks {
@@ -146,11 +148,6 @@ export interface AutonomousEngineDeps {
     timeoutMs?: number,
     opts?: { maxSide?: number; quality?: number }
   ) => Promise<string | null>;
-  fetchScreenshotWithMeta?: (
-    hd?: boolean,
-    timeoutMs?: number,
-    opts?: { maxSide?: number; quality?: number }
-  ) => Promise<DesktopScreenshotMeta | null>;
   fetchScreenshotWithMeta?: (
     hd?: boolean,
     timeoutMs?: number,

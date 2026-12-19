@@ -14,6 +14,7 @@ import {
   Type,
 } from '@google/genai';
 import type { FunctionDeclaration, LiveServerMessage } from '@google/genai';
+import Anthropic from '@anthropic-ai/sdk';
 import { APP_RELEASE_DATE, APP_RELEASE_NOTES, APP_VERSION } from './src/version.ts';
 import { buildAppDesktopPy } from './src/utils/desktopRuntimeSource.ts';
 import { selectActiveSkillPlugins } from './src/utils/agentSkills.ts';
@@ -39,6 +40,61 @@ const liveAi = new GoogleGenAI({
   apiVersion: 'v1beta',
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
+
+// Secondary planner provider (opt-in): used ONLY as an automatic fallback for /api/agent-step
+// when Gemini fails or times out twice in a row. Absent ANTHROPIC_API_KEY, behavior is 100%
+// identical to the Gemini-only path (no new failure modes introduced).
+const anthropicClient = process.env.ANTHROPIC_API_KEY
+  ? new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY })
+  : null;
+const CLAUDE_PLANNER_MODEL = process.env.CLAUDE_PLANNER_MODEL || 'claude-sonnet-5-5';
+
+/**
+ * Runs one autonomous-agent planning step on Claude, used as a fallback when the Gemini
+ * planner fails or times out. Mirrors the Gemini call's inputs/outputs so the caller can
+ * treat both providers interchangeably (same `{ output_text }` shape, same JSON contract
+ * enforced purely via the shared system/user prompt).
+ */
+async function runClaudeAgentStep(
+  systemInstruction: string,
+  userPrompt: string,
+  imgBase64: string,
+  mimeType: string
+): Promise<{ output_text: string }> {
+  if (!anthropicClient) {
+    throw new Error('Claude non configurato (ANTHROPIC_API_KEY mancante sul server).');
+  }
+  const safeMediaType = (
+    ['image/jpeg', 'image/png', 'image/webp'] as const
+  ).includes(mimeType as 'image/jpeg' | 'image/png' | 'image/webp')
+    ? (mimeType as 'image/jpeg' | 'image/png' | 'image/webp')
+    : 'image/jpeg';
+
+  const response = await anthropicClient.messages.create({
+    model: CLAUDE_PLANNER_MODEL,
+    max_tokens: 1500,
+    system: systemInstruction,
+    messages: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'image',
+            source: { type: 'base64', media_type: safeMediaType, data: imgBase64 },
+          },
+          {
+            type: 'text',
+            text: `${userPrompt}\n\nRispondi ESCLUSIVAMENTE con un oggetto JSON valido (nessun markdown, nessun testo fuori dal JSON).`,
+          },
+        ],
+      },
+    ],
+  });
+
+  const textBlock = response.content.find((block) => block.type === 'text');
+  const output_text = textBlock && 'text' in textBlock ? textBlock.text : '';
+  return { output_text };
+}
 
 interface CompareScreenRequest {
   mode: 'split_single' | 'dual_images' | 'image_and_xml';
@@ -1065,7 +1121,8 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
           store: false,
         });
 
-      let interaction;
+      let interaction: { output_text?: string };
+      let plannerProvider: 'gemini' | 'claude' = 'gemini';
       try {
         const primaryBudgetMs = thinkingLevel === 'minimal' ? 24000 : 18000;
         interaction = await withTimeout(
@@ -1078,11 +1135,25 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
           `Primary /api/agent-step (${thinkingLevel}) failed or timed out, falling back immediately to minimal:`,
           firstErr instanceof Error ? firstErr.message : firstErr
         );
-        interaction = await withTimeout(
-          runPlannerInteraction('minimal'),
-          24000,
-          'agent-step(minimal-fallback)'
-        );
+        try {
+          interaction = await withTimeout(
+            runPlannerInteraction('minimal'),
+            24000,
+            'agent-step(minimal-fallback)'
+          );
+        } catch (secondErr: unknown) {
+          if (!anthropicClient) throw secondErr;
+          console.warn(
+            'Gemini planner failed twice in /api/agent-step, falling back to Claude:',
+            secondErr instanceof Error ? secondErr.message : secondErr
+          );
+          interaction = await withTimeout(
+            runClaudeAgentStep(systemInstruction, userPrompt, img, mime),
+            30000,
+            'agent-step(claude-fallback)'
+          );
+          plannerProvider = 'claude';
+        }
       }
 
       const rawText = interaction.output_text?.trim();
@@ -1138,6 +1209,7 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
         finalAuditPassed: status === 'done' ? Boolean(parsed.finalAuditPassed) : false,
         userMessage: String(parsed.userMessage || ''),
         actions: clampedActions,
+        plannerProvider,
       });
     } catch (err: unknown) {
       const errObj = err as { status?: number; message?: string };

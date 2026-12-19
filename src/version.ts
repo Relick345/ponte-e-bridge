@@ -1,7 +1,7 @@
-export const APP_VERSION = '2.10.0';
+export const APP_VERSION = '2.11.0';
 export const APP_RELEASE_DATE = '2026-12-19';
 export const APP_RELEASE_NOTES =
-  'Precisione 1:1 al singolo pixel su monitor 2K/4K con DPI scaling (SetCursorPos + SendInput Win32 Per-Monitor V2), bordo blu invisibile negli screenshot AI (WDA_EXCLUDEFROMCAPTURE), cursore reale del mouse sempre visibile all AI, griglia pulita solo sui bordi esterni, protezione Ctrl+A in Gestione attività, lettura nativa di file reali (.xlsx, .xml FatturaPA, .csv), scrittura diretta COM su Excel Desktop e navigazione logica a TAB per Buffetti e-Bridge.';
+  'Motore AI più affidabile: fallback automatico su Claude se Gemini fallisce o va in timeout due volte di seguito (opzionale, configurabile). Ispezione reale UI Automation per le app moderne di Windows 11 (Gestione attività, Impostazioni) che prima causavano clic sbagliati, con ritorno automatico a EnumChildWindows per le app classiche. Guardia anti-Ctrl+A estesa anche a Esplora File e Impostazioni (prima copriva solo Gestione attività). Estrazione reale del payload XML dalle buste firmate .xml.p7m anche nel runtime desktop Python (prima solo lato browser). Disambiguazione del codice Natura IVA mancante basata su righe analoghe o riferimento normativo invece di un default fisso N2.2, con richiesta di verifica manuale quando nessun indizio è disponibile. Nuovo pannello di avanzamento coda multi-fattura nella vista Live. Rimossa duplicazione di codice morto nel router delle azioni desktop e corretti due avvisi di sintassi nel Python generato.';
 
 /**
  * Compares two semantic version strings (e.g. "2.5.0" vs "2.4.0").

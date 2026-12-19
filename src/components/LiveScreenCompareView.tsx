@@ -10,6 +10,7 @@ import {
   Gauge,
   Laptop,
   LayoutGrid,
+  ListOrdered,
   Loader2,
   Mic,
   Monitor,
@@ -1638,6 +1639,43 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                   </button>
                 </>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* Coda multi-fattura/file: visibile solo quando l'agente sta lavorando un batch (2+ elementi) */}
+        {autonomousCp && Array.isArray(autonomousCp.queueState) && autonomousCp.queueState.length > 1 && (
+          <div className="border-t border-slate-100 dark:border-slate-800/80 px-4 py-2.5 bg-slate-50/60 dark:bg-slate-950/25">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+              <ListOrdered className="h-3.5 w-3.5" />
+              Coda fatture/file (
+              {autonomousCp.queueState.filter((q) => q.status === 'done').length}/{autonomousCp.queueState.length} completati)
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {autonomousCp.queueState.map((q) => (
+                <span
+                  key={q.id}
+                  title={q.note || q.name}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium max-w-[220px] ${
+                    q.status === 'done'
+                      ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                      : q.status === 'active'
+                      ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-800 dark:text-indigo-300'
+                      : q.status === 'failed'
+                      ? 'border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-300'
+                      : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {q.status === 'done' ? (
+                    <Check className="h-3 w-3 shrink-0" />
+                  ) : q.status === 'active' ? (
+                    <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                  ) : q.status === 'failed' ? (
+                    <AlertCircle className="h-3 w-3 shrink-0" />
+                  ) : null}
+                  <span className="truncate">{q.name}</span>
+                </span>
+              ))}
             </div>
           </div>
         )}
