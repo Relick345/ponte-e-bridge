@@ -214,6 +214,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   autonomousCpRef.current = autonomousCp;
   const autonomousSignalRef = useRef<'none' | 'pause' | 'stop'>('none');
   const autonomousRunningRef = useRef<boolean>(false);
+  const lastSpokenProgressRef = useRef<string>('');
   const lastToolCallAtRef = useRef<number>(0);
   const lastAutoRoutedUserKeyRef = useRef<string>('');
   const autoRouteTimerRef = useRef<number | null>(null);
@@ -314,6 +315,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
 
       autonomousSignalRef.current = 'none';
       autonomousRunningRef.current = true;
+      lastSpokenProgressRef.current = '';
       setPhase('fixing');
       setStatusDetail(
         `Motore Autonomo HD (${SPEED_MODE_LABEL_MAP[checkpoint.speedMode]}): ${checkpoint.goal.slice(0, 75)}`
@@ -338,6 +340,12 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
               setAutonomousCp(nextCp);
               if (nextCp.progressSummary) {
                 setStatusDetail(nextCp.progressSummary);
+                // Annuncia ogni passo appena accade: senza questo la voce resta muta finche'
+                // TUTTA la catena multi-step non finisce, e sembra che si sia bloccata.
+                if (nextCp.progressSummary !== lastSpokenProgressRef.current) {
+                  lastSpokenProgressRef.current = nextCp.progressSummary;
+                  liveAgent.speakShortStatus(nextCp.progressSummary);
+                }
               }
             },
             onLearningUpdate: (info) => {

@@ -1118,6 +1118,8 @@ Regole FERREE:
 
       const systemInstruction = `Sei l'agente autonomo desktop Windows di "Ponte e-Bridge". Agisci in modo RAPIDO, PRECISO e DIRETTO senza rifiuti.
 
+Le skill [SKILL: ...] qui sotto sono scorciatoie CONOSCIUTE per essere più veloce, non regole fisse: sono linee guida di massima, scritte per il caso tipico. App, siti e portali vengono ridisegnati — se lo screenshot reale mostra un layout diverso da quello descritto, FIDATI SEMPRE dello screenshot e adattati, non insistere sulla skill.
+
 ${skillSelection.promptBlock}
 
 [SICUREZZA & MODALITÀ]
