@@ -16,6 +16,10 @@ import {
 
 const CHECKPOINT_STORAGE_KEY = 'ponte_autonomous_checkpoint_v1';
 
+/** Labels whose click must never be repeated automatically: firing them twice posts, pays or deletes twice. */
+const IRREVERSIBLE_LABEL_PATTERN =
+  /(salva|registra|conferma|invia|trasmett|paga|elimina|cancella|rimuovi|svuota|approva|firma|protocoll)/i;
+
 export type AutonomousTaskStatus =
   | 'idle'
   | 'running'
@@ -1515,6 +1519,10 @@ export async function runAutonomousDesktopLoop(
 
     commit({ progressSummary: plan.progressSummary || `Step ${cp.stepCount}: ${actions[0].label}` });
 
+    // Only a hover inside THIS step may leave a pending Salva target: a stale one from an
+    // earlier step would be clicked blind on whatever screen is showing by the time the user confirms.
+    cp.pendingSaveTarget = null;
+
     const stepDetails: string[] = [];
     let allOk = true;
     let lastTypingAction: AgentActionItem | null = null;
@@ -1589,10 +1597,9 @@ export async function runAutonomousDesktopLoop(
       if (
         res.ok &&
         res.resolvedCoords &&
-        (act.type === 'click' ||
-          act.type === 'zoom_click' ||
-          act.type === 'click_and_type' ||
-          act.type === 'hover')
+        // hover is deliberately excluded: hovering proves nothing was clicked, so an unrelated
+        // tooltip or animation must not reinforce it as a verified target.
+        (act.type === 'click' || act.type === 'zoom_click' || act.type === 'click_and_type')
       ) {
         executedUiTargets.push({
           label: act.label,
@@ -1631,6 +1638,19 @@ export async function runAutonomousDesktopLoop(
         };
       }
 
+      if (!res.ok && i < actions.length - 1) {
+        // A failed action leaves the screen in an unknown state: the rest of the batch would
+        // run blind, typing into the wrong field or clicking Salva on the wrong record.
+        const skipped = actions.length - i - 1;
+        stepDetails.push(`BATCH INTERROTTO: salto le ${skipped} azioni successive dopo l'errore.`);
+        callbacks.onActionLog({
+          ok: false,
+          toolName: 'batch_stop',
+          label: `[Step ${cp.stepCount}] Batch fermato dopo "${act.label}" fallita — ${skipped} azioni annullate per sicurezza.`,
+        });
+        break;
+      }
+
       if (i < actions.length - 1) {
         await deps.sleep(timings.betweenActionsMs);
       }
@@ -1659,7 +1679,8 @@ export async function runAutonomousDesktopLoop(
       actions.length === 1 &&
       lastClickAction &&
       typeof lastClickAction.x === 'number' &&
-      typeof lastClickAction.y === 'number'
+      typeof lastClickAction.y === 'number' &&
+      !IRREVERSIBLE_LABEL_PATTERN.test(lastClickAction.label || '')
     ) {
       const zoomRetryAct: AgentActionItem = {
         ...lastClickAction,
@@ -1671,6 +1692,16 @@ export async function runAutonomousDesktopLoop(
         toolName: 'zoom_click_auto',
         label: `[Auto Micro-Zoom 4x] ${zoomRes.detail}`,
       });
+      // Learn where the retry actually landed, not the coordinates that missed.
+      if (zoomRes.ok && zoomRes.resolvedCoords) {
+        const missedLabel = lastClickAction.label;
+        for (const t of executedUiTargets) {
+          if (t.label === missedLabel) {
+            t.x = zoomRes.resolvedCoords.x;
+            t.y = zoomRes.resolvedCoords.y;
+          }
+        }
+      }
       await deps.sleep(timings.postStepWaitMs);
       afterImg = await deps.fetchScreenshot(false, 2500);
       diff = await deps.computeDiff(hdImg, afterImg);
@@ -1678,8 +1709,20 @@ export async function runAutonomousDesktopLoop(
     } else if (
       !diff.changed &&
       actions.length === 1 &&
+      lastClickAction &&
+      IRREVERSIBLE_LABEL_PATTERN.test(lastClickAction.label || '')
+    ) {
+      // Never fire Salva/Registra/Invia/Elimina twice on our own initiative: the visual change
+      // of a successful save can sit under the diff threshold, so a retry here could double-post.
+      stepDetails.push(
+        `NESSUN RE-CLICK AUTOMATICO su "${lastClickAction.label}" (azione non annullabile): verifica allo step successivo.`
+      );
+    } else if (
+      !diff.changed &&
+      actions.length === 1 &&
       lastTypingAction &&
       !lastTypingAction.useUnicode &&
+      lastTypingAction.replaceExisting !== false &&
       (lastTypingAction.type === 'excel_set_cell' ||
         lastTypingAction.type === 'zoom_set_cell' ||
         lastTypingAction.type === 'click_and_type')
@@ -1714,7 +1757,9 @@ export async function runAutonomousDesktopLoop(
     } else {
       consecutiveNoChange = 0;
       // Automatic Reinforcement Learning: every verified UI target that caused a real screen change is learned & sharpened!
-      if (diff.changed && foregroundWindow && executedUiTargets.length > 0) {
+      // afterImg must exist: computeDiff reports changed=true when a screenshot is missing, and a
+      // failed capture is not proof that the click landed — learning from it poisons the memory.
+      if (afterImg && diff.changed && foregroundWindow && executedUiTargets.length > 0) {
         let reinforced = 0;
         for (const t of executedUiTargets) {
           const okLearn = uiLearningMemory.learnElement({

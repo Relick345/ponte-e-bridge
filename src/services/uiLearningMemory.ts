@@ -586,15 +586,21 @@ class UiLearningMemoryManager {
     let changed = false;
 
     profile.items = profile.items.filter((it) => {
-      const sameLabel = normKey && normalizeLabelKey(it.label) === normKey;
-      const samePoint =
+      const sameLabel = Boolean(normKey) && normalizeLabelKey(it.label) === normKey;
+      const knowsBothPoints =
         typeof x === 'number' &&
         typeof y === 'number' &&
         typeof it.x === 'number' &&
-        typeof it.y === 'number' &&
-        Math.abs(it.x - x) <= 18 &&
-        Math.abs(it.y - y) <= 18;
-      if (!sameLabel && !samePoint) return true;
+        typeof it.y === 'number';
+      const samePoint =
+        knowsBothPoints &&
+        Math.abs((it.x as number) - (x as number)) <= 18 &&
+        Math.abs((it.y as number) - (y as number)) <= 18;
+      // Punish only the entry that this miss can actually be blamed on: same label, and — when
+      // both points are known — the same spot. A wrong guess elsewhere on screen must not
+      // decay the correct remembered position, and a near miss must not hit unrelated labels.
+      const blamable = sameLabel && (!knowsBothPoints || samePoint);
+      if (!blamable) return true;
       it.misses += 1;
       it.confidence = calcConfidence(it.hits, it.misses, it.source);
       it.updatedAt = new Date().toISOString();
