@@ -37,6 +37,39 @@ export function isIrreversibleLabel(label: string | undefined): boolean {
   return IRREVERSIBLE_LABEL_PATTERN.test(normalized);
 }
 
+/**
+ * Set-of-Marks grounding (the control-annotation step of Microsoft UFO2): the planner names a
+ * control id from the OS accessibility list and we click its exact center, instead of the model
+ * estimating pixel coordinates from the screenshot. Picking an id is a far easier task for a
+ * vision model than regressing coordinates, and the OS rect is ground truth.
+ */
+export function resolveControlTarget(
+  act: AgentActionItem,
+  controls: ForegroundControlBox[]
+): { action: AgentActionItem; error?: string } {
+  if (!act.targetId) return { action: act };
+  const wanted = String(act.targetId).trim().toLowerCase();
+  const ctrl = controls.find((c) => String(c.id).toLowerCase() === wanted);
+  if (!ctrl) {
+    // Ids are only valid for the screenshot they came with; fall back to x,y if the model gave them.
+    if (typeof act.x === 'number' && typeof act.y === 'number') return { action: act };
+    return { action: act, error: `Controllo "${act.targetId}" non presente nella lista di questo step: usa x,y dallo screenshot.` };
+  }
+  if (ctrl.enabled === false) {
+    return { action: act, error: `Controllo "${act.targetId}" (${ctrl.text || ctrl.className}) è disattivato: un click non avrebbe effetto.` };
+  }
+  return {
+    action: {
+      ...act,
+      x: ctrl.x,
+      y: ctrl.y,
+      // The OS rect is already exact, so the extra Micro-Zoom vision round-trip is pure latency.
+      type: act.type === 'zoom_click' ? 'click' : act.type,
+      label: act.label || ctrl.text || ctrl.className,
+    },
+  };
+}
+
 /** Actions that only read: if one of these fails the screen is untouched, so the batch may go on. */
 const READ_ONLY_ACTION_TYPES = new Set([
   'read_selection',
@@ -106,6 +139,8 @@ export interface AgentActionItem {
     | 'open_app'
     | 'wait';
   label: string;
+  /** Id of a control from this step's UIA/Win32 list (e.g. "c3"): its exact center replaces x,y. */
+  targetId?: string;
   x?: number;
   y?: number;
   fromX?: number;
@@ -167,7 +202,7 @@ export interface AgentStepApiResponse {
   userMessage: string;
   actions: AgentActionItem[];
   /** Which AI provider actually answered this step ('gemini' normally, 'claude' only on automatic fallback). */
-  plannerProvider?: 'gemini' | 'claude';
+  plannerProvider?: 'gemini' | 'claude' | 'openai-compat';
 }
 
 export interface AutonomousRunCallbacks {
@@ -1589,7 +1624,8 @@ export async function runAutonomousDesktopLoop(
         };
       }
 
-      const act = actions[i];
+      const resolved = resolveControlTarget(actions[i], foregroundControls);
+      const act = resolved.action;
       if (
         act.type !== 'wait' &&
         act.type !== 'wait_until_settled' &&
@@ -1613,7 +1649,9 @@ export async function runAutonomousDesktopLoop(
         lastClickAction = act;
       }
 
-      const res = await executeSingleAgentAction(act, cp.speedMode, hdImg, callbacks, deps, learnedKnowledge.hints);
+      const res: ActionExecutionResult = resolved.error
+        ? { ok: false, detail: resolved.error }
+        : await executeSingleAgentAction(act, cp.speedMode, hdImg, callbacks, deps, learnedKnowledge.hints);
       if (!res.ok) allOk = false;
       if (res.ok && act.type === 'remember_location' && typeof act.x === 'number' && typeof act.y === 'number') {
         uiLearningMemory.learnElement({

@@ -115,6 +115,58 @@ async function runClaudeAgentStep(
   return { output_text };
 }
 
+// Third planner provider (opt-in, free-friendly): any OpenAI-compatible /chat/completions
+// endpoint with vision — e.g. OpenRouter ":free" Qwen-VL models or a local Ollama
+// ("http://127.0.0.1:11434/v1"). Used only as the LAST fallback, after Gemini (and Claude if set).
+// shortcut: free tiers are rate-limited (OpenRouter ~20 req/min, 50/day), so it is a rescue path, not the main planner.
+const OPENAI_COMPAT_BASE_URL = (process.env.OPENAI_COMPAT_BASE_URL || '').trim().replace(/\/+$/, '');
+const OPENAI_COMPAT_API_KEY = (process.env.OPENAI_COMPAT_API_KEY || '').trim();
+const OPENAI_COMPAT_MODEL = (process.env.OPENAI_COMPAT_MODEL || '').trim();
+const openAiCompatEnabled = Boolean(OPENAI_COMPAT_BASE_URL && OPENAI_COMPAT_MODEL);
+
+async function runOpenAiCompatAgentStep(
+  systemInstruction: string,
+  userPrompt: string,
+  imgBase64: string,
+  mimeType: string
+): Promise<{ output_text: string }> {
+  if (!openAiCompatEnabled) {
+    throw new Error('Fallback OpenAI-compatibile non configurato (OPENAI_COMPAT_BASE_URL / OPENAI_COMPAT_MODEL).');
+  }
+  const res = await fetch(`${OPENAI_COMPAT_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(OPENAI_COMPAT_API_KEY ? { Authorization: `Bearer ${OPENAI_COMPAT_API_KEY}` } : {}),
+    },
+    body: JSON.stringify({
+      model: OPENAI_COMPAT_MODEL,
+      max_tokens: 1500,
+      temperature: 0.2,
+      messages: [
+        { role: 'system', content: systemInstruction },
+        {
+          role: 'user',
+          content: [
+            { type: 'image_url', image_url: { url: `data:${mimeType || 'image/jpeg'};base64,${imgBase64}` } },
+            {
+              type: 'text',
+              text: `${userPrompt}\n\nRispondi ESCLUSIVAMENTE con un oggetto JSON valido (nessun markdown, nessun testo fuori dal JSON).`,
+            },
+          ],
+        },
+      ],
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`OpenAI-compat HTTP ${res.status}: ${body.slice(0, 200)}`);
+  }
+  const data = (await res.json()) as { choices?: Array<{ message?: { content?: unknown } }> };
+  const content = data.choices?.[0]?.message?.content;
+  return { output_text: typeof content === 'string' ? content : '' };
+}
+
 interface CompareScreenRequest {
   mode: 'split_single' | 'dual_images' | 'image_and_xml';
   combinedImageBase64?: string;
@@ -1052,7 +1104,7 @@ Regole FERREE:
       const controlsText =
         Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0
           ? body.foregroundControls
-              .slice(0, 25)
+              .slice(0, 40)
               .map(
                 (c) =>
                   `- [${c.id}] ${c.className}${c.text ? ` "${c.text}"` : ''} (${c.x},${c.y} ${c.w}x${c.h})${c.enabled === false ? ' [OFF]' : ''}`
@@ -1132,7 +1184,7 @@ ${skillSelection.promptBlock}
 - Controllo: ${controlMode}. ${modeRules}
 
 [JSON OUTPUT OBBLIGATORIO — SOLO JSON VALIDO]
-{"status":"continue"|"done"|"needs_user_confirmation"|"wait_and_retry"|"blocked","thought":"breve analisi + coordinate","progressSummary":"stato breve","scratchpad":"[DIFF]/[OK]/[TODO] compatto","queueState":[{"id":"1","name":"...","status":"active"|"pending"|"done"|"failed"}],"learnedInsights":[{"label":"Nome stabile tasto/campo/regola","kind":"button"|"field"|"tab"|"menu"|"shortcut"|"workflow","x":500,"y":300,"note":"Breve nota riutilizzabile"}],"finalAuditPassed":false,"userMessage":"solo se done/needs_user_confirmation/blocked","actions":[...]}
+{"status":"continue"|"done"|"needs_user_confirmation"|"wait_and_retry"|"blocked","thought":"breve analisi + coordinate","progressSummary":"stato breve","scratchpad":"[PIANO] 1.✓ ... 2.→ ... 3. ... | [DIFF]/[OK]/[TODO] compatto","queueState":[{"id":"1","name":"...","status":"active"|"pending"|"done"|"failed"}],"learnedInsights":[{"label":"Nome stabile tasto/campo/regola","kind":"button"|"field"|"tab"|"menu"|"shortcut"|"workflow","x":500,"y":300,"note":"Breve nota riutilizzabile"}],"finalAuditPassed":false,"userMessage":"solo se done/needs_user_confirmation/blocked","actions":[...]}
 
 [AZIONI DISPONIBILI]
 - list_local_files: {type,label,folder?:"desktop"|"downloads"|"documents"|path,pattern?}
@@ -1145,6 +1197,7 @@ ${skillSelection.promptBlock}
 - hover: {type,label,x,y} (sposta il cursore in modo fluido SENZA cliccare: per menu a tendina hover o per posizionare il mouse sul tasto Salva in modalità Chiedi conferma!)
 - click_and_type: {type,label,x,y,text,replaceExisting?,tripleClick?:false,pressEnter?,pressTabAfter?,useUnicode?} (imposta tripleClick:true per selezionare SOLO il testo del campo in web/e-Bridge/RDP senza rischiare Ctrl+A sull'intera pagina!)
 - click: {type,label,x,y,doubleClick?,tripleClick?,rightClick?}
+- targetId (su click / zoom_click / click_and_type / hover / zoom_set_cell): se il bersaglio è nella lista CONTROLLI qui sotto, passa targetId:"c3" invece di stimare x,y — il click va al centro ESATTO dato da Windows, senza Micro-Zoom. Usa x,y solo per ciò che non è nella lista. Gli id valgono solo per questo step.
 - drag: {type,label,fromX,fromY,toX,toY,duration?:0.3}
 - read_selection: {type,label,x?,y?,doubleClick?}
 - wait_until_settled: {type,label,expectChange?:true,maxWaitMs?:12000}
@@ -1155,6 +1208,8 @@ ${skillSelection.promptBlock}
 - manage_window: {type,label,windowAction:"focus"|"maximize"|"minimize"|"close"|"snap_left"|"snap_right",target,closeAll?:false} (snap_left/snap_right affiancano la finestra a META schermo — usali per confrontare AdE ed e-Bridge fianco a fianco!)
 - remember_location: {type,label,x,y,note?} (SALVA PERMANENTEMENTE su disco la posizione 0..1000 di un campo/pulsante appena trovato con successo, es. label:"pulsante salva fattura". La chiave dell'app viene rilevata automaticamente dalla finestra realmente in primo piano, non va indicata. La prossima volta che vedi "LIBRERIA POSIZIONI CONOSCIUTE" nel prompt con questo label, vacci DIRETTAMENTE invece di rifare vision da zero!)
 - open_app: {type,label,target} | wait: {type,label,waitMs:1000}
+
+PIANO (come Agent S / UFO: prima scomponi, poi esegui): se la richiesta ha più di un passaggio, allo Step 1 scrivi nello scratchpad "[PIANO]" con i sotto-obiettivi numerati (es. 1. Chrome in primo piano 2. nuova scheda 3. apri YouTube 4. cerca "ricette carbonara"). A ogni step marca ✓ quelli fatti e → quello in corso, e fai SOLO quello in corso. Se lo screenshot smentisce il piano, riscrivilo.
 
 MAI status="done" finché esistono elementi pending/active in queueState o senza verifica visiva finale (finalAuditPassed:true, actions:[]).`;
 
@@ -1170,7 +1225,7 @@ MAI status="done" finché esistono elementi pending/active in queueState o senza
       const userPrompt = `OBIETTIVO: ${goal}
 ${body.details ? `DETTAGLI: ${String(body.details).slice(0, 450)}\n` : ''}${body.userNote ? `NOTA UTENTE: ${String(body.userNote).slice(0, 350)}\n` : ''}STEP: ${stepNumber}/${maxSteps} (Stuck=${stuckCount}) | ${fgText}${cursorText}
 FINESTRE:\n${windowsText}
-${Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0 ? `CONTROLLI WIN32:\n${controlsText}\n` : ''}${hintsText ? `MEMORIA VISIVA & OPERATIVA APPRESA${learnedDisplayName ? ` PER "${learnedDisplayName}"` : ''} (più usi l'app più è precisa — usala subito verificando lo screenshot!):\n${hintsText}\n` : ''}CODA:\n${queueText}
+${Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0 ? `CONTROLLI (id, tipo, testo, centro 0..1000 — usa targetId per cliccarli al pixel):\n${controlsText}\n` : ''}${hintsText ? `MEMORIA VISIVA & OPERATIVA APPRESA${learnedDisplayName ? ` PER "${learnedDisplayName}"` : ''} (più usi l'app più è precisa — usala subito verificando lo screenshot!):\n${hintsText}\n` : ''}CODA:\n${queueText}
 ${body.lastFileContent ? `DATI FILE/EXCEL LETTI NATIVAMENTE:\n${String(body.lastFileContent).slice(0, 2600)}\n` : ''}${body.lastReadBack ? `READ-BACK: "${String(body.lastReadBack).slice(0, 500)}"\n` : ''}SCRATCHPAD:\n${body.scratchpad ? String(body.scratchpad).slice(0, 1800) : '(Vuoto — Step 1: leggi file reali o confronta sorgente/destinazione, annota differenze e agisci subito!)'}
 STORICO:\n${historyText}
 ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 600) : 'Avvio.'}`;
@@ -1195,7 +1250,7 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
         });
 
       let interaction: { output_text?: string };
-      let plannerProvider: 'gemini' | 'claude' = 'gemini';
+      let plannerProvider: 'gemini' | 'claude' | 'openai-compat' = 'gemini';
       try {
         const primaryBudgetMs = thinkingLevel === 'minimal' ? 24000 : 18000;
         interaction = await withTimeout(
@@ -1234,17 +1289,33 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
             'agent-step(minimal-fallback)'
           );
         } catch (secondErr: unknown) {
-          if (!anthropicClient) throw secondErr;
+          if (!anthropicClient && !openAiCompatEnabled) throw secondErr;
           console.warn(
-            'Gemini planner failed twice in /api/agent-step, falling back to Claude:',
+            'Gemini planner failed twice in /api/agent-step, trying fallback providers:',
             secondErr instanceof Error ? secondErr.message : secondErr
           );
-          interaction = await withTimeout(
-            runClaudeAgentStep(compactSystemInstruction, userPrompt, img, mime),
-            30000,
-            'agent-step(claude-fallback)'
-          );
-          plannerProvider = 'claude';
+          const claudeTry = anthropicClient
+            ? await withTimeout(
+                runClaudeAgentStep(compactSystemInstruction, userPrompt, img, mime),
+                30000,
+                'agent-step(claude-fallback)'
+              ).then(
+                (out) => ({ out, err: null as unknown }),
+                (err: unknown) => ({ out: null, err })
+              )
+            : { out: null, err: null as unknown };
+          if (claudeTry.out) {
+            interaction = claudeTry.out;
+            plannerProvider = 'claude';
+          } else {
+            if (!openAiCompatEnabled) throw claudeTry.err ?? secondErr;
+            interaction = await withTimeout(
+              runOpenAiCompatAgentStep(compactSystemInstruction, userPrompt, img, mime),
+              30000,
+              'agent-step(openai-compat-fallback)'
+            );
+            plannerProvider = 'openai-compat';
+          }
         }
       }
 

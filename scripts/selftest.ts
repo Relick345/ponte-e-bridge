@@ -20,7 +20,7 @@ import { analyzeInvoiceAnomalies, inferNaturaIva } from '../src/utils/anomalyEng
 import type { ParsedInvoice, VatSummaryLine } from '../src/types/invoice.ts';
 import { buildAppDesktopPy, buildLauncherBootPy } from '../src/utils/desktopRuntimeSource.ts';
 import { selectActiveSkillPlugins } from '../src/utils/agentSkills.ts';
-import { isIrreversibleLabel } from '../src/services/autonomousDesktopAgent.ts';
+import { isIrreversibleLabel, resolveControlTarget } from '../src/services/autonomousDesktopAgent.ts';
 
 let failures = 0;
 let passed = 0;
@@ -282,6 +282,23 @@ for (const label of [
 // Questi invece devono poter essere ritentati: un click a vuoto non fa danni.
 for (const label of ['Cerca ditta', 'Pagina successiva', 'Registro IVA', 'Consultazione', 'Scarica XML']) {
   check(`Re-click automatico consentito su "${label}"`, !isIrreversibleLabel(label));
+}
+
+// targetId (Set-of-Marks): il click va al centro esatto del controllo UIA.
+{
+  const ctrls = [
+    { id: 'c1', className: 'Button', text: 'Salva', x: 412, y: 805, w: 40, h: 12, enabled: true },
+    { id: 'c2', className: 'Button', text: 'Elimina', x: 500, y: 805, w: 40, h: 12, enabled: false },
+  ];
+  const hit = resolveControlTarget({ type: 'zoom_click', label: '', targetId: 'C1' } as never, ctrls);
+  check('targetId trovato -> centro controllo e zoom_click diventa click',
+    !hit.error && hit.action.x === 412 && hit.action.y === 805 && hit.action.type === 'click' && hit.action.label === 'Salva');
+  const keep = resolveControlTarget({ type: 'click', label: 'x', targetId: 'c9', x: 10, y: 20 } as never, ctrls);
+  check('targetId assente ma x,y presenti -> azione invariata', !keep.error && keep.action.x === 10 && keep.action.y === 20);
+  const miss = resolveControlTarget({ type: 'click', label: 'x', targetId: 'c9' } as never, ctrls);
+  check('targetId assente senza x,y -> errore, nessun click alla cieca', Boolean(miss.error));
+  const off = resolveControlTarget({ type: 'click', label: 'x', targetId: 'c2' } as never, ctrls);
+  check('targetId su controllo disattivato -> errore', Boolean(off.error));
 }
 
 // ---------------------------------------------------------------------------------------
