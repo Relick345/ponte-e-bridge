@@ -649,6 +649,27 @@ export async function readValueAt(x: number, y: number): Promise<{ value: string
   return { value: res.value, source: String(res.source || '') };
 }
 
+/**
+ * Fast grounding for the live tools: if Windows itself lists a control whose text IS the
+ * description, click its exact center and skip the 1-3 s vision call. Unique strict match only.
+ */
+async function findWindowsTarget(desc: string, wantField: boolean): Promise<{ x: number; y: number; label: string } | null> {
+  if (!desc.trim()) return null;
+  if (wantField) {
+    const map = await getWindowFields('');
+    if (!map.ok || map.remote) return null;
+    const hit = findFieldByLabel(map.fields.filter((f) => f.enabled), desc, true).field;
+    return hit ? { x: hit.x, y: hit.y, label: hit.label } : null;
+  }
+  const res = await getBridgeJson('/windows/controls', 1200);
+  const controls = Array.isArray(res.controls) ? (res.controls as Array<{ text?: string; x: number; y: number; enabled?: boolean }>) : [];
+  const asFields: WindowField[] = controls
+    .filter((c) => c.enabled !== false && c.text)
+    .map((c, i) => ({ id: `c${i}`, label: String(c.text), value: '', x: c.x, y: c.y, w: 0, h: 0, enabled: true }));
+  const hit = findFieldByLabel(asFields, desc, true).field;
+  return hit ? { x: hit.x, y: hit.y, label: hit.label } : null;
+}
+
 // Last field map per window query, so the model can address a field by the id it just read.
 const lastFieldMaps = new Map<string, WindowFieldMap & { readAt?: number }>();
 
@@ -1190,12 +1211,15 @@ export async function executeDesktopToolCall(
     const hintX = typeof args.x === 'number' ? args.x : undefined;
     const hintY = typeof args.y === 'number' ? args.y : undefined;
 
-    const beforeHd = await fetchDesktopScreenshot(true);
-    let targetX = hintX ?? 0;
-    let targetY = hintY ?? 0;
-    let matchedLabel = desc;
+    const [beforeHd, winTarget] = await Promise.all([
+      fetchDesktopScreenshot(true),
+      args.targetDescription ? findWindowsTarget(desc, true) : Promise.resolve(null),
+    ]);
+    let targetX = winTarget?.x ?? hintX ?? 0;
+    let targetY = winTarget?.y ?? hintY ?? 0;
+    let matchedLabel = winTarget?.label ?? desc;
 
-    if (beforeHd) {
+    if (beforeHd && !winTarget) {
       const loc = await locateElementWithHdVision(beforeHd, desc, hintX, hintY);
       if (loc) {
         if (!loc.found) {
@@ -1267,14 +1291,17 @@ export async function executeDesktopToolCall(
           : 'pulsante richiesto')
     ).trim();
 
-    const beforeHd = await fetchDesktopScreenshot(true);
-    let targetX = hintX ?? 500;
-    let targetY = hintY ?? 500;
-    let matchedLabel = desc;
-    let confidence = 0.5;
-    let grounded = false;
+    const [beforeHd, winTarget] = await Promise.all([
+      fetchDesktopScreenshot(true),
+      args.targetDescription ? findWindowsTarget(desc, false) : Promise.resolve(null),
+    ]);
+    let targetX = winTarget?.x ?? hintX ?? 500;
+    let targetY = winTarget?.y ?? hintY ?? 500;
+    let matchedLabel = winTarget?.label ?? desc;
+    let confidence = winTarget ? 0.99 : 0.5;
+    let grounded = Boolean(winTarget);
 
-    if (beforeHd && desc) {
+    if (beforeHd && desc && !winTarget) {
       const loc = await locateElementWithHdVision(beforeHd, desc, hintX, hintY);
       if (loc) {
         if (!loc.found) {

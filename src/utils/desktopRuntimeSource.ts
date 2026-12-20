@@ -1194,7 +1194,7 @@ class DesktopBridgeApi:
             base_dur = float(duration or 0.0)
             if dist > 6 and base_dur > 0.006:
                 # Calibra tetto massimo sul profilo velocita: fast <=0.11s, normal <=0.19s, safe <=0.29s
-                max_cap = 0.29 if base_dur >= 0.055 else 0.19 if base_dur >= 0.025 else 0.11
+                max_cap = 0.29 if base_dur >= 0.055 else 0.14 if base_dur >= 0.025 else 0.09
                 dist_scale = 0.028 + dist / 6500.0
                 eff_dur = max(base_dur, min(max_cap, dist_scale))
                 steps = max(4, min(22, int(eff_dur / 0.008)))
@@ -1210,7 +1210,7 @@ class DesktopBridgeApi:
         user32.SetCursorPos(tx, ty)
         # Verifica di sicurezza: se il sistema/RDP ha applicato drift, riallinea esattamente al pixel target
         ax, ay = self._get_cursor_pos()
-        if abs(ax - tx) > 2 or abs(ay - ty) > 2:
+        if ax != tx or ay != ty:
             user32.SetCursorPos(tx, ty)
 
     def _win32_mouse_event(self, flags: int) -> None:
@@ -1565,6 +1565,85 @@ class DesktopBridgeApi:
             log_diag(f"UI Automation (comtypes) non disponibile, uso solo EnumChildWindows: {exc}")
         return self._uia_automation, self._uia_walker
 
+    def _uia_add_item(self, controls, seen_keys, ctrl_type_id, raw_name, offscreen, rect, enabled, value_fn, mon_l, mon_t, screen_w, screen_h) -> None:
+        """Filtra un elemento UIA e lo aggiunge (coordinate centro 0..1000). Condiviso da walker e cache."""
+        name_val = " ".join(str(raw_name or "").split())[:120]
+        if ctrl_type_id not in self._UIA_INTERACTIVE_TYPE_IDS and not name_val:
+            return
+        if offscreen:
+            return
+        w_px = int(rect.right - rect.left)
+        h_px = int(rect.bottom - rect.top)
+        if w_px < 6 or h_px < 6:
+            return
+        rel_l = rect.left - mon_l
+        rel_t = rect.top - mon_t
+        rel_r = rect.right - mon_l
+        rel_b = rect.bottom - mon_t
+        if rel_r <= 0 or rel_b <= 0 or rel_l >= screen_w or rel_t >= screen_h:
+            return
+        cx = int(round(((rel_l + rel_r) / 2.0 / screen_w) * 1000.0))
+        cy = int(round(((rel_t + rel_b) / 2.0 / screen_h) * 1000.0))
+        if cx < 0 or cx > 1000 or cy < 0 or cy > 1000:
+            return
+        type_name = self._UIA_CONTROL_TYPE_NAMES.get(ctrl_type_id, "Control")
+        dedupe = (type_name, name_val, cx // 3, cy // 3)
+        if dedupe in seen_keys:
+            return
+        seen_keys.add(dedupe)
+        item = {
+            "id": f"u{len(controls) + 1}",
+            "className": type_name,
+            "text": name_val,
+            "x": cx,
+            "y": cy,
+            "w": max(1, int(round((w_px / float(screen_w)) * 1000.0))),
+            "h": max(1, int(round((h_px / float(screen_h)) * 1000.0))),
+            "enabled": bool(enabled),
+        }
+        if value_fn is not None and ctrl_type_id in self._UIA_TEXT_INPUT_TYPE_IDS:
+            item["value"] = value_fn()
+        controls.append(item)
+
+    def _uia_controls_cached(self, root, mon_l: int, mon_t: int, screen_w: int, screen_h: int, max_controls: int, read_values: bool) -> list:
+        """Via rapida: UNA sola chiamata cross-process (FindAllBuildCache) porta tutte le proprieta' in
+        cache, invece di 5-6 chiamate COM per OGNI elemento del walker. Su Chrome/AdE e' molte volte piu'
+        veloce. Qualsiasi errore -> eccezione, e il chiamante torna al walker classico."""
+        automation = self._uia_automation
+        cache = automation.CreateCacheRequest()
+        # BoundingRectangle, ControlType, Name, IsEnabled, IsOffscreen (+ Value.Value)
+        for prop_id in (30001, 30003, 30005, 30010, 30022):
+            cache.AddProperty(prop_id)
+        if read_values:
+            cache.AddProperty(30045)
+            cache.AddProperty(30019)  # IsPassword: never read a password field's value
+        found = root.FindAllBuildCache(4, automation.ControlViewCondition, cache)  # TreeScope_Descendants
+        controls: list = []
+        seen_keys = set()
+        total = int(found.Length or 0)
+        for i in range(min(total, 4000)):
+            if len(controls) >= max_controls:
+                break
+            try:
+                el = found.GetElement(i)
+                value_fn = None
+                if read_values:
+                    value_fn = lambda e=el: "" if e.GetCachedPropertyValue(30019) else " ".join(str(e.GetCachedPropertyValue(30045) or "").split())[:240]
+                self._uia_add_item(
+                    controls,
+                    seen_keys,
+                    int(el.CachedControlType or 0),
+                    el.CachedName,
+                    bool(el.CachedIsOffscreen),
+                    el.CachedBoundingRectangle,
+                    bool(el.CachedIsEnabled),
+                    value_fn,
+                    mon_l, mon_t, screen_w, screen_h,
+                )
+            except Exception:
+                continue
+        return controls
+
     def _uia_controls(self, fg_hwnd: int, mon_l: int, mon_t: int, screen_w: int, screen_h: int, max_controls: int, time_budget_s: float = 1.1, read_values: bool = False, visited_budget: int = 500) -> list:
         """Cammina l'albero UI Automation reale della finestra in primo piano: UNICO modo affidabile
         di vedere i controlli delle app moderne XAML/WinUI di Windows 11 (Gestione attivita, Impostazioni,
@@ -1578,6 +1657,14 @@ class DesktopBridgeApi:
             return []
         if root is None:
             return []
+        try:
+            fast = self._uia_controls_cached(root, mon_l, mon_t, screen_w, screen_h, max_controls, read_values)
+            if fast:
+                return fast
+        except Exception as exc:
+            if not getattr(self, "_uia_cache_warned", False):
+                self._uia_cache_warned = True
+                log_diag(f"UIA cache non disponibile, uso il walker: {exc}")
 
         controls: list = []
         seen_keys = set()
@@ -1602,54 +1689,17 @@ class DesktopBridgeApi:
                 for c in reversed(children):
                     stack.append((c, depth + 1))
 
-                ctrl_type_id = int(node.CurrentControlType or 0)
-                name_val = str(node.CurrentName or "").strip().replace("\\r", " ").replace("\\n", " ")[:120]
-                is_interactive = ctrl_type_id in self._UIA_INTERACTIVE_TYPE_IDS
-                if not is_interactive and not name_val:
-                    continue
-                if not bool(node.CurrentIsOffscreen) is False:
-                    # CurrentIsOffscreen True => fuori schermo/non visibile, salta.
-                    if bool(node.CurrentIsOffscreen):
-                        continue
-
-                rect = node.CurrentBoundingRectangle
-                w_px = int(rect.right - rect.left)
-                h_px = int(rect.bottom - rect.top)
-                if w_px < 6 or h_px < 6:
-                    continue
-                rel_l = rect.left - mon_l
-                rel_t = rect.top - mon_t
-                rel_r = rect.right - mon_l
-                rel_b = rect.bottom - mon_t
-                if rel_r <= 0 or rel_b <= 0 or rel_l >= screen_w or rel_t >= screen_h:
-                    continue
-
-                cx = int(round(((rel_l + rel_r) / 2.0 / screen_w) * 1000.0))
-                cy = int(round(((rel_t + rel_b) / 2.0 / screen_h) * 1000.0))
-                nw = max(1, int(round((w_px / float(screen_w)) * 1000.0)))
-                nh = max(1, int(round((h_px / float(screen_h)) * 1000.0)))
-                if cx < 0 or cx > 1000 or cy < 0 or cy > 1000:
-                    continue
-
-                type_name = self._UIA_CONTROL_TYPE_NAMES.get(ctrl_type_id, "Control")
-                dedupe = (type_name, name_val, cx // 3, cy // 3)
-                if dedupe in seen_keys:
-                    continue
-                seen_keys.add(dedupe)
-
-                item = {
-                    "id": f"u{len(controls) + 1}",
-                    "className": type_name,
-                    "text": name_val,
-                    "x": cx,
-                    "y": cy,
-                    "w": nw,
-                    "h": nh,
-                    "enabled": bool(node.CurrentIsEnabled),
-                }
-                if read_values and ctrl_type_id in self._UIA_TEXT_INPUT_TYPE_IDS:
-                    item["value"] = self._uia_value(node)
-                controls.append(item)
+                self._uia_add_item(
+                    controls,
+                    seen_keys,
+                    int(node.CurrentControlType or 0),
+                    node.CurrentName,
+                    bool(node.CurrentIsOffscreen),
+                    node.CurrentBoundingRectangle,
+                    bool(node.CurrentIsEnabled),
+                    (lambda n=node: self._uia_value(n)) if read_values else None,
+                    mon_l, mon_t, screen_w, screen_h,
+                )
             except Exception:
                 continue
         return controls
@@ -1672,7 +1722,11 @@ class DesktopBridgeApi:
 
             controls = self._win32_child_controls(fg_hwnd, mon_l, mon_t, screen_w, screen_h, max_controls)
             source = "win32"
-            if len(controls) < 3:
+            is_rdp = str(fg.get("processName") or "").lower() == "mstsc.exe"
+            if is_rdp:
+                # Dentro Remote Desktop non c'e' nulla da leggere: niente walk UIA (fino a ~1 s per step).
+                controls = []
+            elif len(controls) < 3:
                 uia_controls = self._uia_controls(fg_hwnd, mon_l, mon_t, screen_w, screen_h, max_controls, read_values=True)
                 if len(uia_controls) > len(controls):
                     controls = uia_controls
@@ -1723,6 +1777,8 @@ class DesktopBridgeApi:
         try:
             uia_mod = getattr(self, "_uia_module", None)
             if uia_mod is None or node is None:
+                return ""
+            if bool(getattr(node, "CurrentIsPassword", False)):
                 return ""
             pat = node.GetCurrentPattern(10002)  # UIA_ValuePatternId
             if not pat:

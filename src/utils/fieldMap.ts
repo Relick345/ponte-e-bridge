@@ -38,15 +38,22 @@ export function normalizeLabel(s: string): string {
 /** Finds one field by its label: exact, then prefix, then contains. Ambiguity is an error, never a guess. */
 export function findFieldByLabel(
   fields: WindowField[],
-  label: string
+  label: string,
+  /** strict: exact or prefix only. For a free-text description ("pulsante Salva"), where a loose
+   * "contains" match could hit the wrong control ("Annulla salvataggio" contains "salva"). */
+  strict = false
 ): { field?: WindowField; error?: string; candidates?: string[] } {
-  const want = normalizeLabel(label);
+  const want = normalizeLabel(
+    strict ? String(label || '').replace(/\b(il|la|lo|l|sul|sulla|pulsante|tasto|bottone|campo|icona|link|voce)\b/gi, ' ') : label
+  );
   if (!want) return { error: 'Etichetta del campo vuota.' };
   const labelled = fields.filter((f) => normalizeLabel(f.label));
   const tiers = [
     labelled.filter((f) => normalizeLabel(f.label) === want),
     labelled.filter((f) => normalizeLabel(f.label).startsWith(want)),
-    labelled.filter((f) => normalizeLabel(f.label).includes(want) || want.includes(normalizeLabel(f.label))),
+    strict
+      ? []
+      : labelled.filter((f) => normalizeLabel(f.label).includes(want) || want.includes(normalizeLabel(f.label))),
   ];
   for (const tier of tiers) {
     if (tier.length === 1) return { field: tier[0] };

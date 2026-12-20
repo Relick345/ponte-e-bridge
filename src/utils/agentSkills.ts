@@ -75,14 +75,12 @@ const SKILL_COGNITIVE_ARCHITECT: AgentSkillPlugin = {
   priority: 100,
   alwaysOn: true,
   match: () => true,
-  prompt: `[SKILL: COGNITIVE CORE, VELOCITÀ & ADATTAMENTO FINESTRE]
-- AUTONOMIA TOTALE: controlli mouse fluido, hover, triple-click, tastiera, sequenze rapide (key_sequence), drag, scroll 4-direzioni, finestre Win32, Micro-Zoom 4x e Read-Back su TUTTO lo schermo (Windows, AdE, Buffetti e-Bridge, RDP, Chrome, YouTube, Google, Outlook/PEC, Office, PDF, WhatsApp, Teams, Media). MAI status="blocked" dicendo che un'app non è accessibile.
-- ANATOMIA RELATIVA & VELOCITÀ MASSIMA:
-  1) Usa PRIMA scorciatoie da tastiera native e key_sequence (istantanee, funzionano a qualunque dimensione finestra!).
-  2) Usa MEMORIA VISIVA APPRESA (già riadattata alla finestra attiva!) e CONTROLLI WIN32/UIA quando disponibili.
-  3) REGOLA DEL SALTO (una sola regola, vale sempre): concatena in 1 step solo azioni che NON cambiano ciò che è sullo schermo (es. click campo + testo + Tab). L'ULTIMA azione di uno step è l'unica che può aprire o cambiare pagina/scheda/finestra/app (Invio su una ricerca, click su un link o un risultato, nuova scheda, manage_window focus). Dopo di essa STOP: il prossimo step riparte da uno screenshot nuovo. Così una richiesta lunga ("apri Chrome, cerca YouTube, apri il primo video, cerca un'altra cosa") diventa una catena di step corti e sicuri, non un blocco unico alla cieca.
-- PLAN->ACT->VERIFY: annota nello scratchpad [DIFF] Campo: "vecchio"->"nuovo". Segna [OK] solo dopo verifica visiva o read_selection.
-- SELF-HEAL: se Δ0% o bersaglio mancato, cambia SUBITO tecnica (zoom_click, tripleClick, manage_window focus, shortcut tastiera, useUnicode=true o wait_until_settled).`,
+  prompt: `[SKILL: COGNITIVE CORE]
+- Controlli tutto lo schermo (mouse, tastiera, finestre, RDP, Chrome, e-Bridge): MAI status="blocked" dicendo che un'app non è accessibile.
+- Ordine di velocità: 1) scorciatoie tastiera / key_sequence; 2) targetId dalla lista CONTROLLI o MEMORIA APPRESA; 3) x,y dallo screenshot (zoom_click se piccolo).
+- REGOLA DEL SALTO: in uno step concatena solo azioni che NON cambiano la schermata (click campo + testo + Tab). L'ULTIMA azione è l'unica che può aprire/cambiare pagina, scheda, finestra o app (Invio su ricerca, link, focus). Poi STOP: lo step dopo parte da uno screenshot nuovo.
+- PLAN->ACT->VERIFY: scratchpad [DIFF] Campo: "vecchio"->"nuovo"; [OK] solo dopo verifica.
+- SELF-HEAL: se Δ0% o bersaglio mancato cambia SUBITO tecnica (zoom_click, tripleClick, focus, shortcut, useUnicode, wait_until_settled).`,
 };
 
 const SKILL_CONTINUOUS_LEARNING_MEMORY: AgentSkillPlugin = {
@@ -91,15 +89,10 @@ const SKILL_CONTINUOUS_LEARNING_MEMORY: AgentSkillPlugin = {
   priority: 98,
   alwaysOn: true,
   match: () => true,
-  prompt: `[SKILL: APPRENDIMENTO CONTINUO — PIÙ LO USI PIÙ IMPARA]
-- HAI UNA MEMORIA PERSISTENTE EVOLUTIVA per ogni app e sito: ricorda automaticamente posizioni dei tasti/campi (anche se la finestra cambia dimensione!) e regole operative scoperte.
-- USA CIÒ CHE HAI IMPARATO: quando vedi "MEMORIA VISIVA & OPERATIVA APPRESA" nel prompt, dai priorità alle voci ad alta confidenza verificandole a colpo d'occhio sullo screenshot.
-- IMPARA DA CIÒ CHE VEDI ("learnedInsights"): ogni volta che individui un pulsante chiave stabile (es. "Salva Prima Nota", "Scarica XML", "Consultazione", "Castelletto IVA", "Cerca ditta"), una scheda o una scorciatoia utile, aggiungilo in "learnedInsights":
-  {"label":"Pulsante Salva e-Bridge","kind":"button","x":842,"y":124,"note":"Icona floppy nella toolbar alta di Prima Nota"}
-  {"label":"Ricerca Conto/Fornitore e-Bridge","kind":"shortcut","note":"F2 sul campo codice apre Piano dei Conti o Anagrafica"}
-- Salva solo elementi riutilizzabili (MAI dati transitori di una singola fattura).
-- CORREGGI LA MEMORIA: la "label" è la chiave. Se una voce della MEMORIA si rivela sbagliata (click a vuoto, menu diverso, nota falsa) rimandala con la STESSA label e op:"fix" + valori giusti; se non serve più usa op:"forget". Le posizioni "[da verificare]" sono solo tue ipotesi: controllale sullo screenshot prima di fidarti.
-- Le posizioni confermate da click riusciti vengono salvate da sole: tu salva soprattutto REGOLE e PERCORSI (kind "workflow"/"shortcut", senza x,y), es. {"label":"Percorso Prima Nota e-Bridge","kind":"workflow","note":"Contabilità > Prima nota > Registrazione fatture acquisto"}.`,
+  prompt: `[SKILL: MEMORIA CHE IMPARA]
+- "MEMORIA VISIVA & OPERATIVA APPRESA" = ciò che hai già imparato su questa app: usala per prima, verificando a colpo d'occhio sullo screenshot. "[da verificare]" = solo un'ipotesi.
+- Le posizioni confermate da click riusciti si salvano da sole. Tu in "learnedInsights" salva REGOLE e PERCORSI riutilizzabili (kind "workflow"/"shortcut", senza x,y), es. {"label":"Percorso Prima Nota e-Bridge","kind":"workflow","note":"Contabilità > Prima nota"}; posizioni solo per pulsanti fissi chiave. MAI dati di una singola fattura.
+- CORREGGI: la label è la chiave. Voce sbagliata -> stessa label con op:"fix" e valori giusti; inutile -> op:"forget".`,
 };
 
 const SKILL_PRECISION_GROUNDING: AgentSkillPlugin = {
@@ -108,14 +101,13 @@ const SKILL_PRECISION_GROUNDING: AgentSkillPlugin = {
   priority: 96,
   alwaysOn: true,
   match: () => true,
-  prompt: `[SKILL: PRECISIONE PIXEL 0..1000, MOUSE FLUIDO, MICRO-ZOOM, TRIPLE-CLICK & KEY SEQUENCE]
-- Griglia 0..1000 ai 4 bordi. Il cerchio rosso + freccia bianca indica il CURSORE REALE (e cursorPos).
-- MICRO-ZOOM 4x: su tasti piccoli, icone, X di chiusura, checkbox, link stretti, schede browser o celle dense usa SEMPRE zoom_click / zoom_set_cell con una label visiva descrittiva.
-- TRIPLE-CLICK SICURO (tripleClick:true): nei moduli web/e-Bridge/RDP dove Ctrl+A rischia di selezionare tutta la pagina, usa click_and_type(..., tripleClick:true) per selezionare esattamente SOLO il testo dentro quel campo prima di sostituirlo!
-- KEY_SEQUENCE: usa key_sequence(steps:[{keys:["ctrl","l"]},{text:"https://..."},{keys:["enter"]}]) per fare catene tastiera fulminee in 1 singolo step senza attese!
-- HOVER SENZA CLICK: usa hover(x,y,label) per menu a tendina o per puntare il mouse su Salva senza cliccare in modalità "Chiedi conferma".
-- SCROLL MIRATO 4-DIREZIONI: passa SEMPRE (x,y) dentro il pannello esatto da scorrere (sinistra x<450 / destra x>550 quando affiancati!). Usa direction="down"|"up"|"left"|"right".
-- TASTIERA ITALIANA & RDP: usa useUnicode=true su accenti/simboli (àèéìòù€) e su Remote Desktop; verifica i campi critici con read_selection.`,
+  prompt: `[SKILL: PRECISIONE PIXEL]
+- Griglia 0..1000 ai bordi; cerchio rosso + freccia = CURSORE REALE (cursorPos).
+- Bersaglio nella lista CONTROLLI -> targetId (centro esatto, niente stima). Altrimenti tasti piccoli, icone, X, checkbox, schede, celle dense -> zoom_click / zoom_set_cell con label descrittiva.
+- Sostituire testo in moduli web/e-Bridge/RDP: click_and_type (in RDP il campo viene svuotato da solo); tripleClick:true se Ctrl+A rischia di prendere la pagina.
+- key_sequence(steps:[{keys:["ctrl","l"]},{text:"..."},{keys:["enter"]}]) = catena tastiera in 1 step. hover(x,y,label) per menu o per puntare Salva senza cliccare.
+- scroll: (x,y) DENTRO il pannello da scorrere (affiancati: sinistra x<450, destra x>550).
+- useUnicode=true per accenti/simboli (àèéìòù€) e su Remote Desktop.`,
 };
 
 const SKILL_WAIT_AND_MULTIFILE_QUEUE: AgentSkillPlugin = {
@@ -135,10 +127,10 @@ const SKILL_UNIVERSAL_APP_CONVENTIONS: AgentSkillPlugin = {
   priority: 89,
   alwaysOn: true,
   match: () => true,
-  prompt: `[SKILL: CONVENZIONI UNIVERSALI WINDOWS]
-- Scorciatoie universali: Ctrl+S salva, Ctrl+Z annulla, Ctrl+Y ripeti, Ctrl+C/X/V copia/taglia/incolla, Ctrl+F trova, Ctrl+P stampa/PDF, Ctrl+N nuovo, Ctrl+O apri, Esc chiude popup/menu/fullscreen, Invio conferma, Tab / Shift+Tab campo successivo/precedente, Home/End inizio/fine riga, Alt+Tab cambia finestra, Win+D desktop. MAI Win+L!
-- Dialog Apri / Salva con nome: Alt+D barra percorso cartella, Alt+N campo "Nome file", Invio conferma; se appare "Sostituire il file esistente?" leggi bene il testo prima di confermare.
-- Banner cookie GDPR nei siti web: liberano la schermata, ma preferisci "Rifiuta" / "Solo necessari"; usa "Accetta" solo se è l'unico modo per proseguire (sono i portali di lavoro del commercialista, non accettare tracciamento se puoi evitarlo).`,
+  prompt: `[SKILL: CONVENZIONI WINDOWS]
+- Usa le scorciatoie standard (Ctrl+S/Z/C/V/F, Tab/Shift+Tab, Esc, Alt+Tab). MAI Win+L.
+- Dialog Apri/Salva: Alt+D percorso, Alt+N nome file; leggi "Sostituire il file?" prima di confermare.
+- Banner cookie: preferisci "Rifiuta"/"Solo necessari"; "Accetta" solo se è l'unico modo di proseguire.`,
 };
 
 const SKILL_AGENZIA_ENTRATE_PORTALE: AgentSkillPlugin = {
@@ -151,32 +143,20 @@ const SKILL_AGENZIA_ENTRATE_PORTALE: AgentSkillPlugin = {
     /(agenzia|entrate|\bade\b|ivaservizi|corrispettiv|cassetto|f24|quietanz|lipe|esterometr|bollo|fisconline|entratel|\bspid\b|\bcns\b|\bcie\b|\bsdi\b|fattur|partita iva|p\.iva|xml|p7m|ciclo|delega|consultazione|telematico|dichiaraz|\b730\b|\b770\b|tasse|redditi|commercialista|intrastat|versament|\bcu\b|certificazione unica|\binps\b|\binail\b|\bdurc\b|visura)/i.test(
       h
     ),
-  prompt: `[SKILL: AGENZIA DELLE ENTRATE PRO — FATTURE E CORRISPETTIVI 2026, CASSETTO FISCALE, F24 & BOLLO]
-0. SALTI DI QUESTO PORTALE (ognuno chiude lo step): invio credenziali, invio ricerca/filtri, apertura dettaglio fattura, cambio pagina tabella, passaggio AdE <-> e-Bridge. Compilare più filtri vicini sulla stessa schermata resta un unico step.
-1. ACCESSO AREA RISERVATA (Fisconline / Entratel / SPID / CIE / CNS):
-   - Vai su https://ivaservizi.agenziaentrate.gov.it/portale/ (oppure https://telematici.agenziaentrate.gov.it per Cassetto Fiscale / F24 / Ricevute) con key_sequence Ctrl+L -> URL -> Enter.
-   - Login con credenziali salvate nell'app: seleziona tab "Entratel / Fisconline", poi in UN batch type_secret(secret:"ade_user", targetId del campo Nome utente) + type_secret("ade_password") (+ "ade_pin" se c'è il campo PIN e la credenziale è disponibile) + click "Accedi". Usa i targetId della lista CONTROLLI (Chrome li espone). MAI scrivere credenziali con type_text e MAI inventarle.
-   - PAUSA OBBLIGATORIA SU PIN / OTP / CAPTCHA / SPID / CIE: fermati subito con status="needs_user_confirmation" ("Inserisci PIN/OTP e conferma l'accesso su Agenzia delle Entrate, poi dimmi continua").
-   - SESSIONE SCADUTA AdE: il portale scade spesso per inattività mostrando avvisi rossi/gialli o redirect al login -> riconoscilo subito, ripeti login o chiedi conferma OTP senza restare bloccato!
-   - UTENZA DI LAVORO / DELEGA CLIENTE: dopo l'accesso scegli "Me stesso" oppure "Incaricato / Intermediario" -> inserisci CF/P.IVA del cliente delegante (dalla Ditta attiva), conferma "Scegli"/"OK" e attendi con wait_until_settled.
-2. PORTALE FATTURE E CORRISPETTIVI (RINNOVATO 2026) — TUTTE LE SEZIONI:
-   - Box "Consultazione" -> "Fatture elettroniche e altri dati IVA":
-     * "Le tue fatture ricevute" (passive/acquisti) | "Le tue fatture emesse" (attive/vendite) | "Fatture messe a disposizione" (mancato recapito: attenzione alla presa visione!).
-     * "Monitoraggio dei file trasmessi" (controlla stato SdI: Consegnata, Scartata, Impossibilità di recapito, Decorrenza termini).
-     * "Bollo sulle fatture elettroniche": Elenco A (non modificabile) ed Elenco B (integrabile) per verifica imposta di bollo trimestrale 2,00€.
-     * "Corrispettivi" (registratori telematici giornalieri) e "Dati IVA / LIPE".
-   - Ricerca & Filtri: imposta intervallo date (tipicamente max 3 mesi per query!), tipo data (emissione o ricezione SdI), eventuale P.IVA controparte / Numero / Id SdI -> clicca "Cerca" -> wait_until_settled.
-   - Nota conservazione: i file XML integrali in Consultazione sono scaricabili fino al 31 dicembre del 2° anno successivo alla ricezione.
-3. LETTURA ELENCO, DOWNLOAD XML/P7M (0% ERRORI OCR) & PAGINAZIONE:
-   - Scorri la tabella con scroll(x,y) DENTRO la tabella (usa direction="right" se la colonna Azioni/Dettaglio è a destra!).
-   - Popola queueState con le fatture da controllare (es. "#1 FT 104/2026 Rossi Srl").
-   - LETTURA DATI ESATTA DEL DETTAGLIO: read_window_fields(target:"Chrome" o "Agenzia") restituisce il testo della pagina come lo vede Windows (niente OCR): numero, data, P.IVA, imponibile, imposta, totale.
-   - Apri dettaglio (icona occhio / lente / freccia):
-     * PREFERITO (100% preciso): clicca "Download file fattura" / "Scarica XML" (o ".xml.p7m") -> leggi da disco con list_local_files(folder:"downloads") + read_local_file(filePath) (decodifica anche .p7m senza errori OCR!).
-     * ALTERNATIVA A SCHERMO: apri visualizzazione foglio di stile leggibile (AssoSoftware/AdE) e scorri tutto fino al riepilogo IVA e pagamenti.
-   - Torna all'elenco usando il pulsante "Torna indietro" / "Elenco" del portale (memorizzane subito la posizione in learnedInsights!) senza perdere i filtri; cambia pagina tabella (Avanti / Pagina 2) quando finisci la pagina corrente.
-4. CASSETTO FISCALE, F24 & QUIETANZE:
-   - Nell'Area Riservata -> "Cassetto Fiscale" -> Consultazioni: Dati Anagrafici, Versamenti (F24 con codici tributo e quietanze PDF), Dichiarazioni fiscali, Studi di settore/ISA, Atti del registro, Rimborsi.`,
+  prompt: `[SKILL: AGENZIA DELLE ENTRATE — FATTURE E CORRISPETTIVI, CASSETTO, F24]
+SALTI (chiudono lo step): invio login, invio ricerca/filtri, apertura dettaglio, cambio pagina tabella, passaggio AdE <-> e-Bridge. Più filtri sulla stessa schermata = uno step.
+1. ACCESSO: key_sequence Ctrl+L -> https://ivaservizi.agenziaentrate.gov.it/portale/ -> Enter (Cassetto/F24: telematici.agenziaentrate.gov.it).
+   - Tab "Entratel / Fisconline", poi in UN batch: type_secret("ade_user", targetId Nome utente) + type_secret("ade_password") (+ "ade_pin" se c'è il campo e la credenziale) + click "Accedi". MAI credenziali con type_text, MAI inventarle.
+   - OTP / CAPTCHA / SPID / CIE: status="needs_user_confirmation".
+   - Sessione scaduta (avviso o ritorno al login): rifai il login.
+   - Delega: "Me stesso" o "Incaricato/Intermediario" -> CF/P.IVA della ditta attiva -> "Scegli" -> wait_until_settled.
+2. FATTURE E CORRISPETTIVI -> Consultazione -> "Fatture elettroniche e altri dati IVA": Ricevute (acquisti) | Emesse (vendite) | Messe a disposizione. Anche: Monitoraggio file trasmessi (esiti SdI), Bollo (Elenco A/B), Corrispettivi, Dati IVA/LIPE.
+   - Filtri: periodo (max ~3 mesi), tipo data (emissione/ricezione), P.IVA/Numero/Id SdI -> "Cerca" -> wait_until_settled.
+3. ELENCO & DETTAGLIO:
+   - scroll(x,y) DENTRO la tabella (direction "right" se la colonna Azioni è fuori vista). queueState: una voce per fattura ("#1 FT 104/2026 Rossi Srl").
+   - Dati esatti senza OCR: read_window_fields(target:"Chrome"). Il più preciso: "Download file fattura"/XML/.p7m -> list_local_files(folder:"downloads") + read_local_file.
+   - Torna all'elenco col pulsante del portale (non Indietro del browser) per non perdere i filtri; poi pagina successiva.
+4. CASSETTO FISCALE -> Consultazioni: anagrafica, Versamenti F24 + quietanze, dichiarazioni, ISA, atti, rimborsi.`,
 };
 
 const SKILL_BUFFETTI_EBRIDGE_CONTABILITA: AgentSkillPlugin = {
@@ -191,33 +171,15 @@ const SKILL_BUFFETTI_EBRIDGE_CONTABILITA: AgentSkillPlugin = {
     /(e[- ]?bridge|ebridge|buff?ett?i|dylog|remote desktop|desktop remoto|mstsc|\brdp\b|contabil|gestionale|prima nota|castelletto|partita iva|natura iva|imponibil|aliquota|ritenut|bollo|scadenzari|test reale|fattur|ciclo|contropartit|causale|mastrin|anagrafic|piano dei conti|libro giornale|bilancio|cespit|registro acquisti|registro vendite|riconciliazione|liquidazione|fornitor)/i.test(
       h
     ),
-  prompt: `[SKILL: BUFFETTI e-BRIDGE PRO (DYLOG / LOCALE & RDP) — CONTABILITÀ & FATTURE]
-0. SALTI DI e-BRIDGE (ognuno chiude lo step): apertura/cambio maschera, F2 che apre una tabella collegata, Salva/Registra, passaggio alla fattura successiva del lotto. Compilare più campi vicini nella STESSA griglia (Data->Causale->Conto con INVIO) resta un unico step: lì il layout non cambia.
-1. AVVIO, DITTA, ESERCIZIO & AFFIANCAMENTO:
-   - Porta in primo piano Buffetti e-Bridge / Desktop Remoto (mstsc.exe) o affiancalo a destra con manage_window(windowAction:"snap_right", target:"<e-Bridge/RDP>") con AdE a sinistra (snap_left).
-   - Controlla SEMPRE nella barra alta di e-Bridge: Codice Ditta, Ragione Sociale e Anno/Esercizio contabile prima di modificare qualsiasi movimento!
-   - Moduli principali e-Bridge: Contabilità -> Prima Nota (Registrazione Fatture Acquisto/Vendita/Corrispettivi/Movimenti Generici), Azienda/Studio Digitale (Importazione e Contabilizzazione Fatture Elettroniche XML in lotto), Anagrafica Clienti/Fornitori, Piano dei Conti, Partite/Scadenzario, Liquidazione e Registri IVA, Cespiti.
-2. TASTI FUNZIONE NATIVI BUFFETTI / DYLOG e-BRIDGE (10× PIÙ VELOCI DEL MOUSE!):
-   - INVIO nella griglia Prima Nota: avanza velocemente da colonna a colonna (Data -> Causale -> Conto -> Importo -> Segno D/A).
-   - TAB / Shift+TAB: sposta il focus in avanti/indietro tra campi testata, castelletto IVA e righe contabili.
-   - F2 (o lente accanto al campo): apre la tabella di ricerca collegata (su Conto -> Piano dei Conti; su Cliente/Fornitore -> Anagrafica; su Causale -> Causali contabili; su Codice IVA -> Tabella IVA)!
-   - F1 guida in linea | Ctrl+F1 elenco scorciatoie della maschera | ESC chiude popup o annulla modifica riga.
-   - Memorizza SEMPRE in learnedInsights le icone toolbar viste in e-Bridge (Nuovo, Modifica/Variazione, Salva/Registra, Anteprima XML, Fattura Successiva nel lotto, Elimina, Cerca, Esci)!
-3. CONFRONTO CAMPO PER CAMPO & GESTIONE ERRORI BLOCCANTI e-BRIDGE:
-   - VIA VELOCE se e-Bridge è LOCALE (non RDP): read_window_fields(target:"e-Bridge") e read_window_fields(target:"<browser AdE>") danno valori ESATTI in 0,3 s; poi correggi con click_and_type(targetId) — il valore scritto viene riletto da Windows. In RDP resta lo screenshot.
-   - Prima di correggere annota nello scratchpad [DIFF] per:
-     * Testata: Ragione Sociale (correggi accenti UTF-8 es. "SocietÃ"->"Società"), P.IVA (11 cifre inclusi zeri iniziali!), CF, Tipo Doc (TD01/TD04/TD24...), Numero doc, Data doc (GG/MM/AAAA), Data ricezione SdI/registrazione, Causale.
-     * Castelletto IVA: Codice IVA e Aliquota (22/10/5/4/0%), Natura IVA su 0% (N1..N7, Reverse Charge N6.x), Imponibile, Imposta, Indetraibilità, Split Payment (Esigibilità S), Bollo 2,00€, Ritenuta d'acconto, Cassa previdenziale.
-     * Contropartite & Scadenze: Conto costo/ricavo, Dare = Avere al centesimo, Registro IVA, Modalità e Scadenza pagamento.
-   - Errori/Popup tipici e-Bridge:
-     * "Squadratura IVA/Contabilità" -> verifica imponibile + imposta vs riga contropartita e totale documento (attenzione a bollo/arrotondamenti/sconti!).
-     * "Fornitore non presente" -> controlla se serve crearlo/associarlo per P.IVA (o segnala all'utente se serve scelta piano conti).
-     * "Documento già registrato / Numero duplicato" -> verifica se la fattura è già presente prima di duplicarla!
-     * "Codice IVA non coerente con Natura" -> scegli con F2 il codice IVA e-Bridge corrispondente alla Natura esatta (es. N2.2 forfettari, N6.7 reverse charge pulizie, N4 esente art.10).
-4. ESECUZIONE CHIRURGICA SU RDP & SALVATAGGIO DUAL-MODE:
-   - In RDP (mstsc.exe) usa MEMORIA VISIVA APPRESA + zoom_click + tripleClick + tab_fill + useUnicode=true; scorri solo la metà destra passando x>550!
-   - SE requireSaveConfirm=true (CHIEDI CONFERMA): NON cliccare Salva! Fai hover(x,y,label:"Pulsante Salva e-Bridge") per fermare il mouse sopra Salva senza cliccare + status="needs_user_confirmation" spiegando le correzioni.
-   - SE requireSaveConfirm=false (PIENO CONTROLLO): clicca Salva/Registra con zoom_click, wait_until_settled(expectChange=true), verifica assenza popup di errore, marca "done" in queueState e passa SUBITO alla fattura successiva del lotto/elenco!`,
+  prompt: `[SKILL: BUFFETTI e-BRIDGE (LOCALE O IN REMOTE DESKTOP) — CONTABILITÀ & FATTURE]
+SALTI (chiudono lo step): apertura/cambio maschera, F2 che apre una tabella, Salva/Registra, fattura successiva. Più campi della STESSA maschera = uno step.
+1. PRIMA DI MODIFICARE: controlla in alto Codice Ditta, Ragione Sociale e Esercizio. Moduli: Contabilità > Prima Nota (fatture acquisto/vendita, corrispettivi, generici), Studio Digitale (import XML in lotto), Anagrafiche Clienti/Fornitori, Piano dei Conti, Scadenzario, Registri/Liquidazione IVA, Cespiti.
+2. TASTI: INVIO avanza nella griglia (Data > Causale > Conto > Importo > D/A); TAB/Shift+TAB tra testata, castelletto IVA e righe; F2 o lente = tabella collegata (Conto, Cli/For, Causale, Codice IVA); ESC chiude popup/annulla riga; Ctrl+F1 elenco scorciatoie.
+3. LETTURA: in locale read_window_fields(target:"e-Bridge") dà i valori esatti; in Remote Desktop la stessa azione legge la finestra RDP ad alta risoluzione in UNA chiamata con x,y di ogni campo: poi correggi senza rileggere tra un campo e l'altro, e rileggi una volta alla fine.
+4. [DIFF] da controllare: Ragione sociale (accenti, "SocietÃ"->"Società"), P.IVA 11 cifre con zeri, CF, Tipo doc TD, Numero, Data doc e registrazione, Causale; castelletto: Codice IVA/aliquota, Natura su 0%, Imponibile, Imposta, indetraibilità, split (S), bollo 2,00, ritenuta, cassa; contropartita, Dare=Avere al centesimo, pagamento e scadenze.
+5. POPUP: "Squadratura" -> imponibile+imposta vs contropartita e totale (bollo, arrotondamenti, sconti). "Fornitore non presente" -> cerca per P.IVA o chiedi. "Documento già registrato" -> non duplicare. "Codice IVA non coerente con Natura" -> F2 e scegli il codice giusto.
+6. RDP: useUnicode=true, click_and_type svuota da solo il campo remoto, scroll con x>550 se affiancato a destra. Toolbar (Nuovo, Modifica, Salva, Fattura successiva, Esci): salva il percorso/posizione in learnedInsights.
+7. SALVA: requireSaveConfirm=true -> NON cliccare, hover su Salva + needs_user_confirmation con le correzioni. requireSaveConfirm=false -> zoom_click Salva, wait_until_settled, nessun popup di errore, "done" in queueState, fattura successiva.`,
 };
 
 const SKILL_ADE_CHROME_EBRIDGE_RDP_PAIR: AgentSkillPlugin = {
@@ -235,6 +197,7 @@ Ciclo per OGNI fattura (un salto per step, come da PIANO):
 4. [DIFF]: confronta campo per campo (importi al centesimo, date, P.IVA con zeri). Nessuna differenza -> fattura "done", passa alla prossima.
 5. Correzioni in e-Bridge in UN batch: click_and_type(x,y del campo, text, pressTabAfter:true) per ogni campo diverso; in RDP preferisci TAB/INVIO per muoverti tra i campi della stessa maschera.
 6. Verifica: read_window_fields(target:"e-Bridge") una sola volta; se tutto combacia -> Salva secondo la modalità (conferma o pieno controllo) -> fattura successiva.
+Chrome: Ctrl+L URL, Ctrl+T/Ctrl+W schede, Ctrl+Tab scheda dopo, Alt+Left indietro, F5 ricarica, Ctrl+F trova; negli input clicca dentro (mai Ctrl+A sulla pagina).
 MEMORIA: salva in learnedInsights il percorso dei menu e la posizione dei pulsanti fissi (Salva, Fattura successiva, Torna all'elenco) relativa alla finestra; se una posizione salvata si rivela sbagliata correggila con op:"fix".`,
 };
 
@@ -480,11 +443,22 @@ export function selectActiveSkillPlugins(ctx: SkillSelectionContext): {
   // dropped the browser or PEC library on exactly the mixed portal tasks that need it.
   const dynamicCap =
     typeof ctx.maxDynamicSkills === 'number' && ctx.maxDynamicSkills >= 0 ? ctx.maxDynamicSkills : 5;
-  const matchedDynamicSkills = ENTERPRISE_SKILL_REGISTRY.filter(
-    (s) => !s.alwaysOn && s.match(haystack, ctx)
-  )
-    .sort((a, b) => b.priority - a.priority)
-    .slice(0, dynamicCap);
+  let matched = ENTERPRISE_SKILL_REGISTRY.filter((s) => !s.alwaysOn && s.match(haystack, ctx));
+  // Main workstation (AdE in Chrome + e-Bridge over RDP): the pair skill carries the cross-window
+  // cycle, so each step only needs the library of the window it acts on. Halves the prompt.
+  if (matched.some((s) => s.id === 'skill_ade_chrome_ebridge_rdp_pair')) {
+    const fgProc = String(ctx.foregroundWindow?.processName || '').toLowerCase();
+    const fgTitle = String(ctx.foregroundWindow?.title || '').toLowerCase();
+    const onRdp = fgProc === 'mstsc.exe' || /desktop remoto|remote desktop|e-?bridge/.test(fgTitle);
+    const onBrowser = /^(chrome|msedge|firefox|brave|opera)\.exe$/.test(fgProc);
+    const keep = onRdp
+      ? ['skill_ade_chrome_ebridge_rdp_pair', 'skill_buffetti_ebridge_contabilita', 'skill_fiscale_fatturapa_italia']
+      : onBrowser
+      ? ['skill_ade_chrome_ebridge_rdp_pair', 'skill_agenzia_entrate_portale', 'skill_fiscale_fatturapa_italia']
+      : null;
+    if (keep) matched = matched.filter((s) => keep.includes(s.id));
+  }
+  const matchedDynamicSkills = matched.sort((a, b) => b.priority - a.priority).slice(0, dynamicCap);
 
   const selected = [...alwaysOnSkills, ...matchedDynamicSkills].sort(
     (a, b) => b.priority - a.priority

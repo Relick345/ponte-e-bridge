@@ -351,6 +351,22 @@ for (const label of ['Cerca ditta', 'Pagina successiva', 'Registro IVA', 'Consul
   check('suggerimenti nel prompt includono le regole', Boolean(hint('Percorso Prima Nota')));
 }
 
+// Velocità: prompt per lato della postazione AdE (Chrome) + e-Bridge (RDP), match click stretto.
+{
+  const pairGoal = 'Ciclo continuo Agenzia delle Entrate ↔ Buffetti e-Bridge: confronta e correggi le fatture';
+  const onRdp = selectActiveSkillPlugins({ goal: pairGoal, details: '', foregroundWindow: { title: 'srv - Connessione Desktop remoto', processName: 'mstsc.exe' } } as never);
+  const onChrome = selectActiveSkillPlugins({ goal: pairGoal, details: '', foregroundWindow: { title: 'Fatture e Corrispettivi - Google Chrome', processName: 'chrome.exe' } } as never);
+  check('su RDP solo la libreria e-Bridge (niente portale AdE)', onRdp.activeSkillIds.includes('skill_buffetti_ebridge_contabilita') && !onRdp.activeSkillIds.includes('skill_agenzia_entrate_portale'));
+  check('su Chrome solo la libreria AdE (niente e-Bridge)', onChrome.activeSkillIds.includes('skill_agenzia_entrate_portale') && !onChrome.activeSkillIds.includes('skill_buffetti_ebridge_contabilita'));
+  check('prompt postazione sotto 11k caratteri per lato', onRdp.promptBlock.length < 11000 && onChrome.promptBlock.length < 11000, `${onRdp.promptBlock.length}/${onChrome.promptBlock.length}`);
+  const btns = [
+    { id: 'a', label: 'Salva', value: '', x: 1, y: 1, w: 1, h: 1, enabled: true },
+    { id: 'b', label: 'Annulla salvataggio', value: '', x: 2, y: 2, w: 1, h: 1, enabled: true },
+  ];
+  check('click stretto: "pulsante Salva" -> Salva', findFieldByLabel(btns, 'pulsante Salva', true).field?.id === 'a');
+  check('click stretto: "salvataggio" non tocca "Annulla salvataggio"', !findFieldByLabel(btns, 'salvataggio', true).field);
+}
+
 // type_secret: la password arriva solo al Ponte Windows, mai all'AI.
 await (async () => {
   const SECRET = 'Pw!Segreta-123';
