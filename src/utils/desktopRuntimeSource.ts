@@ -1776,6 +1776,12 @@ class DesktopBridgeApi:
                     if q in str(w.get("title") or "").lower() or q in str(w.get("processName") or "").lower():
                         match = w
                         break
+                if match is None and any(tok in q for tok in ("bridge", "rdp", "remot", "buffetti")):
+                    # e-Bridge gira quasi sempre dentro Remote Desktop: il titolo e' quello del server.
+                    match = next(
+                        (w for w in self.list_user_windows() if not w.get("isSelf") and str(w.get("processName") or "").lower() == "mstsc.exe"),
+                        None,
+                    )
                 if match is None:
                     return dict(empty, ok=False, error=f"Nessuna finestra aperta contiene '{title_query}'.")
                 if match.get("minimized"):
@@ -1794,6 +1800,8 @@ class DesktopBridgeApi:
                     ok=True,
                     remote=True,
                     title=title,
+                    processName=proc,
+                    rect=self._hwnd_rect_norm(hwnd),
                     note="Finestra Remote Desktop: i campi remoti arrivano solo come immagine, serve la visione.",
                 )
 
@@ -1854,6 +1862,61 @@ class DesktopBridgeApi:
             }
         except Exception as exc:
             return dict(empty, ok=False, error=str(exc))
+
+    def _hwnd_rect_norm(self, hwnd: int):
+        """Rettangolo di una finestra in coordinate 0..1000 del monitor primario (None se non valido)."""
+        try:
+            from ctypes import wintypes
+
+            rect = wintypes.RECT()
+            if not ctypes.windll.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+                return None
+            mon_l, mon_t, sw, sh = self._get_primary_monitor_rect()
+            left = max(0, int(round(((rect.left - mon_l) / float(sw)) * 1000.0)))
+            top = max(0, int(round(((rect.top - mon_t) / float(sh)) * 1000.0)))
+            right = min(1000, int(round(((rect.right - mon_l) / float(sw)) * 1000.0)))
+            bottom = min(1000, int(round(((rect.bottom - mon_t) / float(sh)) * 1000.0)))
+            if right - left < 40 or bottom - top < 40:
+                return None
+            return {"left": left, "top": top, "width": right - left, "height": bottom - top}
+        except Exception:
+            return None
+
+    def capture_rect_crop(self, left_n: float, top_n: float, width_n: float, height_n: float) -> dict:
+        """Ritaglio a piena risoluzione di un rettangolo 0..1000 (es. la finestra Remote Desktop affiancata):
+        piu' pixel per carattere = lettura dei campi e-Bridge molto piu' precisa e un'immagine piu' piccola."""
+        try:
+            l = max(0.0, min(999.0, float(left_n)))
+            t = max(0.0, min(999.0, float(top_n)))
+            r = max(l + 1.0, min(1000.0, l + float(width_n)))
+            b = max(t + 1.0, min(1000.0, t + float(height_n)))
+            with mss.mss() as sct:
+                monitor = sct.monitors[1]
+                shot = sct.grab(monitor)
+                img = Image.frombytes("RGB", shot.size, shot.rgb)
+            ow, oh = img.size
+            box = (int(l / 1000.0 * ow), int(t / 1000.0 * oh), int(r / 1000.0 * ow), int(b / 1000.0 * oh))
+            cropped = img.crop(box)
+            cw, ch = cropped.size
+            longest = max(cw, ch)
+            if longest > 2000:
+                k = 2000.0 / longest
+                cropped = cropped.resize((max(1, int(cw * k)), max(1, int(ch * k))), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            cropped.save(buf, format="JPEG", quality=90)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            return {
+                "ok": True,
+                "dataUrl": f"data:image/jpeg;base64,{b64}",
+                "bounds": {
+                    "left": round(box[0] / float(ow) * 1000.0, 2),
+                    "top": round(box[1] / float(oh) * 1000.0, 2),
+                    "width": round((box[2] - box[0]) / float(ow) * 1000.0, 2),
+                    "height": round((box[3] - box[1]) / float(oh) * 1000.0, 2),
+                },
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     def read_value_at(self, x_norm: float, y_norm: float) -> dict:
         """Rilegge il valore del campo sotto il punto (0..1000): verifica ESATTA di una scrittura, senza screenshot."""
@@ -2800,7 +2863,17 @@ class DesktopBridgeApi:
                 # di testo prima di selezionare tutto, altrimenti rischi di selezionare l'intera pagina.
                 focus_type = self._focused_control_type_id()
                 focus_is_safe = focus_type == 0 or focus_type in self._UIA_TEXT_INPUT_TYPE_IDS
-                if replace_existing and not is_list_heavy_app and focus_is_safe:
+                if replace_existing and fg_proc == "mstsc.exe":
+                    # Dentro Remote Desktop UIA locale vede solo il contenitore mstsc, quindi la guardia
+                    # sopra bloccava SEMPRE Ctrl+A e il testo nuovo veniva ACCODATO al vecchio valore.
+                    # Fine riga + Shift+Home seleziona solo il contenuto del campo remoto, mai la pagina.
+                    pyautogui.press("end")
+                    time.sleep(prof["key_gap"])
+                    pyautogui.hotkey("shift", "home")
+                    time.sleep(prof["key_gap"])
+                    pyautogui.press("backspace")
+                    time.sleep(max(0.018, prof["key_gap"] * 0.55))
+                elif replace_existing and not is_list_heavy_app and focus_is_safe:
                     pyautogui.hotkey("ctrl", "a")
                     time.sleep(prof["key_gap"])
                     pyautogui.press("backspace")
@@ -3841,6 +3914,11 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     int(body.get("amount", 4)),
                     body.get("x", None),
                     body.get("y", None),
+                )
+                self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/screen/crop-rect":
+                res = api.capture_rect_crop(
+                    body.get("left", 0), body.get("top", 0), body.get("width", 1000), body.get("height", 1000)
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/screen/crop":

@@ -219,6 +219,8 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   const lastAutoRoutedUserKeyRef = useRef<string>('');
   const autoRouteTimerRef = useRef<number | null>(null);
   const settingsRef = useRef<UserSettingsState>(settings);
+  const adeCredentialsRef = useRef(adeCredentials);
+  adeCredentialsRef.current = adeCredentials;
   settingsRef.current = settings;
   const isScreenSharingRef = useRef<boolean>(isScreenSharing);
   isScreenSharingRef.current = isScreenSharing;
@@ -335,6 +337,11 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
           {
             shouldStopOrPause: () => autonomousSignalRef.current,
             getRequireSaveConfirm: () => settingsRef.current.requireSaveConfirm,
+            getSecret: (name) => {
+              const creds = adeCredentialsRef.current;
+              if (!creds) return '';
+              return name === 'ade_user' ? creds.codiceUtente : name === 'ade_password' ? creds.password : creds.pin;
+            },
             onCheckpointUpdate: (nextCp) => {
               autonomousCpRef.current = nextCp;
               setAutonomousCp(nextCp);
@@ -680,8 +687,10 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
 
   const handleStartContinuousAdeCycle = useCallback(async () => {
     if (!bridgeStatus.connected || autonomousRunningRef.current) return;
+    // Credentials never go into the goal text: the AI only learns WHICH ones exist and types them
+    // with type_secret, so password and PIN stay out of prompts, checkpoints and logs.
     const credSummary = adeCredentials?.codiceUtente
-      ? `Credenziali salvate: metodo ${adeCredentials.authMethod.toUpperCase()}, Codice Utente="${adeCredentials.codiceUtente}", Password=${adeCredentials.password ? `"${adeCredentials.password}"` : 'NON inserita'}, PIN=${adeCredentials.pin ? 'presente (fermati comunque per conferma su PIN/OTP)' : 'da inserire manualmente'}${adeCredentials.codiceFiscaleDelegante ? `, CF Delegante="${adeCredentials.codiceFiscaleDelegante}"` : ''}.`
+      ? `Credenziali AdE salvate nell app (metodo ${adeCredentials.authMethod.toUpperCase()}): per il login usa type_secret con ade_user e ade_password${adeCredentials.pin ? ' e ade_pin' : ''}; su OTP/CAPTCHA/SPID fermati con needs_user_confirmation.${adeCredentials.codiceFiscaleDelegante ? ` CF Delegante="${adeCredentials.codiceFiscaleDelegante}".` : ''}`
       : 'Nessuna credenziale Fisconline/Entratel salvata: se il portale chiede il login fermati subito con needs_user_confirmation per far accedere l’utente.';
     const goal =
       'Ciclo continuo Agenzia delle Entrate ↔ Buffetti e-Bridge: apri/controlla AdE, accedi (pausa su OTP/PIN), cerca e apri/scarica ogni fattura, affianca e confronta tutti i dati fiscali e imposte con e-Bridge, correggi gli errori in e-Bridge, salva secondo modalità attiva e passa automaticamente alla fattura successiva fino al termine o a ESC.';

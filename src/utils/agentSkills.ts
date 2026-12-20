@@ -97,7 +97,9 @@ const SKILL_CONTINUOUS_LEARNING_MEMORY: AgentSkillPlugin = {
 - IMPARA DA CIÒ CHE VEDI ("learnedInsights"): ogni volta che individui un pulsante chiave stabile (es. "Salva Prima Nota", "Scarica XML", "Consultazione", "Castelletto IVA", "Cerca ditta"), una scheda o una scorciatoia utile, aggiungilo in "learnedInsights":
   {"label":"Pulsante Salva e-Bridge","kind":"button","x":842,"y":124,"note":"Icona floppy nella toolbar alta di Prima Nota"}
   {"label":"Ricerca Conto/Fornitore e-Bridge","kind":"shortcut","note":"F2 sul campo codice apre Piano dei Conti o Anagrafica"}
-- Salva solo elementi riutilizzabili (MAI dati transitori di una singola fattura). Se un tasto cambia posizione, aggiornalo con le nuove coordinate.`,
+- Salva solo elementi riutilizzabili (MAI dati transitori di una singola fattura).
+- CORREGGI LA MEMORIA: la "label" è la chiave. Se una voce della MEMORIA si rivela sbagliata (click a vuoto, menu diverso, nota falsa) rimandala con la STESSA label e op:"fix" + valori giusti; se non serve più usa op:"forget". Le posizioni "[da verificare]" sono solo tue ipotesi: controllale sullo screenshot prima di fidarti.
+- Le posizioni confermate da click riusciti vengono salvate da sole: tu salva soprattutto REGOLE e PERCORSI (kind "workflow"/"shortcut", senza x,y), es. {"label":"Percorso Prima Nota e-Bridge","kind":"workflow","note":"Contabilità > Prima nota > Registrazione fatture acquisto"}.`,
 };
 
 const SKILL_PRECISION_GROUNDING: AgentSkillPlugin = {
@@ -153,7 +155,7 @@ const SKILL_AGENZIA_ENTRATE_PORTALE: AgentSkillPlugin = {
 0. SALTI DI QUESTO PORTALE (ognuno chiude lo step): invio credenziali, invio ricerca/filtri, apertura dettaglio fattura, cambio pagina tabella, passaggio AdE <-> e-Bridge. Compilare più filtri vicini sulla stessa schermata resta un unico step.
 1. ACCESSO AREA RISERVATA (Fisconline / Entratel / SPID / CIE / CNS):
    - Vai su https://ivaservizi.agenziaentrate.gov.it/portale/ (oppure https://telematici.agenziaentrate.gov.it per Cassetto Fiscale / F24 / Ricevute) con key_sequence Ctrl+L -> URL -> Enter.
-   - Se compare login e nei DETTAGLI ci sono Codice Utente e Password Fisconline/Entratel: seleziona tab "Entratel / Fisconline", compila i due campi con zoom_click + useUnicode=true (MAI inventare credenziali!).
+   - Login con credenziali salvate nell'app: seleziona tab "Entratel / Fisconline", poi in UN batch type_secret(secret:"ade_user", targetId del campo Nome utente) + type_secret("ade_password") (+ "ade_pin" se c'è il campo PIN e la credenziale è disponibile) + click "Accedi". Usa i targetId della lista CONTROLLI (Chrome li espone). MAI scrivere credenziali con type_text e MAI inventarle.
    - PAUSA OBBLIGATORIA SU PIN / OTP / CAPTCHA / SPID / CIE: fermati subito con status="needs_user_confirmation" ("Inserisci PIN/OTP e conferma l'accesso su Agenzia delle Entrate, poi dimmi continua").
    - SESSIONE SCADUTA AdE: il portale scade spesso per inattività mostrando avvisi rossi/gialli o redirect al login -> riconoscilo subito, ripeti login o chiedi conferma OTP senza restare bloccato!
    - UTENZA DI LAVORO / DELEGA CLIENTE: dopo l'accesso scegli "Me stesso" oppure "Incaricato / Intermediario" -> inserisci CF/P.IVA del cliente delegante (dalla Ditta attiva), conferma "Scegli"/"OK" e attendi con wait_until_settled.
@@ -168,6 +170,7 @@ const SKILL_AGENZIA_ENTRATE_PORTALE: AgentSkillPlugin = {
 3. LETTURA ELENCO, DOWNLOAD XML/P7M (0% ERRORI OCR) & PAGINAZIONE:
    - Scorri la tabella con scroll(x,y) DENTRO la tabella (usa direction="right" se la colonna Azioni/Dettaglio è a destra!).
    - Popola queueState con le fatture da controllare (es. "#1 FT 104/2026 Rossi Srl").
+   - LETTURA DATI ESATTA DEL DETTAGLIO: read_window_fields(target:"Chrome" o "Agenzia") restituisce il testo della pagina come lo vede Windows (niente OCR): numero, data, P.IVA, imponibile, imposta, totale.
    - Apri dettaglio (icona occhio / lente / freccia):
      * PREFERITO (100% preciso): clicca "Download file fattura" / "Scarica XML" (o ".xml.p7m") -> leggi da disco con list_local_files(folder:"downloads") + read_local_file(filePath) (decodifica anche .p7m senza errori OCR!).
      * ALTERNATIVA A SCHERMO: apri visualizzazione foglio di stile leggibile (AssoSoftware/AdE) e scorri tutto fino al riepilogo IVA e pagamenti.
@@ -215,6 +218,24 @@ const SKILL_BUFFETTI_EBRIDGE_CONTABILITA: AgentSkillPlugin = {
    - In RDP (mstsc.exe) usa MEMORIA VISIVA APPRESA + zoom_click + tripleClick + tab_fill + useUnicode=true; scorri solo la metà destra passando x>550!
    - SE requireSaveConfirm=true (CHIEDI CONFERMA): NON cliccare Salva! Fai hover(x,y,label:"Pulsante Salva e-Bridge") per fermare il mouse sopra Salva senza cliccare + status="needs_user_confirmation" spiegando le correzioni.
    - SE requireSaveConfirm=false (PIENO CONTROLLO): clicca Salva/Registra con zoom_click, wait_until_settled(expectChange=true), verifica assenza popup di errore, marca "done" in queueState e passa SUBITO alla fattura successiva del lotto/elenco!`,
+};
+
+const SKILL_ADE_CHROME_EBRIDGE_RDP_PAIR: AgentSkillPlugin = {
+  id: 'skill_ade_chrome_ebridge_rdp_pair',
+  name: 'Postazione tipo: AdE in Chrome + e-Bridge in Remote Desktop',
+  priority: 97,
+  match: (h) =>
+    /(e[- ]?bridge|buff?ett?i|remote desktop|desktop remoto|mstsc|\brdp\b)/i.test(h) &&
+    /(agenzia|entrate|\bade\b|ivaservizi|fattur|confront|compar|corregg)/i.test(h),
+  prompt: `[SKILL: POSTAZIONE TIPO — AdE IN CHROME A SINISTRA, e-BRIDGE IN REMOTE DESKTOP A DESTRA]
+Ciclo per OGNI fattura (un salto per step, come da PIANO):
+1. Disposizione (una volta): Chrome snap_left, finestra Desktop remoto snap_right.
+2. AdE (Chrome, locale): apri il dettaglio della fattura -> read_window_fields(target:"Chrome") per i dati ESATTI; meglio ancora scarica l'XML e read_local_file (zero errori). Scrivi nello scratchpad [ADE] numero, data, P.IVA, imponibile/imposta per aliquota, totale.
+3. e-Bridge (RDP): porta avanti la finestra RDP -> read_window_fields(target:"e-Bridge"): UNA lettura ad alta risoluzione della maschera con x,y di ogni campo. Scrivi [EB] gli stessi dati.
+4. [DIFF]: confronta campo per campo (importi al centesimo, date, P.IVA con zeri). Nessuna differenza -> fattura "done", passa alla prossima.
+5. Correzioni in e-Bridge in UN batch: click_and_type(x,y del campo, text, pressTabAfter:true) per ogni campo diverso; in RDP preferisci TAB/INVIO per muoverti tra i campi della stessa maschera.
+6. Verifica: read_window_fields(target:"e-Bridge") una sola volta; se tutto combacia -> Salva secondo la modalità (conferma o pieno controllo) -> fattura successiva.
+MEMORIA: salva in learnedInsights il percorso dei menu e la posizione dei pulsanti fissi (Salva, Fattura successiva, Torna all'elenco) relativa alla finestra; se una posizione salvata si rivela sbagliata correggila con op:"fix".`,
 };
 
 const SKILL_FISCALE_FATTURAPA_ITALIA: AgentSkillPlugin = {
@@ -397,6 +418,7 @@ export const ENTERPRISE_SKILL_REGISTRY: AgentSkillPlugin[] = [
   SKILL_CONTINUOUS_LEARNING_MEMORY,
   SKILL_PRECISION_GROUNDING,
   SKILL_WAIT_AND_MULTIFILE_QUEUE,
+  SKILL_ADE_CHROME_EBRIDGE_RDP_PAIR,
   SKILL_AGENZIA_ENTRATE_PORTALE,
   SKILL_BUFFETTI_EBRIDGE_CONTABILITA,
   SKILL_FISCALE_FATTURAPA_ITALIA,

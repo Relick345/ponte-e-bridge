@@ -47,6 +47,8 @@ export interface LearningStats {
 }
 
 export interface AiLearnedInsightInput {
+  /** save = add/refine (default); fix = the stored entry was wrong, replace it; forget = delete it. */
+  op?: 'save' | 'fix' | 'forget';
   label: string;
   kind?: LearnedItemKind;
   x?: number;
@@ -57,6 +59,26 @@ export interface AiLearnedInsightInput {
 const STORAGE_KEY = 'ponte_ai_visual_memory_v2';
 const MAX_APPS = 36;
 const MAX_ITEMS_PER_APP = 35;
+/** Rules and menu paths (no coordinates) get their own room, so clicks never push them out. */
+const MAX_FACTS_PER_APP = 20;
+
+function isPositionItem(it: LearnedUiItem): boolean {
+  return typeof it.x === 'number' && typeof it.y === 'number';
+}
+
+function rankItem(it: LearnedUiItem): number {
+  return it.confidence * 10 + it.hits;
+}
+
+/** Keeps the best positions and the newest facts, each group within its own cap. */
+export function trimProfileItems(items: LearnedUiItem[]): LearnedUiItem[] {
+  const positions = items.filter(isPositionItem).sort((a, b) => rankItem(b) - rankItem(a)).slice(0, MAX_ITEMS_PER_APP);
+  const facts = items
+    .filter((it) => !isPositionItem(it))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, MAX_FACTS_PER_APP);
+  return [...positions, ...facts];
+}
 
 export function sanitizeMemoryDocId(rawKey: string): string {
   const clean = rawKey
@@ -322,7 +344,7 @@ class UiLearningMemoryManager {
         if (p && p.appKey && Array.isArray(p.items)) {
           this.profiles.set(p.appKey, {
             ...p,
-            items: p.items.slice(0, MAX_ITEMS_PER_APP),
+            items: trimProfileItems(p.items),
           });
         }
       }
@@ -393,7 +415,7 @@ class UiLearningMemoryManager {
       if (!existing) {
         this.profiles.set(cp.appKey, {
           ...cp,
-          items: cp.items.slice(0, MAX_ITEMS_PER_APP),
+          items: trimProfileItems(cp.items),
         });
         changed = true;
       } else {
@@ -406,9 +428,7 @@ class UiLearningMemoryManager {
             mergedMap.set(k, it);
           }
         }
-        const mergedItems = Array.from(mergedMap.values())
-          .sort((a, b) => b.confidence * 10 + b.hits - (a.confidence * 10 + a.hits))
-          .slice(0, MAX_ITEMS_PER_APP);
+        const mergedItems = trimProfileItems(Array.from(mergedMap.values()));
         this.profiles.set(cp.appKey, {
           ...existing,
           displayName: existing.displayName || cp.displayName,
@@ -476,6 +496,8 @@ class UiLearningMemoryManager {
     note?: string;
     source: LearnedUiItem['source'];
     verifiedHit?: boolean;
+    /** The stored entry was wrong: overwrite position and note instead of averaging. */
+    replace?: boolean;
   }): boolean {
     const rawLabel = String(params.label || '').trim().slice(0, 96);
     if (!isUsefulUiLabel(rawLabel)) return false;
@@ -498,10 +520,53 @@ class UiLearningMemoryManager {
     const now = new Date().toISOString();
 
     const idx = profile.items.findIndex((it) => normalizeLabelKey(it.label) === normKey);
-    if (idx >= 0) {
+    if (idx >= 0 && params.replace) {
       const prev = profile.items[idx];
-      const nextHits = prev.hits + (params.verifiedHit ? 1 : 0);
-      const nextMisses = params.verifiedHit ? Math.max(0, prev.misses - 1) : prev.misses;
+      const hits = params.verifiedHit ? 1 : 0;
+      const fixed: LearnedUiItem = {
+        ...prev,
+        label: rawLabel,
+        kind: params.kind || prev.kind,
+        x: cleanX,
+        y: cleanY,
+        relX,
+        relY,
+        note: params.note !== undefined ? String(params.note).slice(0, 180) : prev.note,
+        hits,
+        misses: 0,
+        source: params.source,
+        confidence: calcConfidence(hits, 0, params.source),
+        updatedAt: now,
+      };
+      if (cleanX === undefined) {
+        delete fixed.x;
+        delete fixed.y;
+        delete fixed.relX;
+        delete fixed.relY;
+      }
+      profile.items[idx] = fixed;
+    } else if (idx >= 0) {
+      const prev = profile.items[idx];
+      const moved =
+        cleanX !== undefined &&
+        cleanY !== undefined &&
+        prev.x !== undefined &&
+        prev.y !== undefined &&
+        (Math.abs(prev.x - cleanX) >= 85 || Math.abs(prev.y - cleanY) >= 85);
+      // An unverified guess must not drag away a position that real clicks already confirmed.
+      if (moved && !params.verifiedHit && prev.hits >= 2) {
+        if (params.note) prev.note = String(params.note).slice(0, 180);
+        prev.updatedAt = now;
+        profile.updatedAt = now;
+        this.dirtyAppKeys.add(profile.appKey);
+        this.emit();
+        return true;
+      }
+      // A button that really moved starts a fresh record: old hits proved the OLD spot.
+      const baseHits = moved ? 0 : prev.hits;
+      const baseMisses = moved ? 0 : prev.misses;
+      const nextHits = baseHits + (params.verifiedHit ? 1 : 0);
+      const nextMisses = params.verifiedHit ? Math.max(0, baseMisses - 1) : baseMisses;
       // Exponential moving average smoothing on verified clicks so coordinates sharpen over time!
       const nextX =
         cleanX !== undefined
@@ -562,11 +627,7 @@ class UiLearningMemoryManager {
       profile.items.unshift(newItem);
     }
 
-    // Keep highest-value items bounded per app
-    profile.items.sort((a, b) => b.confidence * 10 + b.hits - (a.confidence * 10 + a.hits));
-    if (profile.items.length > MAX_ITEMS_PER_APP) {
-      profile.items = profile.items.slice(0, MAX_ITEMS_PER_APP);
-    }
+    profile.items = trimProfileItems(profile.items);
     profile.updatedAt = now;
     this.dirtyAppKeys.add(profile.appKey);
     this.emit();
@@ -664,6 +725,10 @@ class UiLearningMemoryManager {
     let count = 0;
     for (const ins of insights.slice(0, 6)) {
       if (!ins || !ins.label) continue;
+      if (ins.op === 'forget') {
+        if (this.forgetLabel(foreground, ins.label)) count++;
+        continue;
+      }
       const ok = this.learnElement({
         foreground,
         label: ins.label,
@@ -673,10 +738,29 @@ class UiLearningMemoryManager {
         note: ins.note || '',
         source: 'ai_vision',
         verifiedHit: false,
+        replace: ins.op === 'fix',
       });
       if (ok) count++;
     }
     return count;
+  }
+
+  /** Deletes a remembered entry by label for the app in front (the AI said it was wrong). */
+  public forgetLabel(
+    foreground: (Parameters<typeof deriveAppContext>[0] & { rect?: ForegroundWindowRect }) | undefined,
+    label: string
+  ): boolean {
+    const ctx = deriveAppContext(foreground);
+    const profile = this.profiles.get(ctx.appKey);
+    const normKey = normalizeLabelKey(label);
+    if (!profile || !normKey) return false;
+    const before = profile.items.length;
+    profile.items = profile.items.filter((it) => normalizeLabelKey(it.label) !== normKey);
+    if (profile.items.length === before) return false;
+    profile.updatedAt = new Date().toISOString();
+    this.dirtyAppKeys.add(profile.appKey);
+    this.emit();
+    return true;
   }
 
   /**
@@ -710,7 +794,10 @@ class UiLearningMemoryManager {
           projectedFromWindow: proj.projected,
           confidence: it.confidence,
           hits: it.hits,
-          note: it.note,
+          note:
+            it.hits === 0 && it.source === 'ai_vision' && isPositionItem(it)
+              ? `${it.note ? `${it.note} ` : ''}[da verificare: mai cliccato con successo]`
+              : it.note,
         });
       }
     }
@@ -749,10 +836,12 @@ class UiLearningMemoryManager {
     }
 
     combined.sort((a, b) => b.confidence * 10 + b.hits - (a.confidence * 10 + a.hits));
+    const positions = combined.filter((h) => typeof h.x === 'number' && typeof h.y === 'number').slice(0, 16);
+    const facts = combined.filter((h) => typeof h.x !== 'number' || typeof h.y !== 'number').slice(0, 10);
     return {
       appKey: ctx.appKey,
       displayName: ctx.displayName,
-      hints: combined.slice(0, 24),
+      hints: [...positions, ...facts],
     };
   }
 

@@ -577,6 +577,70 @@ export async function getWindowFields(title = ''): Promise<WindowFieldMap> {
   return res as unknown as WindowFieldMap;
 }
 
+/**
+ * Field map for a Remote Desktop window: Windows sees only pixels there, so the window is cropped at
+ * full resolution and read ONCE by vision. Coordinates come back in screen 0..1000 like the text path.
+ */
+export async function readRemoteWindowFieldsByVision(
+  map: WindowFieldMap & { rect?: { left: number; top: number; width: number; height: number } | null },
+  hint = ''
+): Promise<WindowFieldMap> {
+  const rect = map.rect || { left: 0, top: 0, width: 1000, height: 1000 };
+  const crop = await postBridgeAction('/screen/crop-rect', rect, 5000);
+  if (!crop.ok || typeof crop.dataUrl !== 'string' || !crop.bounds) {
+    return { ...map, ok: false, error: crop.error || 'Ritaglio finestra non riuscito: aggiorna l app Windows.' };
+  }
+  const bounds = crop.bounds as { left: number; top: number; width: number; height: number };
+  try {
+    const resp = await fetch(resolveApiUrl('/api/read-form-fields'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageBase64: crop.dataUrl, mimeType: 'image/jpeg', hint }),
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      header?: string;
+      fields?: Array<{ label?: string; value?: string; x?: number; y?: number }>;
+    };
+    if (!resp.ok || !data.ok || !Array.isArray(data.fields)) {
+      return { ...map, ok: false, error: data.error || `Lettura modulo HTTP ${resp.status}` };
+    }
+    const clampN = (n: number) => Math.max(0, Math.min(1000, Math.round(n)));
+    const fields: WindowField[] = data.fields
+      .filter((f) => typeof f.x === 'number' && typeof f.y === 'number')
+      .slice(0, 120)
+      .map((f, i) => ({
+        id: `v${i + 1}`,
+        label: String(f.label || '').slice(0, 80),
+        value: String(f.value ?? '').slice(0, 200),
+        type: 'vision',
+        x: clampN(bounds.left + (Number(f.x) / 1000) * bounds.width),
+        y: clampN(bounds.top + (Number(f.y) / 1000) * bounds.height),
+        w: 0,
+        h: 0,
+        enabled: true,
+      }));
+    return {
+      ...map,
+      ok: true,
+      source: 'vision',
+      fields,
+      texts: data.header ? [{ text: String(data.header), x: bounds.left, y: bounds.top }] : [],
+      buttons: [],
+    };
+  } catch (err: unknown) {
+    return { ...map, ok: false, error: err instanceof Error ? err.message : 'Errore lettura modulo.' };
+  }
+}
+
+/** Text map when Windows can read the window, vision map (one AI call) when it is Remote Desktop. */
+export async function getWindowFieldsAnyKind(title = '', hint = ''): Promise<WindowFieldMap> {
+  const map = await getWindowFields(title);
+  if (map.ok && map.remote) return readRemoteWindowFieldsByVision(map, hint);
+  return map;
+}
+
 /** Re-reads the field under a point (0..1000). value is null when nothing readable is there (RDP, image). */
 export async function readValueAt(x: number, y: number): Promise<{ value: string | null; source?: string }> {
   const res = await postBridgeAction('/windows/read-value', { x, y }, 1500);
@@ -586,7 +650,7 @@ export async function readValueAt(x: number, y: number): Promise<{ value: string
 }
 
 // Last field map per window query, so the model can address a field by the id it just read.
-const lastFieldMaps = new Map<string, WindowFieldMap>();
+const lastFieldMaps = new Map<string, WindowFieldMap & { readAt?: number }>();
 
 export async function executeDesktopToolCall(
   call: LiveToolCallPayload,
@@ -650,29 +714,22 @@ export async function executeDesktopToolCall(
   // FAST PATH (like UFO2 "API first, GUI fallback"): read a form as text, no screenshot, no AI.
   if (name === 'read_window_fields') {
     const windowTitle = String(args.windowTitle || '').trim();
-    const map = await getWindowFields(windowTitle);
+    const map = await getWindowFieldsAnyKind(windowTitle);
     if (!map.ok) {
       return { ok: false, label: `Lettura campi fallita: ${map.error || ''}`, response: { success: false, error: map.error } };
     }
-    if (map.remote) {
-      return {
-        ok: true,
-        label: 'Finestra Remote Desktop: serve la visione',
-        response: {
-          success: true,
-          remote: true,
-          note: 'Dentro Remote Desktop i campi sono solo immagine: usa read_screen_hd per leggere e run_autonomous_task per modificare.',
-        },
-      };
-    }
-    lastFieldMaps.set(windowTitle.toLowerCase(), map);
+    lastFieldMaps.set(windowTitle.toLowerCase(), { ...map, readAt: Date.now() });
+    const isVision = map.source === 'vision';
     return {
       ok: true,
-      label: `Letti ${map.fields.length} campi da "${(map.title || '').slice(0, 40)}"`,
+      label: `Letti ${map.fields.length} campi da "${(map.title || '').slice(0, 40)}"${isVision ? ' (Remote Desktop, visione)' : ''}`,
       response: {
         success: true,
+        remote: Boolean(map.remote),
         fieldMap: formatFieldMapForModel(map),
-        note: 'Valori ESATTI presi da Windows, non da OCR. Per correggere un campo usa set_field_value (label o fieldId), è istantaneo e verificato.',
+        note: isVision
+          ? 'Remote Desktop: valori letti dall immagine ad alta risoluzione in una sola chiamata. Correggi con set_field_value (fieldId), poi rileggi UNA volta alla fine per verificare.'
+          : 'Valori ESATTI presi da Windows, non da OCR. Per correggere un campo usa set_field_value (label o fieldId), è istantaneo e verificato.',
       },
     };
   }
@@ -686,23 +743,25 @@ export async function executeDesktopToolCall(
       await postBridgeAction('/windows/manage', { action: 'focus', target: windowTitle }, 2500);
       await sleep(speedMode === 'safe' ? 220 : 120);
     }
-    // Always re-read: positions and values must be fresh, the old map only maps fieldId -> label.
-    const map = await getWindowFields(windowTitle);
-    if (!map.ok || map.remote) {
-      return {
-        ok: false,
-        label: 'Campo non scrivibile come testo',
-        response: {
-          success: false,
-          error: map.remote ? 'Finestra Remote Desktop: usa run_autonomous_task.' : map.error,
-        },
-      };
+    // Text windows: always re-read (cheap, fresh positions). Remote Desktop: reuse the vision map read
+    // just before (a new read costs an AI call per field); only read again if there is none.
+    const cached = lastFieldMaps.get(windowTitle.toLowerCase());
+    let map = await getWindowFields(windowTitle);
+    if (map.ok && map.remote) {
+      map =
+        cached && cached.source === 'vision' && Date.now() - (cached.readAt || 0) < 120000
+          ? cached
+          : await readRemoteWindowFieldsByVision(map);
+      if (map.ok && map !== cached) lastFieldMaps.set(windowTitle.toLowerCase(), { ...map, readAt: Date.now() });
+    }
+    if (!map.ok) {
+      return { ok: false, label: 'Campi non leggibili', response: { success: false, error: map.error } };
     }
     let field: WindowField | undefined;
     let lookupError = '';
     let candidates: string[] | undefined;
     if (fieldId) {
-      const prev = lastFieldMaps.get(windowTitle.toLowerCase());
+      const prev = cached;
       const old = prev?.fields.find((f) => f.id.toLowerCase() === fieldId);
       // Same id AND same spot (±8) in the fresh read, so a reordered form never gets the wrong field.
       field = map.fields.find(
@@ -741,6 +800,8 @@ export async function executeDesktopToolCall(
     await sleep(60);
     const after = await readValueAt(field.x, field.y);
     const verified = after.value === null ? null : valuesMatch(value, after.value);
+    // Vision map is reused for the next fields: keep it in step with what was just typed.
+    if (map.source === 'vision' && verified !== false) field.value = value;
     return {
       ok: verified !== false,
       label:

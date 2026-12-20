@@ -278,6 +278,27 @@ const COMPARE_RESPONSE_SCHEMA = {
   ],
 };
 
+const FORM_FIELDS_SCHEMA = {
+  type: 'object',
+  properties: {
+    header: { type: 'string' },
+    fields: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          label: { type: 'string' },
+          value: { type: 'string' },
+          x: { type: 'number' },
+          y: { type: 'number' },
+        },
+        required: ['label', 'value', 'x', 'y'],
+      },
+    },
+  },
+  required: ['fields'],
+};
+
 const STRUCTURED_TEST_SCHEMA = {
   type: 'object',
   properties: {
@@ -480,7 +501,7 @@ const DESKTOP_CONTROL_TOOLS: FunctionDeclaration[] = [
   {
     name: 'read_window_fields',
     description:
-      'VIA VELOCE (~0,3 s, nessuno screenshot): legge da Windows i campi di una finestra come TESTO ESATTO — etichetta, valore attuale e id di ogni campo (e-Bridge, moduli, pagina AdE nel browser) più il testo della pagina in ordine di lettura. Funziona anche su una finestra che sta dietro. Usalo PRIMA di confrontare o correggere. Se risponde remote=true (Remote Desktop) usa read_screen_hd.',
+      'VIA VELOCE (~0,3 s, nessuno screenshot): legge da Windows i campi di una finestra come TESTO ESATTO — etichetta, valore attuale e id di ogni campo (e-Bridge, moduli, pagina AdE nel browser) più il testo della pagina in ordine di lettura. Funziona anche su una finestra che sta dietro. Usalo PRIMA di confrontare o correggere. Su Remote Desktop (e-Bridge) legge la finestra con la visione ad alta risoluzione in una sola chiamata (~3 s): windowTitle "e-Bridge" trova da solo la finestra Desktop remoto.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -660,7 +681,7 @@ REGOLA #0.5 — PRIMA LA VIA VELOCE (TESTO DA WINDOWS), POI LA VISIONE:
 - Confronto AdE vs e-Bridge: read_window_fields("Agenzia" o il browser) + read_window_fields("e-Bridge"), confronta TU campo per campo (importi, date, P.IVA, numero documento), di' all'utente le differenze in breve.
 - Per CORREGGERE un campo: set_field_value(label o fieldId, value, windowTitle) — istantaneo e verificato. Uno per campo, in fila, senza chiedere conferma per ogni campo se l'utente ha già chiesto di correggere.
 - Salva / Registra / Invia / Elimina: SOLO dopo conferma esplicita dell'utente.
-- Se read_window_fields dice remote=true (Remote Desktop) o non trova i campi: passa a read_screen_hd / run_autonomous_task.
+- e-Bridge dentro Remote Desktop: read_window_fields("e-Bridge") legge la finestra RDP con la visione UNA volta; poi set_field_value(fieldId) per ogni correzione (senza rileggere), e alla fine UNA rilettura per verificare. Se non trova i campi o serve navigare tra maschere: run_autonomous_task.
 
 REGOLA #1 — run_autonomous_task PER LAVORI LUNGHI DI NAVIGAZIONE / EXCEL / RDP:
 - Appena l'utente ti chiede di:
@@ -962,6 +983,54 @@ Non rifiutare MAI la lettura anche se la finestra è Remote Desktop o Excel: sta
     }
   });
 
+  // Vision field map for windows Windows cannot read as text (Remote Desktop): one call reads the
+  // whole form, so the agent then types every correction with no further AI round-trip.
+  app.post('/api/read-form-fields', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(503).json({ ok: false, error: 'Chiave AI non configurata sul server.' });
+      }
+      const body = req.body as { imageBase64?: string; mimeType?: string; hint?: string };
+      const img = sanitizeBase64(body?.imageBase64);
+      const mime = validateMime(body?.mimeType || 'image/jpeg');
+      if (!img || !mime) {
+        return res.status(400).json({ ok: false, error: 'Immagine mancante.' });
+      }
+      const hint = String(body?.hint || '').slice(0, 300);
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction: `Sei un lettore di moduli gestionali (Buffetti e-Bridge, anche dentro Remote Desktop) e di pagine Agenzia delle Entrate.
+Estrai OGNI campo visibile del modulo: etichetta e valore ESATTO carattere per carattere (zeri iniziali di P.IVA e numeri documento, virgole decimali, date GG/MM/AAAA, accenti). Un campo vuoto ha value "".
+Per le griglie (castelletto IVA, righe contabili, scadenze) crea un campo per cella con etichetta "<colonna> riga N".
+x,y = centro della CASELLA DEL VALORE (dove si clicca per scrivere), in 0..1000 di QUESTA immagine.
+header = una riga con ditta, tipo maschera e documento visibili. Non inventare campi che non vedi.${hint ? `\nNota utente: ${hint}` : ''}`,
+          input: [
+            { type: 'image', mime_type: mime, data: img },
+            { type: 'text', text: 'Estrai tutti i campi del modulo.' },
+          ],
+          generation_config: { thinking_level: 'low' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: FORM_FIELDS_SCHEMA,
+          },
+          store: false,
+        }),
+        25000,
+        'read-form-fields'
+      );
+      const parsed = extractJsonObject(interaction.output_text?.trim() || '');
+      if (!parsed || !Array.isArray((parsed as { fields?: unknown }).fields)) {
+        return res.status(502).json({ ok: false, error: 'Lettura modulo non valida.' });
+      }
+      return res.json({ ok: true, ...(parsed as Record<string, unknown>) });
+    } catch (err: unknown) {
+      console.error('Error in /api/read-form-fields:', err);
+      return res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Errore lettura modulo.' });
+    }
+  });
+
   // Ultra-fast Direct Voice Command Router (Outside-the-box safety net: guarantees voice commands
   // ALWAYS launch the HD Autonomous Engine even if Gemini Live hesitates or refuses!)
   app.post('/api/route-voice-command', async (req, res) => {
@@ -1074,6 +1143,7 @@ Regole FERREE:
         recentHistory?: string[];
         lastStepFeedback?: string;
         userNote?: string;
+        secretsAvailable?: string[];
       };
 
       const img = sanitizeBase64(body?.imageBase64);
@@ -1221,13 +1291,14 @@ ${skillSelection.promptBlock}
 - Controllo: ${controlMode}. ${modeRules}
 
 [JSON OUTPUT OBBLIGATORIO — SOLO JSON VALIDO]
-{"status":"continue"|"done"|"needs_user_confirmation"|"wait_and_retry"|"blocked","thought":"breve analisi + coordinate","progressSummary":"stato breve","scratchpad":"[PIANO] 1.✓ ... 2.→ ... 3. ... | [DIFF]/[OK]/[TODO] compatto","queueState":[{"id":"1","name":"...","status":"active"|"pending"|"done"|"failed"}],"learnedInsights":[{"label":"Nome stabile tasto/campo/regola","kind":"button"|"field"|"tab"|"menu"|"shortcut"|"workflow","x":500,"y":300,"note":"Breve nota riutilizzabile"}],"finalAuditPassed":false,"userMessage":"solo se done/needs_user_confirmation/blocked","actions":[...]}
+{"status":"continue"|"done"|"needs_user_confirmation"|"wait_and_retry"|"blocked","thought":"breve analisi + coordinate","progressSummary":"stato breve","scratchpad":"[PIANO] 1.✓ ... 2.→ ... 3. ... | [DIFF]/[OK]/[TODO] compatto","queueState":[{"id":"1","name":"...","status":"active"|"pending"|"done"|"failed"}],"learnedInsights":[{"op":"save"|"fix"|"forget","label":"Nome stabile tasto/campo/regola","kind":"button"|"field"|"tab"|"menu"|"shortcut"|"workflow","x":500,"y":300,"note":"Breve nota riutilizzabile"}],"finalAuditPassed":false,"userMessage":"solo se done/needs_user_confirmation/blocked","actions":[...]}
 
 [AZIONI DISPONIBILI]
 - list_local_files: {type,label,folder?:"desktop"|"downloads"|"documents"|path,pattern?}
 - read_local_file: {type,label,filePath,sheetName?} (legge nativamente .xlsx/.xml/.p7m FatturaPA/.csv/.txt al 100%!)
 - excel_com_read: {type,label} (legge tutte le celle del Microsoft Excel Desktop aperto!)
-- read_window_fields: {type,label,target?} (target = parte del titolo finestra, vuoto = primo piano). Legge in 0,3 s etichette e VALORI ESATTI dei campi da Windows (e-Bridge, pagina AdE nel browser) senza OCR: usalo per confrontare AdE vs e-Bridge prima di correggere. Non funziona dentro Remote Desktop.
+- type_secret: {type,label,secret:"ade_user"|"ade_password"|"ade_pin",targetId? o x,y,pressEnter?} scrive una credenziale salvata nell'app nel campo indicato: TU non vedi mai il valore, non scriverlo mai con type_text/click_and_type. Credenziali disponibili: ${(Array.isArray(body.secretsAvailable) ? body.secretsAvailable.filter((n) => /^ade_(user|password|pin)$/.test(String(n))) : []).join(', ') || 'nessuna (se serve il login chiedi all utente)'}.
+- read_window_fields: {type,label,target?} (target = parte del titolo finestra, vuoto = primo piano). Legge in 0,3 s etichette e VALORI ESATTI dei campi da Windows (e-Bridge, pagina AdE nel browser) senza OCR: usalo per confrontare AdE vs e-Bridge prima di correggere. Su Remote Desktop (target:"e-Bridge" trova da solo la finestra mstsc) legge il ritaglio della finestra in alta risoluzione con UNA chiamata: poi correggi tutti i campi con click_and_type alle x,y date, senza rileggere tra un campo e l'altro.
 - excel_com_write: {type,label,updates:[{cell:"B4",value:"..."}],save?:false} (scrive istantaneamente su Excel Desktop!)
 - tab_fill: {type,label,x?,y?,fields:[{text,tabsBefore?:0,confirmKey?:"tab"|"enter"|"down"|"none",replaceExisting?:true}]} (navigazione logica a TAB in e-Bridge/RDP!)
 - excel_set_cell: {type,label,x,y,text,cellRef?(SOLO Excel Desktop, MAI browser!),confirmKey?:"enter"|"tab"|"down"|"none",useUnicode?}
@@ -1409,7 +1480,9 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
               const kindStr = String(ins.kind || 'button');
               const hasX = typeof ins.x === 'number' && Number.isFinite(ins.x) && ins.x >= 0 && ins.x <= 1000;
               const hasY = typeof ins.y === 'number' && Number.isFinite(ins.y) && ins.y >= 0 && ins.y <= 1000;
+              const opStr = String(ins.op || 'save');
               return {
+                op: (opStr === 'fix' || opStr === 'forget' ? opStr : 'save') as 'save' | 'fix' | 'forget',
                 label: String(ins.label).trim().slice(0, 96),
                 kind: (validKinds.has(kindStr) ? kindStr : hasX && hasY ? 'button' : 'workflow') as
                   | 'button'

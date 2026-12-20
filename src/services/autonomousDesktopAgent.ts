@@ -11,6 +11,7 @@ import {
   fetchDesktopScreenshotWithMeta,
   getBridgeJson,
   postBridgeAction,
+  readRemoteWindowFieldsByVision,
   renderCoordinateGridOnImage,
   renderMicroZoomGridOnImage,
 } from './desktopBridgeClient';
@@ -121,6 +122,7 @@ export interface AgentActionItem {
     | 'list_local_files'
     | 'read_local_file'
     | 'read_window_fields'
+    | 'type_secret'
     | 'excel_com_read'
     | 'excel_com_write'
     | 'tab_fill'
@@ -173,6 +175,8 @@ export interface AgentActionItem {
   amount?: number;
   windowAction?: 'focus' | 'maximize' | 'minimize' | 'close' | 'snap_left' | 'snap_right';
   target?: string;
+  /** type_secret: which saved credential to type (the value never reaches the AI). */
+  secret?: AgentSecretName;
   closeAll?: boolean;
   note?: string;
   waitMs?: number;
@@ -208,8 +212,13 @@ export interface AgentStepApiResponse {
   plannerProvider?: 'gemini' | 'claude' | 'openai-compat';
 }
 
+export type AgentSecretName = 'ade_user' | 'ade_password' | 'ade_pin';
+export const AGENT_SECRET_NAMES: AgentSecretName[] = ['ade_user', 'ade_password', 'ade_pin'];
+
 export interface AutonomousRunCallbacks {
   shouldStopOrPause: () => 'none' | 'pause' | 'stop';
+  /** Saved credentials, typed by type_secret on the client only: never put in the prompt or logs. */
+  getSecret?: (name: AgentSecretName) => string;
   getRequireSaveConfirm?: () => boolean;
   onCheckpointUpdate: (checkpoint: AutonomousTaskCheckpoint) => void;
   onActionLog: (entry: { ok: boolean; toolName: string; label: string }) => void;
@@ -676,14 +685,17 @@ async function executeSingleAgentAction(
     if (!Array.isArray(res.fields)) {
       return { ok: false, detail: `Campi non leggibili: ${res.error || 'aggiorna App Windows'}` };
     }
-    const map = res as unknown as WindowFieldMap;
+    let map = res as unknown as WindowFieldMap;
     if (map.remote) {
-      return { ok: false, detail: 'Finestra Remote Desktop: i campi sono solo immagine, leggi dallo screenshot.' };
+      // Remote Desktop: one high-res vision read of the window crop, then the planner types from it.
+      map = await readRemoteWindowFieldsByVision(map, String(action.note || ''));
+      if (!map.ok) return { ok: false, detail: `Lettura Remote Desktop fallita: ${map.error || ''}` };
     }
+    const header = map.source === 'vision' ? 'CAMPI LETTI DALLA FINESTRA REMOTE DESKTOP (alta risoluzione, x,y già sullo schermo)' : 'CAMPI ESATTI DA WINDOWS (non OCR)';
     return {
       ok: true,
-      detail: `Letti ${map.fields.length} campi da "${String(map.title || '').slice(0, 40)}"`,
-      fileContentText: `CAMPI ESATTI DA WINDOWS (non OCR):\n${formatFieldMapForModel(map).slice(0, 3800)}`,
+      detail: `Letti ${map.fields.length} campi da "${String(map.title || '').slice(0, 40)}"${map.source === 'vision' ? ' [RDP]' : ''}`,
+      fileContentText: `${header}:\n${formatFieldMapForModel(map).slice(0, 3800)}`,
     };
   }
 
@@ -1003,6 +1015,31 @@ async function executeSingleAgentAction(
     }
 
     return { ok: false, detail: `Errore cella: ${res.error || ''}` };
+  }
+
+  if (action.type === 'type_secret') {
+    const name = action.secret;
+    const secretValue = name && AGENT_SECRET_NAMES.includes(name) ? callbacks.getSecret?.(name) || '' : '';
+    if (!secretValue) {
+      return { ok: false, detail: `Credenziale "${String(name || '')}" non salvata nell app: chiedi all utente di inserirla.` };
+    }
+    if (typeof action.x !== 'number' || typeof action.y !== 'number') {
+      return { ok: false, detail: 'type_secret senza campo: indica targetId o x,y del campo.' };
+    }
+    callbacks.onTargetLocated?.({ x: action.x, y: action.y, label, ok: true });
+    const cRes = await deps.postBridgeAction('/action/click', { x: action.x, y: action.y, speed: speedMode });
+    if (!cRes.ok) return { ok: false, detail: `Errore click campo ${name}: ${cRes.error || ''}` };
+    await deps.sleep(timings.clickSettleMs);
+    const tRes = await deps.postBridgeAction('/action/type', {
+      text: secretValue,
+      replaceExisting: true,
+      pressTabAfter: false,
+      pressEnter: Boolean(action.pressEnter),
+      speed: speedMode,
+      useUnicode: true,
+      excelSafe: true,
+    });
+    return { ok: tRes.ok, detail: tRes.ok ? `Inserito ${name} (••••)` : `Errore scrittura ${name}: ${tRes.error || ''}` };
   }
 
   if (action.type === 'click_and_type') {
@@ -1436,6 +1473,7 @@ export async function runAutonomousDesktopLoop(
         recentHistory: cp.recentHistory.slice(-10),
         lastStepFeedback: cp.lastStepFeedback,
         userNote: pendingUserNote,
+        secretsAvailable: AGENT_SECRET_NAMES.filter((n) => Boolean(callbacks.getSecret?.(n))),
       },
       timeoutMs
     );
@@ -1489,15 +1527,14 @@ export async function runAutonomousDesktopLoop(
           appName: learnedKnowledge.displayName,
           detail: plan.learnedInsights.map((i) => i.label).slice(0, 2).join(', '),
         });
+        // Unverified AI guesses stay in the TS memory only (flagged "da verificare"): the Windows-side
+        // memory gets a position once a real click proves it. A forget must reach both stores, or the
+        // Windows copy would bring the wrong entry back next step.
+        const rawAppKey = (ctrlRes as { appKey?: unknown }).appKey;
+        const bridgeAppKey = typeof rawAppKey === 'string' ? rawAppKey : '';
         for (const ins of plan.learnedInsights) {
-          if (typeof ins.x === 'number' && typeof ins.y === 'number') {
-            deps
-              .postBridgeAction(
-                '/ui/remember-location',
-                { label: ins.label, x: ins.x, y: ins.y, note: ins.note || '', verified: false },
-                2000
-              )
-              .catch(() => {});
+          if ((ins.op === 'forget' || ins.op === 'fix') && bridgeAppKey) {
+            deps.postBridgeAction('/ui/forget-location', { appKey: bridgeAppKey, label: ins.label }, 2000).catch(() => {});
           }
         }
       }

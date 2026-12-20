@@ -22,6 +22,8 @@ import { buildAppDesktopPy, buildLauncherBootPy } from '../src/utils/desktopRunt
 import { selectActiveSkillPlugins } from '../src/utils/agentSkills.ts';
 import { isIrreversibleLabel, resolveControlTarget } from '../src/services/autonomousDesktopAgent.ts';
 import { findFieldByLabel, parseLooseNumber, valuesMatch } from '../src/utils/fieldMap.ts';
+import { runAutonomousDesktopLoop } from '../src/services/autonomousDesktopAgent.ts';
+import { uiLearningMemory } from '../src/services/uiLearningMemory.ts';
 
 let failures = 0;
 let passed = 0;
@@ -325,6 +327,81 @@ for (const label of ['Cerca ditta', 'Pagina successiva', 'Registro IVA', 'Consul
   check('etichetta ambigua -> errore con candidati, mai a caso', !amb.field && (amb.candidates?.length ?? 0) === 2);
   check('etichetta assente -> errore', Boolean(findFieldByLabel(fields, 'Totale').error));
 }
+
+// Memoria v3: correggere e dimenticare, senza che un'ipotesi rovini una posizione confermata.
+{
+  const fg = { title: 'Prima Nota - e-Bridge', processName: 'ebridge.exe' };
+  const hint = (label: string) =>
+    uiLearningMemory.getHintsForForeground(fg).hints.find((h) => h.label === label);
+  uiLearningMemory.learnElement({ foreground: fg, label: 'Salva Prima Nota', kind: 'button', x: 800, y: 120, source: 'auto_action', verifiedHit: true });
+  uiLearningMemory.learnElement({ foreground: fg, label: 'Salva Prima Nota', kind: 'button', x: 800, y: 120, source: 'auto_action', verifiedHit: true });
+  uiLearningMemory.learnFromAiInsights(fg, [{ label: 'Salva Prima Nota', x: 200, y: 900 }]);
+  check('ipotesi AI non sposta una posizione confermata da 2 click', hint('Salva Prima Nota')?.x === 800);
+  uiLearningMemory.learnFromAiInsights(fg, [{ op: 'fix', label: 'Salva Prima Nota', x: 640, y: 118, note: 'spostato' }]);
+  const fixed = hint('Salva Prima Nota');
+  check('op fix sostituisce la voce sbagliata', fixed?.x === 640 && fixed?.hits === 0 && /da verificare/.test(fixed?.note || ''));
+  uiLearningMemory.learnFromAiInsights(fg, [{ op: 'forget', label: 'Salva Prima Nota' }]);
+  check('op forget cancella la voce', !hint('Salva Prima Nota'));
+  uiLearningMemory.learnFromAiInsights(fg, [{ label: 'Percorso Prima Nota', kind: 'workflow', note: 'Contabilità > Prima nota' }]);
+  for (let i = 0; i < 45; i++) {
+    uiLearningMemory.learnElement({ foreground: fg, label: `Pulsante ${i} xx`, kind: 'button', x: 10 + i * 20, y: 500, source: 'auto_action', verifiedHit: true });
+  }
+  const profile = uiLearningMemory.getAllProfiles().find((p) => p.items.some((it) => it.label === 'Percorso Prima Nota'));
+  check('45 posizioni non cancellano le regole salvate', Boolean(profile));
+  check('suggerimenti nel prompt includono le regole', Boolean(hint('Percorso Prima Nota')));
+}
+
+// type_secret: la password arriva solo al Ponte Windows, mai all'AI.
+await (async () => {
+  const SECRET = 'Pw!Segreta-123';
+  const sentToAi: string[] = [];
+  const typed: string[] = [];
+  let calls = 0;
+  const plans = [
+    { status: 'continue', thought: '', progressSummary: '', scratchpad: '', finalAuditPassed: false, userMessage: '',
+      actions: [{ type: 'type_secret', label: 'Password AdE', secret: 'ade_password', targetId: 'u1' }] },
+    { status: 'done', thought: '', progressSummary: 'ok', scratchpad: '', finalAuditPassed: true, userMessage: 'fatto', actions: [] },
+  ];
+  const logs: string[] = [];
+  await runAutonomousDesktopLoop(
+    { taskId: 't', goal: 'login AdE', details: '', speedMode: 'fast', controlMode: 'hybrid_tab' as never, requireSaveConfirm: true,
+      stepCount: 0, maxSteps: 4, scratchpad: '', recentHistory: [], lastStepFeedback: '', progressSummary: '',
+      status: 'running', pauseReason: '', updatedAt: '' },
+    {
+      shouldStopOrPause: () => 'none',
+      getSecret: (n) => (n === 'ade_password' ? SECRET : ''),
+      onCheckpointUpdate: (c) => logs.push(JSON.stringify(c)),
+      onActionLog: (e) => logs.push(e.label),
+    },
+    '',
+    {
+      sleep: async () => {},
+      fetchScreenshot: async () => 'data:image/jpeg;base64,AAAA',
+      getBridgeJson: async (path: string) =>
+        path === '/windows/controls'
+          ? { ok: true, controls: [{ id: 'u1', className: 'Edit', text: 'Password', x: 300, y: 400, w: 50, h: 10, enabled: true }] }
+          : { ok: true, windows: [], foreground: { title: 'Agenzia Entrate - Chrome', processName: 'chrome.exe', isBrowser: true } },
+      postBridgeAction: async (path: string, payload: Record<string, unknown>) => {
+        if (path === '/action/type') typed.push(String(payload.text));
+        return { ok: true };
+      },
+      renderGrid: async (d: string) => d,
+      renderMicroZoomGrid: async (d: string) => d,
+      computeDiff: async () => ({ changed: true, changePercent: 5 }),
+      requestAgentStep: async (payload: Record<string, unknown>) => {
+        sentToAi.push(JSON.stringify(payload));
+        return { ok: true, data: plans[Math.min(calls++, plans.length - 1)] as never };
+      },
+      requestMicroZoomLocate: async () => null,
+      saveCheckpoint: () => {},
+      pollIntervalMs: 10,
+    } as never
+  );
+  check('type_secret scrive la password vera nel campo', typed.includes(SECRET));
+  check('la password non va mai all AI', sentToAi.length > 0 && sentToAi.every((b) => !b.includes(SECRET)));
+  check('l AI sa solo quali credenziali esistono', sentToAi[0].includes('"secretsAvailable":["ade_password"]'));
+  check('la password non finisce in log e checkpoint', logs.every((l) => !l.includes(SECRET)));
+})();
 
 // ---------------------------------------------------------------------------------------
 section('5. Compilazione Python (py_compile) senza warning');
