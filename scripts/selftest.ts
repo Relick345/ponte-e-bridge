@@ -181,6 +181,58 @@ const skillSelectionRdp = selectActiveSkillPlugins({ goal: 'Inserisci i dati in 
 check('Skill e-Bridge/RDP attivata per un obiettivo su Remote Desktop', skillSelectionRdp.activeSkillIds.includes('skill_buffetti_ebridge_contabilita'));
 check('Il prompt composto non contiene mai un rifiuto pre-scritto', !skillSelectionRdp.promptBlock.toLowerCase().includes('non posso'));
 
+// Substring false positives: "attiva" used to match iva, "scadenza" matched the accounting
+// library and "la societa" matched cie -> huge irrelevant prompts that also pushed the
+// genuinely needed skill out of the match cap.
+const skillSelectionMic = selectActiveSkillPlugins({ goal: 'attiva il microfono e alza il volume' });
+check(
+  'Nessuna skill fiscale/AdE su una frase senza nulla di fiscale ("attiva")',
+  !skillSelectionMic.activeSkillIds.includes('skill_fiscale_fatturapa_italia') &&
+    !skillSelectionMic.activeSkillIds.includes('skill_agenzia_entrate_portale')
+);
+
+const skillSelectionWebScadenza = selectActiveSkillPlugins({
+  goal: 'apri una nuova scheda su Google Chrome e cerca la scadenza',
+});
+check(
+  'Una ricerca web con la parola "scadenza" non carica la libreria contabile e-Bridge',
+  !skillSelectionWebScadenza.activeSkillIds.includes('skill_buffetti_ebridge_contabilita') &&
+    skillSelectionWebScadenza.activeSkillIds.includes('skill_browser_and_google_suite')
+);
+
+// Voice dictation writes "e bridge" with a space and often "bufetti" with one f.
+const skillSelectionDictated = selectActiveSkillPlugins({ goal: 'apri e bridge e vai in anagrafica cliente' });
+check(
+  'Skill e-Bridge attivata anche sul dettato "e bridge" senza trattino',
+  skillSelectionDictated.activeSkillIds.includes('skill_buffetti_ebridge_contabilita')
+);
+
+// With a cap of 4, "fattur" alone (AdE + e-Bridge + FatturaPA) silently dropped the PEC library.
+const skillSelectionPec = selectActiveSkillPlugins({
+  goal: 'scarica le fatture dalla PEC e mettile in prima nota su excel',
+});
+check(
+  'La skill PEC sopravvive al cap insieme ad AdE/e-Bridge/Fiscale',
+  skillSelectionPec.activeSkillIds.includes('skill_email_PEC_and_comms')
+);
+
+// The timeout fallback must be able to resend a much smaller prompt.
+const skillSelectionCompact = selectActiveSkillPlugins({
+  goal: 'scarica le fatture dalla PEC e mettile in prima nota su excel',
+  maxDynamicSkills: 0,
+});
+check(
+  'maxDynamicSkills:0 produce un prompt di ripiego molto più corto',
+  skillSelectionCompact.promptBlock.length < skillSelectionPec.promptBlock.length * 0.6 &&
+    skillSelectionCompact.activeSkillIds.includes('skill_foreground_first_protocol')
+);
+
+check(
+  'Il protocollo "primo piano prima di tutto" è sempre attivo',
+  skillSelectionExcel.activeSkillIds.includes('skill_foreground_first_protocol') &&
+    skillSelectionMic.activeSkillIds.includes('skill_foreground_first_protocol')
+);
+
 // ---------------------------------------------------------------------------------------
 section('5. Compilazione Python (py_compile) senza warning');
 // ---------------------------------------------------------------------------------------

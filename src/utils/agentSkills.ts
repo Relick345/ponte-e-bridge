@@ -40,6 +40,9 @@ export interface SkillSelectionContext {
   stuckCount?: number;
   episodicMemory?: string[];
   lastReadBack?: string;
+  /** Cap on keyword-matched skills. 0 keeps only the always-on core — used to retry with a
+   *  much smaller prompt after the planner timed out on the full one. Default 5. */
+  maxDynamicSkills?: number;
 }
 
 export interface AgentSkillPlugin {
@@ -57,12 +60,11 @@ const SKILL_FOREGROUND_FIRST_PROTOCOL: AgentSkillPlugin = {
   priority: 101,
   alwaysOn: true,
   match: () => true,
-  prompt: `[SKILL: PROTOCOLLO UNIVERSALE — STESSO SCHEMA PER QUALUNQUE COMPITO]
-Qualunque cosa ti venga chiesta, segui SEMPRE questo ordine fisso, poi riempilo con la libreria specifica dell'app (sotto) per il "come":
-1. PRIMO PIANO: l'app/finestra giusta per questo compito è già quella attiva e a fuoco nello screenshot? Se NO o se non sei sicuro (tante finestre/schede aperte, finestra sbagliata in primo piano), la TUA PRIMA AZIONE è manage_window(focus, target:"<nome app>") — MAI cliccare/scrivere/scorrere alla cieca sperando che il focus sia già giusto. Se è GIÀ in primo piano, salta questo passo.
-2. AZIONE SPECIFICA: ora fai l'azione per quel compito, usando la libreria [SKILL: ...] dell'app giusta qui sotto (es. browser, e-Bridge, AdE, Excel, Esplora File...).
-3. VERIFICA: controlla che sia successo davvero (screenshot dopo l'azione, o read_selection) prima di considerarlo fatto e passare oltre.
-Questo schema vale per OGNI step, non solo il primo del compito: ogni volta che cambi app/finestra/scheda a metà compito, rifai il passo 1 prima di agire su quella nuova app. Le librerie sotto ti dicono il dettaglio del "come", non cambiano mai quest'ordine.`,
+  prompt: `[SKILL: PROTOCOLLO UNIVERSALE — ORDINE FISSO PER QUALUNQUE COMPITO]
+1. PRIMO PIANO: se l'app giusta non è già davanti e a fuoco nello screenshot, la PRIMA azione è manage_window(focus,target:"<app>") e quella CHIUDE lo step (la finestra deve ancora venire avanti: non cliccare/scrivere nello stesso step). Se è già davanti, salta e agisci subito.
+2. AZIONE: usa la libreria [SKILL: ...] dell'app qui sotto per il "come".
+3. VERIFICA: guarda lo screenshot dopo l'azione (o read_selection) prima di dire fatto.
+Vale a OGNI cambio di app/finestra/scheda, non solo al primo step.`,
 };
 
 const SKILL_COGNITIVE_ARCHITECT: AgentSkillPlugin = {
@@ -76,8 +78,7 @@ const SKILL_COGNITIVE_ARCHITECT: AgentSkillPlugin = {
 - ANATOMIA RELATIVA & VELOCITÀ MASSIMA:
   1) Usa PRIMA scorciatoie da tastiera native e key_sequence (istantanee, funzionano a qualunque dimensione finestra!).
   2) Usa MEMORIA VISIVA APPRESA (già riadattata alla finestra attiva!) e CONTROLLI WIN32/UIA quando disponibili.
-  3) Concatena azioni sicure in 1 solo step SOLO se restano sulla STESSA schermata (es. click campo+scrivi+tab_fill, o key_sequence di tasti che non cambiano pagina). REGOLA DEL SALTO: appena un'azione apre una pagina/scheda/finestra/risultato NUOVO (nuova scheda, invio ricerca, click su un video/link, cambio app), quello è l'ULTIMA azione dello step: fermati lì. Non mettere altre azioni dopo un salto che non hai ancora visto — il prossimo step guarda lo screenshot fresco prima di continuare.
-  4) RICHIESTE MULTI-APP / MULTI-TAPPA (es. "apri Chrome, cerca YouTube, premi il primo link, su YouTube cerca ricetta carbonara"): un salto = uno step, MAI raggruppati in blocco unico. Scaletta tipo: Step1 verifica se l'app/sito è già aperto -> Step2 portalo in primo piano (manage_window focus) -> Step3 UNA azione (es. nuova scheda o apri sito) -> Step4 cerca/scrivi query -> Step5 (nuovo screenshot) clicca il risultato -> Step6 (nuovo screenshot) prossima azione. Regole di massima, non fisse: se vedi che due azioni sono sicure sulla stessa schermata puoi unirle, ma MAI un'azione dopo un salto non ancora visto.
+  3) REGOLA DEL SALTO (una sola regola, vale sempre): concatena in 1 step solo azioni che NON cambiano ciò che è sullo schermo (es. click campo + testo + Tab). L'ULTIMA azione di uno step è l'unica che può aprire o cambiare pagina/scheda/finestra/app (Invio su una ricerca, click su un link o un risultato, nuova scheda, manage_window focus). Dopo di essa STOP: il prossimo step riparte da uno screenshot nuovo. Così una richiesta lunga ("apri Chrome, cerca YouTube, apri il primo video, cerca un'altra cosa") diventa una catena di step corti e sicuri, non un blocco unico alla cieca.
 - PLAN->ACT->VERIFY: annota nello scratchpad [DIFF] Campo: "vecchio"->"nuovo". Segna [OK] solo dopo verifica visiva o read_selection.
 - SELF-HEAL: se Δ0% o bersaglio mancato, cambia SUBITO tecnica (zoom_click, tripleClick, manage_window focus, shortcut tastiera, useUnicode=true o wait_until_settled).`,
 };
@@ -133,7 +134,7 @@ const SKILL_UNIVERSAL_APP_CONVENTIONS: AgentSkillPlugin = {
   prompt: `[SKILL: CONVENZIONI UNIVERSALI WINDOWS]
 - Scorciatoie universali: Ctrl+S salva, Ctrl+Z annulla, Ctrl+Y ripeti, Ctrl+C/X/V copia/taglia/incolla, Ctrl+F trova, Ctrl+P stampa/PDF, Ctrl+N nuovo, Ctrl+O apri, Esc chiude popup/menu/fullscreen, Invio conferma, Tab / Shift+Tab campo successivo/precedente, Home/End inizio/fine riga, Alt+Tab cambia finestra, Win+D desktop. MAI Win+L!
 - Dialog Apri / Salva con nome: Alt+D barra percorso cartella, Alt+N campo "Nome file", Invio conferma; se appare "Sostituire il file esistente?" leggi bene il testo prima di confermare.
-- Banner cookie GDPR nei siti web: chiudi subito "Accetta" / "Rifiuta" / "Solo necessari" per liberare la schermata.`,
+- Banner cookie GDPR nei siti web: liberano la schermata, ma preferisci "Rifiuta" / "Solo necessari"; usa "Accetta" solo se è l'unico modo per proseguire (sono i portali di lavoro del commercialista, non accettare tracciamento se puoi evitarlo).`,
 };
 
 const SKILL_AGENZIA_ENTRATE_PORTALE: AgentSkillPlugin = {
@@ -141,11 +142,13 @@ const SKILL_AGENZIA_ENTRATE_PORTALE: AgentSkillPlugin = {
   name: 'Agenzia delle Entrate Pro (Fatture, Cassetto, F24, Bollo)',
   priority: 95,
   match: (h) =>
-    /(agenzia|entrate|ade|ivaservizi|fatture e corrispettivi|corrispettiv|cassetto fiscale|f24|quietanz|lipe|esterometr|bollo|fisconline|entratel|spid|cns|cie|sdi|fattur|partita iva|p\.iva|xml|p7m|ciclo|delega|consultazione|telematico)/i.test(
+    // \b on short tokens: bare "ade" matched scadenza/cade/accade, "cie" matched società/specie,
+    // so an ordinary "apri Chrome e cerca la scadenza" used to load the whole tax portal library.
+    /(agenzia|entrate|\bade\b|ivaservizi|corrispettiv|cassetto|f24|quietanz|lipe|esterometr|bollo|fisconline|entratel|\bspid\b|\bcns\b|\bcie\b|\bsdi\b|fattur|partita iva|p\.iva|xml|p7m|ciclo|delega|consultazione|telematico|dichiaraz|\b730\b|tasse|redditi|commercialista)/i.test(
       h
     ),
   prompt: `[SKILL: AGENZIA DELLE ENTRATE PRO — FATTURE E CORRISPETTIVI 2026, CASSETTO FISCALE, F24 & BOLLO]
-0. UN SALTO = UNO STEP (MAI ALLA CIECA): login/invio credenziali, invio ricerca/filtri, apertura dettaglio fattura, cambio pagina tabella, passaggio AdE <-> e-Bridge sono tutti "salti" — fermati lì, guarda lo screenshot fresco prima di continuare. Esempio ciclo completo: Step1 verifica/apri portale -> Step2 login (poi STOP, attendi caricamento) -> Step3 imposta filtri -> Step4 invio ricerca (poi STOP) -> Step5 (nuovo screenshot) apri dettaglio fattura -> Step6 scarica XML -> Step7 passa a e-Bridge (manage_window focus) -> Step8 incolla/verifica dati. Solo azioni sulla STESSA schermata (es. compilare 2 campi vicini) si possono unire in 1 step.
+0. SALTI DI QUESTO PORTALE (ognuno chiude lo step): invio credenziali, invio ricerca/filtri, apertura dettaglio fattura, cambio pagina tabella, passaggio AdE <-> e-Bridge. Compilare più filtri vicini sulla stessa schermata resta un unico step.
 1. ACCESSO AREA RISERVATA (Fisconline / Entratel / SPID / CIE / CNS):
    - Vai su https://ivaservizi.agenziaentrate.gov.it/portale/ (oppure https://telematici.agenziaentrate.gov.it per Cassetto Fiscale / F24 / Ricevute) con key_sequence Ctrl+L -> URL -> Enter.
    - Se compare login e nei DETTAGLI ci sono Codice Utente e Password Fisconline/Entratel: seleziona tab "Entratel / Fisconline", compila i due campi con zoom_click + useUnicode=true (MAI inventare credenziali!).
@@ -176,11 +179,14 @@ const SKILL_BUFFETTI_EBRIDGE_CONTABILITA: AgentSkillPlugin = {
   name: 'Buffetti e-Bridge Pro (Contabilità, Prima Nota & RDP)',
   priority: 94,
   match: (h) =>
-    /(e-bridge|ebridge|buffetti|dylog|remote desktop|desktop remoto|mstsc|rdp|contabil|gestionale|prima nota|castelletto|partita iva|natura iva|imponibil|aliquota|ritenut|bollo|scadenz|test reale|fattur|ciclo|contropartit|causale|mastrin)/i.test(
+    // "e bridge" / "bufetti": voice dictation rarely writes the hyphen or doubles the f.
+    // "scadenzari" and not "scadenz": a plain "cerca la scadenza" in a browser task used to
+    // pull this whole 4k-char accounting library into the prompt for nothing.
+    /(e[- ]?bridge|ebridge|buff?ett?i|dylog|remote desktop|desktop remoto|mstsc|\brdp\b|contabil|gestionale|prima nota|castelletto|partita iva|natura iva|imponibil|aliquota|ritenut|bollo|scadenzari|test reale|fattur|ciclo|contropartit|causale|mastrin|anagrafic|piano dei conti|libro giornale|bilancio|fornitor|client)/i.test(
       h
     ),
   prompt: `[SKILL: BUFFETTI e-BRIDGE PRO (DYLOG / LOCALE & RDP) — CONTABILITÀ & FATTURE]
-0. UN SALTO = UNO STEP (MAI ALLA CIECA): apertura/cambio maschera (es. da elenco a Prima Nota), F2 che apre una tabella di ricerca collegata, salvataggio/registrazione, cambio fattura nel lotto sono tutti "salti" — fermati lì, il prossimo step guarda lo screenshot fresco. Solo compilare più campi vicini nella STESSA griglia (es. Data->Causale->Conto con INVIO) si può fare in 1 step: lì il layout non cambia, quindi è sicuro concatenare.
+0. SALTI DI e-BRIDGE (ognuno chiude lo step): apertura/cambio maschera, F2 che apre una tabella collegata, Salva/Registra, passaggio alla fattura successiva del lotto. Compilare più campi vicini nella STESSA griglia (Data->Causale->Conto con INVIO) resta un unico step: lì il layout non cambia.
 1. AVVIO, DITTA, ESERCIZIO & AFFIANCAMENTO:
    - Porta in primo piano Buffetti e-Bridge / Desktop Remoto (mstsc.exe) o affiancalo a destra con manage_window(windowAction:"snap_right", target:"<e-Bridge/RDP>") con AdE a sinistra (snap_left).
    - Controlla SEMPRE nella barra alta di e-Bridge: Codice Ditta, Ragione Sociale e Anno/Esercizio contabile prima di modificare qualsiasi movimento!
@@ -212,7 +218,10 @@ const SKILL_FISCALE_FATTURAPA_ITALIA: AgentSkillPlugin = {
   name: 'Codici Fiscali FatturaPA (TD, Nature IVA, Bollo, Ritenute)',
   priority: 90,
   match: (h) =>
-    /(fattur|iva|aliquot|natura|imponibil|ritenut|bollo|cassa|reverse charge|split payment|forfettar|nota di credito|td0|td1|td2|n2\.|n3\.|n6\.|sdi|castelletto|prima nota|e-bridge|ebridge|agenzia)/i.test(
+    // \biva\b is essential: bare "iva" matched attiva/archiviare/privato/scrivania, so this
+    // 4k-char tax reference used to load on sentences that have nothing to do with tax —
+    // and then crowded a genuinely needed skill out of the match cap.
+    /(fattur|\biva\b|aliquot|natura|imponibil|ritenut|bollo|\bcassa\b|reverse charge|split payment|forfettar|nota di credito|td0|td1|td2|n2\.|n3\.|n6\.|\bsdi\b|castelletto)/i.test(
       h
     ),
   prompt: `[SKILL: PRONTUARIO FISCALE FATTURAPA ITALIA — VERIFICA ZERO ERRORI]
@@ -235,7 +244,7 @@ const SKILL_BROWSER_AND_GOOGLE_SUITE: AgentSkillPlugin = {
   priority: 87,
   match: (h, ctx) =>
     Boolean(ctx.foregroundWindow?.isBrowser) ||
-    /(chrome|edge|brave|firefox|browser|youtube|google|gmail|mail|posta|drive|docs|documenti|sheets|fogli|calendar|calendario|maps|meet|translate|traduci|keep|sito|url|indirizzo|nuova scheda|scheda|tab|ricerca web|video|fullscreen|schermo intero|download)/i.test(
+    /(chrome|edge|brave|firefox|browser|youtube|google|gmail|mail|posta|drive|docs|documenti|sheets|fogli|calendar|calendario|maps|meet|translate|traduci|keep|sito|\burl\b|indirizzo|nuova scheda|scheda|\btab\b|ricerca web|video|fullscreen|schermo intero|download|internet|\bweb\b|naviga|cerca su)/i.test(
       h
     ),
   prompt: `[SKILL: CHROME / EDGE / FIREFOX, YOUTUBE & SUITE GOOGLE COMPLETA]
@@ -259,7 +268,7 @@ const SKILL_BROWSER_AND_GOOGLE_SUITE: AgentSkillPlugin = {
 - SUITE GOOGLE:
   * Google Search: / focus ricerca; Ctrl+L nuova ricerca.
   * Gmail: / cerca, C scrivi, J/K conversazione succ/prec, Enter/O apri, E archivia, R rispondi, A rispondi a tutti, F inoltra, Ctrl+Enter invia.
-  * Google Drive: / cerca, Enter apri, N rinomina, Shift+F nuova cartella, Delete cestino, V anteprima.
+  * Google Drive: / cerca, Enter apri, N rinomina, Shift+F nuova cartella, V anteprima (Delete sposta nel cestino: solo se l'utente lo chiede per quel file).
   * Google Docs: Ctrl+F trova, Ctrl+H sostituisci, Ctrl+B/I/U stile, Ctrl+K link, Ctrl+Alt+M commento.
   * Google Sheets: MAI Ctrl+G/Ctrl+A globale; usa zoom_set_cell / excel_set_cell e anteponi "'" per zeri iniziali P.IVA.
   * Google Calendar: T oggi, D/W/M vista giorno/settimana/mese, C nuovo evento, / cerca.
@@ -281,7 +290,8 @@ const SKILL_WINDOWS_SYSTEM_AND_APPS: AgentSkillPlugin = {
   * Scorciatoie Windows: Win+D desktop, Win+E Esplora File, Win+I Impostazioni, Win+V cronologia appunti, Win+Shift+S strumento di cattura, Win+R esegui, Win+Left/Right/Up/Down affianca/massimizza/riduci, Win+Ctrl+Left/Right cambia desktop virtuale, Alt+Tab cambia finestra, Ctrl+Shift+Esc Gestione attività. MAI Win+L!
 - ESPLORA FILE (explorer.exe — Windows 11 supporta le schede!):
   * Alt+D o Ctrl+L seleziona la barra percorso (incolla/digita percorso + Invio!); Ctrl+T nuova scheda cartella, Ctrl+W chiudi scheda cartella, Ctrl+Tab cambia scheda cartella!
-  * Ctrl+F o Ctrl+E focus su Cerca (MAI Ctrl+A sulla lista file!); F2 rinomina, Ctrl+Shift+N nuova cartella, Ctrl+Shift+C copia percorso completo file selezionato, Alt+Up cartella superiore, Alt+Left/Right indietro/avanti, Alt+Enter proprietà, Delete cestino, Ctrl+C/X/V copia/sposta, Enter apri.
+  * Ctrl+F o Ctrl+E focus su Cerca (MAI Ctrl+A sulla lista file!); F2 rinomina, Ctrl+Shift+N nuova cartella, Ctrl+Shift+C copia percorso completo file selezionato, Alt+Up cartella superiore, Alt+Left/Right indietro/avanti, Alt+Enter proprietà, Ctrl+C/X/V copia/sposta, Enter apri.
+  * CANCELLAZIONI: premi Delete (cestino) SOLO se l'utente l'ha chiesto esplicitamente per quel file. Mai eliminare file "per fare pulizia" di tua iniziativa, e mai Shift+Delete (salta il cestino, irreversibile).
   * File .zip: click destro -> "Estrai tutto..." oppure doppio click per esplorarlo.
   * Per leggere dati da file (.xml, .p7m, .xlsx, .csv, .txt), usa list_local_files + read_local_file (0% errori OCR!).
 - GESTIONE ATTIVITÀ / IMPOSTAZIONI / BLOCCO NOTE / TERMINALE:
@@ -371,7 +381,7 @@ const SKILL_SPREADSHEET_MASTER: AgentSkillPlugin = {
   priority: 97,
   match: (h, ctx) =>
     Boolean(ctx.foregroundWindow?.isExcel || ctx.foregroundWindow?.isDesktopExcel) ||
-    /(excel|foglio|cella|celle|tabella|calc|sheets|book |colonna|riga|csv|xlsx)/i.test(h),
+    /(excel|foglio|cella|celle|tabella|\bcalc\b|sheets|\bbook\b|colonna|riga|csv|xlsx|somma|totale)/i.test(h),
   prompt: `[SKILL: EXCEL DESKTOP COM & EXCEL ONLINE / SHEETS]
 - Se Excel Desktop è aperto (excel.exe): usa SUBITO excel_com_read (legge TUTTE le celle in 1 step!) e excel_com_write(updates:[{cell:"B4",value:"..."}]) -> 100% precisione zero errori pixel, preserva zeri P.IVA!
 - Se Excel Online / Google Sheets nel browser: usa zoom_set_cell / excel_set_cell (MAI cellRef/Ctrl+G/Ctrl+A nel browser). Zeri P.IVA: anteponi "'04829100963".`,
@@ -439,12 +449,16 @@ export function selectActiveSkillPlugins(ctx: SkillSelectionContext): {
   const alwaysOnSkills = ENTERPRISE_SKILL_REGISTRY.filter((s) => s.alwaysOn).sort(
     (a, b) => b.priority - a.priority
   );
-  // Cap dynamic context skills to the top 4 most relevant so prompt stays compact & ultra-fast!
+  // Cap dynamic context skills so the prompt stays compact & ultra-fast. 5, not 4: the word
+  // "fattur" alone fires AdE + e-Bridge + FatturaPA, which at 4 left a single slot and silently
+  // dropped the browser or PEC library on exactly the mixed portal tasks that need it.
+  const dynamicCap =
+    typeof ctx.maxDynamicSkills === 'number' && ctx.maxDynamicSkills >= 0 ? ctx.maxDynamicSkills : 5;
   const matchedDynamicSkills = ENTERPRISE_SKILL_REGISTRY.filter(
     (s) => !s.alwaysOn && s.match(haystack, ctx)
   )
     .sort((a, b) => b.priority - a.priority)
-    .slice(0, 4);
+    .slice(0, dynamicCap);
 
   const selected = [...alwaysOnSkills, ...matchedDynamicSkills].sort(
     (a, b) => b.priority - a.priority

@@ -1175,10 +1175,13 @@ ${body.lastFileContent ? `DATI FILE/EXCEL LETTI NATIVAMENTE:\n${String(body.last
 STORICO:\n${historyText}
 ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 600) : 'Avvio.'}`;
 
-      const runPlannerInteraction = async (level: 'minimal' | 'low' | 'medium') =>
+      const runPlannerInteraction = async (
+        level: 'minimal' | 'low' | 'medium',
+        instruction: string = systemInstruction
+      ) =>
         ai.interactions.create({
           model: 'gemini-helium',
-          system_instruction: systemInstruction,
+          system_instruction: instruction,
           input: [
             { type: 'image', mime_type: mime, data: img },
             { type: 'text', text: userPrompt },
@@ -1205,9 +1208,25 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
           `Primary /api/agent-step (${thinkingLevel}) failed or timed out, falling back immediately to minimal:`,
           firstErr instanceof Error ? firstErr.message : firstErr
         );
+        // Retry with the app-specific skill libraries stripped out: the core rules still describe
+        // every action, but the prompt drops by several thousand characters, so the model that
+        // just timed out on the full one has a real chance of answering inside the budget.
+        const compactSystemInstruction = systemInstruction.replace(
+          skillSelection.promptBlock,
+          selectActiveSkillPlugins({
+            goal,
+            details: body.details,
+            openWindows: body.openWindows,
+            foregroundWindow: body.foregroundWindow,
+            queueState: incomingQueue,
+            stuckCount,
+            episodicMemory,
+            maxDynamicSkills: 0,
+          }).promptBlock
+        );
         try {
           interaction = await withTimeout(
-            runPlannerInteraction('minimal'),
+            runPlannerInteraction('minimal', compactSystemInstruction),
             24000,
             'agent-step(minimal-fallback)'
           );
@@ -1218,7 +1237,7 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
             secondErr instanceof Error ? secondErr.message : secondErr
           );
           interaction = await withTimeout(
-            runClaudeAgentStep(systemInstruction, userPrompt, img, mime),
+            runClaudeAgentStep(compactSystemInstruction, userPrompt, img, mime),
             30000,
             'agent-step(claude-fallback)'
           );
