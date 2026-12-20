@@ -21,6 +21,7 @@ import type { ParsedInvoice, VatSummaryLine } from '../src/types/invoice.ts';
 import { buildAppDesktopPy, buildLauncherBootPy } from '../src/utils/desktopRuntimeSource.ts';
 import { selectActiveSkillPlugins } from '../src/utils/agentSkills.ts';
 import { isIrreversibleLabel, resolveControlTarget } from '../src/services/autonomousDesktopAgent.ts';
+import { findFieldByLabel, parseLooseNumber, valuesMatch } from '../src/utils/fieldMap.ts';
 
 let failures = 0;
 let passed = 0;
@@ -299,6 +300,30 @@ for (const label of ['Cerca ditta', 'Pagina successiva', 'Registro IVA', 'Consul
   check('targetId assente senza x,y -> errore, nessun click alla cieca', Boolean(miss.error));
   const off = resolveControlTarget({ type: 'click', label: 'x', targetId: 'c2' } as never, ctrls);
   check('targetId su controllo disattivato -> errore', Boolean(off.error));
+}
+
+// Field map (via veloce): lettura/scrittura campi da Windows senza screenshot.
+{
+  check('numero italiano 1.250,00', parseLooseNumber('1.250,00') === 1250);
+  check('numero inglese 1,250.50', parseLooseNumber('1,250.50') === 1250.5);
+  check('numero con euro', parseLooseNumber('€ 22,00') === 22);
+  check('migliaia senza decimali 12.500', parseLooseNumber('12.500') === 12500);
+  check('testo non è un numero', parseLooseNumber('TD01') === null);
+  check('valore formattato dal gestionale = digitato', valuesMatch('1250', '1.250,00'));
+  check('date in formati diversi', valuesMatch('1/2/26', '01/02/2026'));
+  check('P.IVA con zero iniziale non uguale senza zero', !valuesMatch('01234567890', '1234567890'));
+  check('importi diversi non combaciano', !valuesMatch('1250,00', '1205,00'));
+  const fields = [
+    { id: 'f1', label: 'Imponibile', value: '100,00', x: 1, y: 1, w: 1, h: 1, enabled: true },
+    { id: 'f2', label: 'Imposta', value: '22,00', x: 1, y: 2, w: 1, h: 1, enabled: true },
+    { id: 'f3', label: 'Data documento', value: '', x: 1, y: 3, w: 1, h: 1, enabled: true },
+    { id: 'f4', label: 'Data registrazione', value: '', x: 1, y: 4, w: 1, h: 1, enabled: true },
+  ];
+  check('etichetta esatta vince sul prefisso', findFieldByLabel(fields, 'imposta').field?.id === 'f2');
+  check('etichetta senza accenti/maiuscole', findFieldByLabel(fields, 'IMPONIBILE:').field?.id === 'f1');
+  const amb = findFieldByLabel(fields, 'Data');
+  check('etichetta ambigua -> errore con candidati, mai a caso', !amb.field && (amb.candidates?.length ?? 0) === 2);
+  check('etichetta assente -> errore', Boolean(findFieldByLabel(fields, 'Totale').error));
 }
 
 // ---------------------------------------------------------------------------------------

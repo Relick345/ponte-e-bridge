@@ -1459,6 +1459,12 @@ class DesktopBridgeApi:
                     t_buf = ctypes.create_unicode_buffer(t_len + 1)
                     user32.GetWindowTextW(child_hwnd, t_buf, t_len + 1)
                     text_val = t_buf.value.strip().replace("\\r", " ").replace("\\n", " ")[:120]
+                if self._is_editable_class(cls_name):
+                    # GetWindowText NON legge il valore dei campi di un'altra app (solo la caption):
+                    # senza questo l'AI vedeva vuoti tutti i campi di e-Bridge.
+                    live_val = self._read_hwnd_text(int(child_hwnd), 180)
+                    if live_val:
+                        text_val = live_val[:120]
 
                 cls_low = cls_name.lower()
                 is_interactive = any(
@@ -1559,7 +1565,7 @@ class DesktopBridgeApi:
             log_diag(f"UI Automation (comtypes) non disponibile, uso solo EnumChildWindows: {exc}")
         return self._uia_automation, self._uia_walker
 
-    def _uia_controls(self, fg_hwnd: int, mon_l: int, mon_t: int, screen_w: int, screen_h: int, max_controls: int, time_budget_s: float = 1.1) -> list:
+    def _uia_controls(self, fg_hwnd: int, mon_l: int, mon_t: int, screen_w: int, screen_h: int, max_controls: int, time_budget_s: float = 1.1, read_values: bool = False, visited_budget: int = 500) -> list:
         """Cammina l'albero UI Automation reale della finestra in primo piano: UNICO modo affidabile
         di vedere i controlli delle app moderne XAML/WinUI di Windows 11 (Gestione attivita, Impostazioni,
         Esplora file nuovo stile) che EnumChildWindows non vede affatto."""
@@ -1576,7 +1582,6 @@ class DesktopBridgeApi:
         controls: list = []
         seen_keys = set()
         deadline = time.monotonic() + max(0.3, time_budget_s)
-        visited_budget = 500
         stack = [(root, 0)]
 
         while stack and len(controls) < max_controls and visited_budget > 0:
@@ -1632,18 +1637,19 @@ class DesktopBridgeApi:
                     continue
                 seen_keys.add(dedupe)
 
-                controls.append(
-                    {
-                        "id": f"u{len(controls) + 1}",
-                        "className": type_name,
-                        "text": name_val,
-                        "x": cx,
-                        "y": cy,
-                        "w": nw,
-                        "h": nh,
-                        "enabled": bool(node.CurrentIsEnabled),
-                    }
-                )
+                item = {
+                    "id": f"u{len(controls) + 1}",
+                    "className": type_name,
+                    "text": name_val,
+                    "x": cx,
+                    "y": cy,
+                    "w": nw,
+                    "h": nh,
+                    "enabled": bool(node.CurrentIsEnabled),
+                }
+                if read_values and ctrl_type_id in self._UIA_TEXT_INPUT_TYPE_IDS:
+                    item["value"] = self._uia_value(node)
+                controls.append(item)
             except Exception:
                 continue
         return controls
@@ -1667,7 +1673,7 @@ class DesktopBridgeApi:
             controls = self._win32_child_controls(fg_hwnd, mon_l, mon_t, screen_w, screen_h, max_controls)
             source = "win32"
             if len(controls) < 3:
-                uia_controls = self._uia_controls(fg_hwnd, mon_l, mon_t, screen_w, screen_h, max_controls)
+                uia_controls = self._uia_controls(fg_hwnd, mon_l, mon_t, screen_w, screen_h, max_controls, read_values=True)
                 if len(uia_controls) > len(controls):
                     controls = uia_controls
                     source = "uia"
@@ -1683,6 +1689,195 @@ class DesktopBridgeApi:
             }
         except Exception as exc:
             return {"ok": False, "controls": [], "error": str(exc)}
+
+    _EDITABLE_CLASS_TOKENS = ("edit", "combo", "maskedit", "currencyedit", "numedit", "dbedit")
+
+    def _is_editable_class(self, cls_name: str) -> bool:
+        low = str(cls_name or "").lower()
+        return any(tok in low for tok in self._EDITABLE_CLASS_TOKENS)
+
+    def _read_hwnd_text(self, hwnd: int, limit: int = 400) -> str:
+        """Valore REALE di un campo Win32 di un'altra app via WM_GETTEXT, con timeout (mai bloccarsi su app appese)."""
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            WM_GETTEXT = 0x000D
+            WM_GETTEXTLENGTH = 0x000E
+            SMTO_ABORTIFHUNG = 0x0002
+            res = ctypes.c_size_t(0)
+            if not user32.SendMessageTimeoutW(wintypes.HWND(hwnd), WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG, 150, ctypes.byref(res)):
+                return ""
+            n = min(int(res.value), int(limit))
+            if n <= 0:
+                return ""
+            buf = ctypes.create_unicode_buffer(n + 1)
+            if not user32.SendMessageTimeoutW(wintypes.HWND(hwnd), WM_GETTEXT, n + 1, buf, SMTO_ABORTIFHUNG, 150, ctypes.byref(res)):
+                return ""
+            return " ".join(buf.value.split())
+        except Exception:
+            return ""
+
+    def _uia_value(self, node) -> str:
+        """Valore di un campo UI Automation (ValuePattern): input web di Chrome/Edge, WPF, WinUI."""
+        try:
+            uia_mod = getattr(self, "_uia_module", None)
+            if uia_mod is None or node is None:
+                return ""
+            pat = node.GetCurrentPattern(10002)  # UIA_ValuePatternId
+            if not pat:
+                return ""
+            vp = pat.QueryInterface(uia_mod.IUIAutomationValuePattern)
+            return " ".join(str(vp.CurrentValue or "").split())[:240]
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _nearest_label(field: dict, texts: list) -> str:
+        """Etichetta di un campo = testo statico piu' vicino sulla stessa riga a sinistra, oppure subito sopra."""
+        best = None
+        best_score = 10 ** 9
+        f_left = field["x"] - field["w"] / 2.0
+        f_h = max(int(field.get("h") or 0), 8)
+        for t in texts:
+            txt = str(t.get("text") or "").strip()
+            if not txt or len(txt) > 60:
+                continue
+            t_right = t["x"] + t.get("w", 0) / 2.0
+            dy = field["y"] - t["y"]
+            if abs(dy) <= max(f_h, int(t.get("h") or 0), 10) and t_right <= f_left + 6:
+                score = f_left - t_right
+            elif 0 < dy <= 3 * f_h + 12 and abs(t["x"] - field["x"]) <= max(field["w"], 80):
+                score = 3 * dy + 10  # a label right above beats a far one on the same row
+            else:
+                continue
+            if score < best_score:
+                best_score = score
+                best = txt
+        return (best or "").rstrip(":").strip()
+
+    def get_window_fields(self, title_query: str = "", max_items: int = 180) -> dict:
+        """Mappa campi (etichetta -> valore) di una finestra, letta da Win32/UI Automation SENZA screenshot e
+        SENZA AI: via veloce (~100-400ms) ed esatta per leggere e-Bridge, moduli e pagine AdE nel browser.
+        title_query vuoto = finestra in primo piano; altrimenti la prima finestra il cui titolo (o processo)
+        la contiene, anche se sta dietro (purche' non ridotta a icona)."""
+        empty = {"fields": [], "texts": [], "buttons": []}
+        try:
+            fg = self._get_foreground_info()
+            hwnd = int(fg.get("hwnd") or 0)
+            title = str(fg.get("title") or "")
+            proc = str(fg.get("processName") or "")
+            q = str(title_query or "").strip().lower()
+            if q:
+                match = None
+                for w in self.list_user_windows():
+                    if w.get("isSelf"):
+                        continue
+                    if q in str(w.get("title") or "").lower() or q in str(w.get("processName") or "").lower():
+                        match = w
+                        break
+                if match is None:
+                    return dict(empty, ok=False, error=f"Nessuna finestra aperta contiene '{title_query}'.")
+                if match.get("minimized"):
+                    return dict(empty, ok=False, error="La finestra e' ridotta a icona: portala in primo piano prima di leggerla.")
+                hwnd = int(match.get("hwnd") or 0)
+                title = str(match.get("title") or "")
+                proc = str(match.get("processName") or "")
+            elif fg.get("isSelf"):
+                return dict(empty, ok=False, error="In primo piano c'e' Ponte e-Bridge: indica quale finestra leggere.")
+            if not hwnd:
+                return dict(empty, ok=False, error="Nessuna finestra da leggere.")
+            t_low = title.lower()
+            if proc == "mstsc.exe" or "desktop remoto" in t_low or "remote desktop" in t_low:
+                return dict(
+                    empty,
+                    ok=True,
+                    remote=True,
+                    title=title,
+                    note="Finestra Remote Desktop: i campi remoti arrivano solo come immagine, serve la visione.",
+                )
+
+            mon_l, mon_t, sw, sh = self._get_primary_monitor_rect()
+            raw = self._win32_child_controls(hwnd, mon_l, mon_t, sw, sh, max_items)
+            source = "win32"
+            if len(raw) < 6:
+                uia = self._uia_controls(hwnd, mon_l, mon_t, sw, sh, max_items, time_budget_s=2.2, read_values=True, visited_budget=2500)
+                if len(uia) > len(raw):
+                    raw = uia
+                    source = "uia"
+
+            inputs, texts, buttons = [], [], []
+            for c in raw:
+                cls = str(c.get("className") or "")
+                low = cls.lower()
+                if self._is_editable_class(cls):
+                    inputs.append(c)
+                elif low in ("static", "text", "tlabel", "label") or "static" in low or "label" in low:
+                    texts.append(c)
+                elif c.get("text"):
+                    buttons.append(c)
+
+            fields = []
+            for c in inputs:
+                if source == "uia":
+                    label = str(c.get("text") or "").strip() or self._nearest_label(c, texts)
+                    value = str(c.get("value") or "")
+                else:
+                    label = self._nearest_label(c, texts)
+                    value = str(c.get("text") or "")
+                fields.append(
+                    {
+                        "id": f"f{len(fields) + 1}",
+                        "label": label,
+                        "value": value,
+                        "type": c.get("className"),
+                        "x": c["x"],
+                        "y": c["y"],
+                        "w": c["w"],
+                        "h": c["h"],
+                        "enabled": bool(c.get("enabled", True)),
+                    }
+                )
+            texts.sort(key=lambda t: (int(t["y"]) // 8, int(t["x"])))
+            return {
+                "ok": True,
+                "remote": False,
+                "title": title,
+                "processName": proc,
+                "source": source,
+                "fields": fields,
+                "texts": [{"text": t.get("text"), "x": t["x"], "y": t["y"]} for t in texts[:140]],
+                "buttons": [
+                    {"text": b.get("text"), "type": b.get("className"), "x": b["x"], "y": b["y"], "enabled": bool(b.get("enabled", True))}
+                    for b in buttons[:60]
+                ],
+            }
+        except Exception as exc:
+            return dict(empty, ok=False, error=str(exc))
+
+    def read_value_at(self, x_norm: float, y_norm: float) -> dict:
+        """Rilegge il valore del campo sotto il punto (0..1000): verifica ESATTA di una scrittura, senza screenshot."""
+        try:
+            from ctypes import wintypes
+
+            px, py = self._norm_to_px(x_norm, y_norm)
+            user32 = ctypes.windll.user32
+            hwnd = int(user32.WindowFromPoint(wintypes.POINT(int(px), int(py))) or 0)
+            if hwnd:
+                cls_buf = ctypes.create_unicode_buffer(128)
+                user32.GetClassNameW(hwnd, cls_buf, 128)
+                if self._is_editable_class(cls_buf.value):
+                    return {"ok": True, "value": self._read_hwnd_text(hwnd, 400), "source": "win32"}
+            automation, _walker = self._ensure_uia()
+            uia_mod = getattr(self, "_uia_module", None)
+            if automation is not None and uia_mod is not None:
+                elem = automation.ElementFromPoint(uia_mod.tagPOINT(int(px), int(py)))
+                if elem is not None:
+                    val = self._uia_value(elem)
+                    return {"ok": True, "value": val, "source": "uia", "hasValue": bool(val)}
+            return {"ok": False, "error": "Nessun campo leggibile in quel punto."}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     def _get_speed_profile(self, speed_override: str = "") -> dict:
         sp = str(speed_override or self.cfg.get("rdp_speed", "normal") or "normal").strip().lower()
@@ -3466,6 +3661,12 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                 self._send_json(200 if res.get("ok") else 500, res)
                 return
 
+            if route == "/windows/fields":
+                qs = urllib.parse.parse_qs(parsed.query)
+                res = api.get_window_fields(str((qs.get("title") or [""])[0]))
+                self._send_json(200, res)
+                return
+
             if route == "/screenshot":
                 qs = urllib.parse.parse_qs(parsed.query)
                 hd = "hd=1" in (parsed.query or "")
@@ -3552,6 +3753,9 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                 self._send_json(200 if res.get("ok") else 400, res)
             elif route == "/windows/lower-self":
                 res = api.lower_self_behind()
+                self._send_json(200, res)
+            elif route == "/windows/read-value":
+                res = api.read_value_at(float(body.get("x") or 0), float(body.get("y") or 0))
                 self._send_json(200, res)
             elif route == "/windows/manage":
                 res = api.manage_windows(

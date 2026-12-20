@@ -14,6 +14,8 @@ export interface ForegroundControlBox {
   w: number;
   h: number;
   enabled: boolean;
+  /** Current text of an input field (UI Automation ValuePattern), when known. */
+  value?: string;
 }
 
 export interface AgentQueueItem {
@@ -199,6 +201,7 @@ const SKILL_BUFFETTI_EBRIDGE_CONTABILITA: AgentSkillPlugin = {
    - F1 guida in linea | Ctrl+F1 elenco scorciatoie della maschera | ESC chiude popup o annulla modifica riga.
    - Memorizza SEMPRE in learnedInsights le icone toolbar viste in e-Bridge (Nuovo, Modifica/Variazione, Salva/Registra, Anteprima XML, Fattura Successiva nel lotto, Elimina, Cerca, Esci)!
 3. CONFRONTO CAMPO PER CAMPO & GESTIONE ERRORI BLOCCANTI e-BRIDGE:
+   - VIA VELOCE se e-Bridge è LOCALE (non RDP): read_window_fields(target:"e-Bridge") e read_window_fields(target:"<browser AdE>") danno valori ESATTI in 0,3 s; poi correggi con click_and_type(targetId) — il valore scritto viene riletto da Windows. In RDP resta lo screenshot.
    - Prima di correggere annota nello scratchpad [DIFF] per:
      * Testata: Ragione Sociale (correggi accenti UTF-8 es. "SocietÃ"->"Società"), P.IVA (11 cifre inclusi zeri iniziali!), CF, Tipo Doc (TD01/TD04/TD24...), Numero doc, Data doc (GG/MM/AAAA), Data ricezione SdI/registrazione, Causale.
      * Castelletto IVA: Codice IVA e Aliquota (22/10/5/4/0%), Natura IVA su 0% (N1..N7, Reverse Charge N6.x), Imponibile, Imposta, Indetraibilità, Split Payment (Esigibilità S), Bollo 2,00€, Ritenuta d'acconto, Cassa previdenziale.

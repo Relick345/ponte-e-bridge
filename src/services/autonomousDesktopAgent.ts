@@ -1,5 +1,6 @@
 import { ControlMode, RdpSpeed } from '../types/invoice';
 import { AgentQueueItem, ForegroundControlBox, ForegroundWindowRect } from '../utils/agentSkills';
+import { formatFieldMapForModel, valuesMatch, type WindowFieldMap } from '../utils/fieldMap';
 import { CropBoundsNorm, mapCropLocalToGlobal } from '../utils/microZoomMath';
 import { resolveApiUrl } from './apiConfig';
 import { AiLearnedInsightInput, LearnedPromptHint, uiLearningMemory } from './uiLearningMemory';
@@ -75,6 +76,7 @@ const READ_ONLY_ACTION_TYPES = new Set([
   'read_selection',
   'list_local_files',
   'read_local_file',
+  'read_window_fields',
   'excel_com_read',
   'wait',
   'wait_until_settled',
@@ -118,6 +120,7 @@ export interface AgentActionItem {
   type:
     | 'list_local_files'
     | 'read_local_file'
+    | 'read_window_fields'
     | 'excel_com_read'
     | 'excel_com_write'
     | 'tab_fill'
@@ -418,7 +421,7 @@ function createDefaultDeps(): AutonomousEngineDeps {
     requestAgentStep: defaultRequestAgentStep,
     requestMicroZoomLocate: defaultRequestMicroZoomLocate,
     saveCheckpoint: saveAutonomousCheckpoint,
-    pollIntervalMs: 420,
+    pollIntervalMs: 220,
   };
 }
 
@@ -469,7 +472,7 @@ export async function waitUntilScreenSettled(
 ): Promise<{ settled: boolean; sawChange: boolean; waitedMs: number; interrupted: boolean; lastFrame: string | null }> {
   const maxWaitMs = Math.max(1200, Math.min(25000, Number(options.maxWaitMs || 12000)));
   const expectChange = options.expectChange !== false;
-  const pollMs = Math.max(10, deps.pollIntervalMs || 420);
+  const pollMs = Math.max(10, deps.pollIntervalMs || 220);
 
   let elapsed = 0;
   let sawChange = !expectChange;
@@ -665,6 +668,23 @@ async function executeSingleAgentAction(
       };
     }
     return { ok: false, detail: `Impossibile leggere "${filePath}": ${res.error || ''}` };
+  }
+
+  if (action.type === 'read_window_fields') {
+    const title = String(action.target || '').trim();
+    const res = await deps.getBridgeJson(`/windows/fields${title ? `?title=${encodeURIComponent(title)}` : ''}`, 4000);
+    if (!Array.isArray(res.fields)) {
+      return { ok: false, detail: `Campi non leggibili: ${res.error || 'aggiorna App Windows'}` };
+    }
+    const map = res as unknown as WindowFieldMap;
+    if (map.remote) {
+      return { ok: false, detail: 'Finestra Remote Desktop: i campi sono solo immagine, leggi dallo screenshot.' };
+    }
+    return {
+      ok: true,
+      detail: `Letti ${map.fields.length} campi da "${String(map.title || '').slice(0, 40)}"`,
+      fileContentText: `CAMPI ESATTI DA WINDOWS (non OCR):\n${formatFieldMapForModel(map).slice(0, 3800)}`,
+    };
   }
 
   if (action.type === 'excel_com_read') {
@@ -1010,6 +1030,19 @@ async function executeSingleAgentAction(
       useUnicode: Boolean(action.useUnicode),
       excelSafe: true,
     });
+    // Field hit through a Windows control id: re-read its real value, exact check with no screenshot.
+    if (tRes.ok && action.targetId && !action.pressEnter) {
+      await deps.sleep(60);
+      const rv = await deps.postBridgeAction('/windows/read-value', { x, y });
+      const readable = rv.ok && typeof rv.value === 'string' && !(rv.source === 'uia' && rv.hasValue === false);
+      if (readable && !valuesMatch(String(action.text ?? ''), String(rv.value))) {
+        return {
+          ok: false,
+          detail: `Campo ${action.targetId} contiene "${String(rv.value).slice(0, 40)}" invece di "${String(action.text ?? '').slice(0, 40)}"`,
+          resolvedCoords: { x, y },
+        };
+      }
+    }
     return {
       ok: tRes.ok,
       detail: tRes.ok
@@ -1632,6 +1665,7 @@ export async function runAutonomousDesktopLoop(
         act.type !== 'read_selection' &&
         act.type !== 'list_local_files' &&
         act.type !== 'read_local_file' &&
+        act.type !== 'read_window_fields' &&
         act.type !== 'excel_com_read' &&
         act.type !== 'hover'
       ) {

@@ -1,4 +1,11 @@
 import { isRunningInsideStandaloneExe, resolveApiUrl } from './apiConfig';
+import {
+  findFieldByLabel,
+  formatFieldMapForModel,
+  valuesMatch,
+  type WindowField,
+  type WindowFieldMap,
+} from '../utils/fieldMap';
 
 export const DESKTOP_BRIDGE_URL = 'http://127.0.0.1:47821';
 
@@ -554,6 +561,33 @@ function buildVerificationNote(changed: boolean, changePercent: number, actionSu
   return `ATTENZIONE: lo schermo non è cambiato (${changePercent}%) dopo "${actionSummary}". Cambia strategia (es. usa list_open_windows o close_or_manage_window o una scorciatoia diversa) oppure spiega in 1 frase perché non è riuscito.`;
 }
 
+/** Field map of a window (foreground if title is empty), read from Win32/UIA text: no screenshot, no AI. */
+export async function getWindowFields(title = ''): Promise<WindowFieldMap> {
+  const q = title.trim() ? `?title=${encodeURIComponent(title.trim())}` : '';
+  const res = await getBridgeJson(`/windows/fields${q}`, 4000);
+  if (!Array.isArray(res.fields)) {
+    return {
+      ok: false,
+      error: res.error || 'Lettura campi non disponibile: aggiorna l app Windows.',
+      fields: [],
+      texts: [],
+      buttons: [],
+    };
+  }
+  return res as unknown as WindowFieldMap;
+}
+
+/** Re-reads the field under a point (0..1000). value is null when nothing readable is there (RDP, image). */
+export async function readValueAt(x: number, y: number): Promise<{ value: string | null; source?: string }> {
+  const res = await postBridgeAction('/windows/read-value', { x, y }, 1500);
+  if (!res.ok || typeof res.value !== 'string') return { value: null };
+  if (res.source === 'uia' && res.hasValue === false) return { value: null };
+  return { value: res.value, source: String(res.source || '') };
+}
+
+// Last field map per window query, so the model can address a field by the id it just read.
+const lastFieldMaps = new Map<string, WindowFieldMap>();
+
 export async function executeDesktopToolCall(
   call: LiveToolCallPayload,
   callbacks?: DesktopToolCallbacks
@@ -611,6 +645,120 @@ export async function executeDesktopToolCall(
         response: { success: false, error: err instanceof Error ? err.message : 'Errore lettura HD.' },
       };
     }
+  }
+
+  // FAST PATH (like UFO2 "API first, GUI fallback"): read a form as text, no screenshot, no AI.
+  if (name === 'read_window_fields') {
+    const windowTitle = String(args.windowTitle || '').trim();
+    const map = await getWindowFields(windowTitle);
+    if (!map.ok) {
+      return { ok: false, label: `Lettura campi fallita: ${map.error || ''}`, response: { success: false, error: map.error } };
+    }
+    if (map.remote) {
+      return {
+        ok: true,
+        label: 'Finestra Remote Desktop: serve la visione',
+        response: {
+          success: true,
+          remote: true,
+          note: 'Dentro Remote Desktop i campi sono solo immagine: usa read_screen_hd per leggere e run_autonomous_task per modificare.',
+        },
+      };
+    }
+    lastFieldMaps.set(windowTitle.toLowerCase(), map);
+    return {
+      ok: true,
+      label: `Letti ${map.fields.length} campi da "${(map.title || '').slice(0, 40)}"`,
+      response: {
+        success: true,
+        fieldMap: formatFieldMapForModel(map),
+        note: 'Valori ESATTI presi da Windows, non da OCR. Per correggere un campo usa set_field_value (label o fieldId), è istantaneo e verificato.',
+      },
+    };
+  }
+
+  if (name === 'set_field_value') {
+    const windowTitle = String(args.windowTitle || '').trim();
+    const value = String(args.value ?? '');
+    const fieldId = String(args.fieldId || '').trim().toLowerCase();
+    const wantedLabel = String(args.label || '').trim();
+    if (windowTitle) {
+      await postBridgeAction('/windows/manage', { action: 'focus', target: windowTitle }, 2500);
+      await sleep(speedMode === 'safe' ? 220 : 120);
+    }
+    // Always re-read: positions and values must be fresh, the old map only maps fieldId -> label.
+    const map = await getWindowFields(windowTitle);
+    if (!map.ok || map.remote) {
+      return {
+        ok: false,
+        label: 'Campo non scrivibile come testo',
+        response: {
+          success: false,
+          error: map.remote ? 'Finestra Remote Desktop: usa run_autonomous_task.' : map.error,
+        },
+      };
+    }
+    let field: WindowField | undefined;
+    let lookupError = '';
+    let candidates: string[] | undefined;
+    if (fieldId) {
+      const prev = lastFieldMaps.get(windowTitle.toLowerCase());
+      const old = prev?.fields.find((f) => f.id.toLowerCase() === fieldId);
+      // Same id AND same spot (±8) in the fresh read, so a reordered form never gets the wrong field.
+      field = map.fields.find(
+        (f) => f.id.toLowerCase() === fieldId && (!old || (Math.abs(f.x - old.x) <= 8 && Math.abs(f.y - old.y) <= 8))
+      );
+      if (!field) lookupError = `Il campo ${fieldId} non è più nella finestra: rileggi con read_window_fields.`;
+    } else {
+      const found = findFieldByLabel(map.fields, wantedLabel);
+      field = found.field;
+      lookupError = found.error || '';
+      candidates = found.candidates;
+    }
+    if (!field) {
+      return { ok: false, label: lookupError, response: { success: false, error: lookupError, candidates } };
+    }
+    if (!field.enabled) {
+      return { ok: false, label: `Campo "${field.label}" disattivato`, response: { success: false, error: 'Campo disattivato.' } };
+    }
+    callbacks?.onTargetLocated?.({ x: field.x, y: field.y, label: field.label || field.id, ok: true });
+    const clickRes = await postBridgeAction('/action/click', { x: field.x, y: field.y, speed: speedMode });
+    if (!clickRes.ok) {
+      return { ok: false, label: `Errore click: ${clickRes.error}`, response: { success: false, error: clickRes.error } };
+    }
+    await sleep(speedMode === 'safe' ? 120 : 50);
+    const typeRes = await postBridgeAction('/action/type', {
+      text: value,
+      replaceExisting: true,
+      pressTabAfter: Boolean(args.pressTabAfter),
+      pressEnter: false,
+      speed: speedMode,
+      excelSafe: true,
+    });
+    if (!typeRes.ok) {
+      return { ok: false, label: `Errore scrittura: ${typeRes.error}`, response: { success: false, error: typeRes.error } };
+    }
+    await sleep(60);
+    const after = await readValueAt(field.x, field.y);
+    const verified = after.value === null ? null : valuesMatch(value, after.value);
+    return {
+      ok: verified !== false,
+      label:
+        verified === false
+          ? `"${field.label}" contiene "${after.value}" invece di "${value}"`
+          : `"${field.label}" = "${value}"${verified ? ' ✓' : ''}`,
+      response: {
+        success: verified !== false,
+        field: field.label || field.id,
+        before: field.value,
+        after: after.value,
+        verified,
+        note:
+          verified === false
+            ? 'Il campo NON ha il valore voluto (forse formato diverso o campo protetto): dillo all utente o riprova.'
+            : 'Fatto. Rispondi in 3-6 parole e passa al campo successivo.',
+      },
+    };
   }
 
   // 0. INSTANT NATIVE WINDOWS INVENTORY (visible + minimized windows in ~10ms!)

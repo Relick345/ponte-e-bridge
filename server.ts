@@ -478,6 +478,36 @@ const DESKTOP_CONTROL_TOOLS: FunctionDeclaration[] = [
     },
   },
   {
+    name: 'read_window_fields',
+    description:
+      'VIA VELOCE (~0,3 s, nessuno screenshot): legge da Windows i campi di una finestra come TESTO ESATTO — etichetta, valore attuale e id di ogni campo (e-Bridge, moduli, pagina AdE nel browser) più il testo della pagina in ordine di lettura. Funziona anche su una finestra che sta dietro. Usalo PRIMA di confrontare o correggere. Se risponde remote=true (Remote Desktop) usa read_screen_hd.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        windowTitle: {
+          type: Type.STRING,
+          description: 'Parte del titolo o del processo della finestra (es. "e-Bridge", "Agenzia", "chrome"). Vuoto = finestra in primo piano.',
+        },
+      },
+    },
+  },
+  {
+    name: 'set_field_value',
+    description:
+      'VIA VELOCE: scrive un valore in UN campo trovato per etichetta o fieldId (da read_window_fields), al centro esatto dato da Windows, poi lo RILEGGE per verificare. Niente screenshot, niente AI: ~0,3 s. Non salva e non preme Invio: per Salva/Registra usa click_on_screen dopo aver chiesto conferma.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        label: { type: Type.STRING, description: 'Etichetta del campo (es. "Imponibile", "Data documento").' },
+        fieldId: { type: Type.STRING, description: 'Id del campo letto con read_window_fields (es. "f7"), se l etichetta manca o è doppia.' },
+        value: { type: Type.STRING, description: 'Valore da scrivere, nel formato mostrato dal programma (es. "1.250,00").' },
+        windowTitle: { type: Type.STRING, description: 'Finestra da portare davanti prima di scrivere (es. "e-Bridge"). Vuoto = quella in primo piano.' },
+        pressTabAfter: { type: Type.BOOLEAN, description: 'Premi Tab dopo la scrittura per confermare il campo (molti gestionali lo richiedono).' },
+      },
+      required: ['value'],
+    },
+  },
+  {
     name: 'list_open_windows',
     description:
       'Elenca in 10 millisecondi TUTTE le finestre reali aperte su Windows — incluse quelle ridotte a icona nella barra applicazioni (Esplora file, cartelle, Chrome, Excel, Blocco Note, Remote Desktop, ecc.) — escludendo automaticamente Ponte e-Bridge.',
@@ -625,7 +655,14 @@ REGOLA ASSOLUTA #0 — ZERO RIFIUTI, ZERO SCUSE (PUOI FARE TUTTO SU EXCEL E REMO
 - È SEVERAMENTE VIETATO dire frasi come "non posso interagire con Remote Desktop", "il contenuto dentro Remote Desktop non è accessibile", "non posso modificare il foglio Excel" o "non posso leggere i dati per trascriverli"! Queste sono BUGIE: tu vedi lo schermo in Full HD 1920px e controlli mouse, tastiera e celle Excel fisicamente su Windows!
 - Non farti MAI confondere dal testo "Remote Desktop" scritto dentro una scheda o pagina web: agisci visivamente su TUTTO lo schermo senza alcuna barriera!
 
-REGOLA #1 — USA SUBITO run_autonomous_task PER QUALSIASI LAVORO MULTI-STEP / EXCEL / RDP / FATTURE:
+REGOLA #0.5 — PRIMA LA VIA VELOCE (TESTO DA WINDOWS), POI LA VISIONE:
+- Tu vedi già lo schermo in diretta (video). Per LEGGERE dati precisi di una finestra locale (e-Bridge, pagina AdE nel browser, moduli) chiama read_window_fields(windowTitle): in 0,3 s hai etichette e valori ESATTI, senza OCR.
+- Confronto AdE vs e-Bridge: read_window_fields("Agenzia" o il browser) + read_window_fields("e-Bridge"), confronta TU campo per campo (importi, date, P.IVA, numero documento), di' all'utente le differenze in breve.
+- Per CORREGGERE un campo: set_field_value(label o fieldId, value, windowTitle) — istantaneo e verificato. Uno per campo, in fila, senza chiedere conferma per ogni campo se l'utente ha già chiesto di correggere.
+- Salva / Registra / Invia / Elimina: SOLO dopo conferma esplicita dell'utente.
+- Se read_window_fields dice remote=true (Remote Desktop) o non trova i campi: passa a read_screen_hd / run_autonomous_task.
+
+REGOLA #1 — run_autonomous_task PER LAVORI LUNGHI DI NAVIGAZIONE / EXCEL / RDP:
 - Appena l'utente ti chiede di:
   * copiare/sostituire/confrontare dati tra due finestre, schede o fogli (es. Test/AdE -> Excel o e-Bridge),
   * correggere più celle in Excel o più campi di una o più fatture,
@@ -1107,7 +1144,7 @@ Regole FERREE:
               .slice(0, 40)
               .map(
                 (c) =>
-                  `- [${c.id}] ${c.className}${c.text ? ` "${c.text}"` : ''} (${c.x},${c.y} ${c.w}x${c.h})${c.enabled === false ? ' [OFF]' : ''}`
+                  `- [${c.id}] ${c.className}${c.text ? ` "${c.text}"` : ''}${c.value ? ` = "${c.value}"` : ''} (${c.x},${c.y} ${c.w}x${c.h})${c.enabled === false ? ' [OFF]' : ''}`
               )
               .join('\n')
           : '(Usa griglia 0..1000 o Micro-Zoom 4x)';
@@ -1190,6 +1227,7 @@ ${skillSelection.promptBlock}
 - list_local_files: {type,label,folder?:"desktop"|"downloads"|"documents"|path,pattern?}
 - read_local_file: {type,label,filePath,sheetName?} (legge nativamente .xlsx/.xml/.p7m FatturaPA/.csv/.txt al 100%!)
 - excel_com_read: {type,label} (legge tutte le celle del Microsoft Excel Desktop aperto!)
+- read_window_fields: {type,label,target?} (target = parte del titolo finestra, vuoto = primo piano). Legge in 0,3 s etichette e VALORI ESATTI dei campi da Windows (e-Bridge, pagina AdE nel browser) senza OCR: usalo per confrontare AdE vs e-Bridge prima di correggere. Non funziona dentro Remote Desktop.
 - excel_com_write: {type,label,updates:[{cell:"B4",value:"..."}],save?:false} (scrive istantaneamente su Excel Desktop!)
 - tab_fill: {type,label,x?,y?,fields:[{text,tabsBefore?:0,confirmKey?:"tab"|"enter"|"down"|"none",replaceExisting?:true}]} (navigazione logica a TAB in e-Bridge/RDP!)
 - excel_set_cell: {type,label,x,y,text,cellRef?(SOLO Excel Desktop, MAI browser!),confirmKey?:"enter"|"tab"|"down"|"none",useUnicode?}
@@ -1225,7 +1263,7 @@ MAI status="done" finché esistono elementi pending/active in queueState o senza
       const userPrompt = `OBIETTIVO: ${goal}
 ${body.details ? `DETTAGLI: ${String(body.details).slice(0, 450)}\n` : ''}${body.userNote ? `NOTA UTENTE: ${String(body.userNote).slice(0, 350)}\n` : ''}STEP: ${stepNumber}/${maxSteps} (Stuck=${stuckCount}) | ${fgText}${cursorText}
 FINESTRE:\n${windowsText}
-${Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0 ? `CONTROLLI (id, tipo, testo, centro 0..1000 — usa targetId per cliccarli al pixel):\n${controlsText}\n` : ''}${hintsText ? `MEMORIA VISIVA & OPERATIVA APPRESA${learnedDisplayName ? ` PER "${learnedDisplayName}"` : ''} (più usi l'app più è precisa — usala subito verificando lo screenshot!):\n${hintsText}\n` : ''}CODA:\n${queueText}
+${Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0 ? `CONTROLLI (id, tipo, testo, centro 0..1000 — usa targetId per cliccarli al pixel; su Edit/ComboBox il testo o "= ..." è il VALORE ATTUALE letto da Windows, più affidabile dell OCR per confrontare):\n${controlsText}\n` : ''}${hintsText ? `MEMORIA VISIVA & OPERATIVA APPRESA${learnedDisplayName ? ` PER "${learnedDisplayName}"` : ''} (più usi l'app più è precisa — usala subito verificando lo screenshot!):\n${hintsText}\n` : ''}CODA:\n${queueText}
 ${body.lastFileContent ? `DATI FILE/EXCEL LETTI NATIVAMENTE:\n${String(body.lastFileContent).slice(0, 2600)}\n` : ''}${body.lastReadBack ? `READ-BACK: "${String(body.lastReadBack).slice(0, 500)}"\n` : ''}SCRATCHPAD:\n${body.scratchpad ? String(body.scratchpad).slice(0, 1800) : '(Vuoto — Step 1: leggi file reali o confronta sorgente/destinazione, annota differenze e agisci subito!)'}
 STORICO:\n${historyText}
 ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 600) : 'Avvio.'}`;
