@@ -16,9 +16,36 @@ import {
 
 const CHECKPOINT_STORAGE_KEY = 'ponte_autonomous_checkpoint_v1';
 
-/** Labels whose click must never be repeated automatically: firing them twice posts, pays or deletes twice. */
+/**
+ * Labels whose click must never be repeated automatically: firing them twice posts, pays,
+ * sends or deletes twice. Deliberately generous — a wrongly blocked retry costs one extra
+ * planner step, a wrongly repeated click costs a duplicated accounting entry. "ok" and "sì"
+ * are here because they are the buttons that confirm a destructive dialog.
+ */
 const IRREVERSIBLE_LABEL_PATTERN =
-  /(salva|registra|conferma|invia|trasmett|paga|elimina|cancella|rimuovi|svuota|approva|firma|protocoll)/i;
+  /(salva|registra|conferma|invia|\binvio\b|spedisci|trasmett|paga|elimina|cancella|cestin|rimuovi|svuota|azzera|storna|annulla|contabilizza|emetti|scarta|approva|firma|protocoll|procedi|\bavanti\b|\bok\b|\byes\b|\bsend\b|\bdelete\b|chiudi esercizio|stampa definitiva)/i;
+
+/** Bare confirm buttons: these are what a destructive dialog asks you to press. */
+const CONFIRM_ONLY_LABELS = new Set(['sì', 'si', 'yes', 'ok', 'conferma', 'accetta', 'procedi']);
+
+/** True when clicking this label a second time could post, pay, send or delete twice. */
+export function isIrreversibleLabel(label: string | undefined): boolean {
+  const normalized = (label || '').trim().toLowerCase();
+  if (!normalized) return false;
+  // JS \b is ASCII-only, so \bsì\b never matches the accented "Sì" — compare the whole label instead.
+  if (CONFIRM_ONLY_LABELS.has(normalized)) return true;
+  return IRREVERSIBLE_LABEL_PATTERN.test(normalized);
+}
+
+/** Actions that only read: if one of these fails the screen is untouched, so the batch may go on. */
+const READ_ONLY_ACTION_TYPES = new Set([
+  'read_selection',
+  'list_local_files',
+  'read_local_file',
+  'excel_com_read',
+  'wait',
+  'wait_until_settled',
+]);
 
 export type AutonomousTaskStatus =
   | 'idle'
@@ -1140,6 +1167,8 @@ export async function runAutonomousDesktopLoop(
 
   let pendingUserNote = userNote.trim();
   let stepsInThisBurst = 0;
+  /** Step number a hover last parked the cursor on a Salva-like button, to expire stale ones. */
+  let pendingSaveTargetStep = cp.pendingSaveTarget ? cp.stepCount : -1;
   let consecutiveFailures = 0;
   let consecutiveNoChange = Number(cp.stuckCount || 0);
 
@@ -1449,6 +1478,7 @@ export async function runAutonomousDesktopLoop(
         const hRes = await executeSingleAgentAction(hAct, cp.speedMode, hdImg, callbacks, deps);
         if (hRes.hoveredTarget) {
           cp.pendingSaveTarget = hRes.hoveredTarget;
+          pendingSaveTargetStep = cp.stepCount;
         }
         callbacks.onActionLog({
           ok: hRes.ok,
@@ -1519,9 +1549,12 @@ export async function runAutonomousDesktopLoop(
 
     commit({ progressSummary: plan.progressSummary || `Step ${cp.stepCount}: ${actions[0].label}` });
 
-    // Only a hover inside THIS step may leave a pending Salva target: a stale one from an
-    // earlier step would be clicked blind on whatever screen is showing by the time the user confirms.
-    cp.pendingSaveTarget = null;
+    // Expire a parked Salva target older than the previous step: clicking it when the user
+    // finally confirms would land blind on whatever screen is showing by then. The previous
+    // step is kept because the model often hovers one step before asking for confirmation.
+    if (cp.pendingSaveTarget && cp.stepCount - pendingSaveTargetStep > 1) {
+      cp.pendingSaveTarget = null;
+    }
 
     const stepDetails: string[] = [];
     let allOk = true;
@@ -1610,6 +1643,7 @@ export async function runAutonomousDesktopLoop(
       }
       if (res.hoveredTarget) {
         cp.pendingSaveTarget = res.hoveredTarget;
+        pendingSaveTargetStep = cp.stepCount;
       } else if (act.type === 'click' || act.type === 'zoom_click') {
         cp.pendingSaveTarget = null;
       }
@@ -1638,9 +1672,10 @@ export async function runAutonomousDesktopLoop(
         };
       }
 
-      if (!res.ok && i < actions.length - 1) {
-        // A failed action leaves the screen in an unknown state: the rest of the batch would
-        // run blind, typing into the wrong field or clicking Salva on the wrong record.
+      if (!res.ok && i < actions.length - 1 && !READ_ONLY_ACTION_TYPES.has(act.type)) {
+        // A failed action that was supposed to change something leaves the screen in an unknown
+        // state: the rest of the batch would run blind, typing into the wrong field or clicking
+        // Salva on the wrong record. A failed read changes nothing, so it does not stop the batch.
         const skipped = actions.length - i - 1;
         stepDetails.push(`BATCH INTERROTTO: salto le ${skipped} azioni successive dopo l'errore.`);
         callbacks.onActionLog({
@@ -1680,7 +1715,7 @@ export async function runAutonomousDesktopLoop(
       lastClickAction &&
       typeof lastClickAction.x === 'number' &&
       typeof lastClickAction.y === 'number' &&
-      !IRREVERSIBLE_LABEL_PATTERN.test(lastClickAction.label || '')
+      !isIrreversibleLabel(lastClickAction.label)
     ) {
       const zoomRetryAct: AgentActionItem = {
         ...lastClickAction,
@@ -1710,7 +1745,7 @@ export async function runAutonomousDesktopLoop(
       !diff.changed &&
       actions.length === 1 &&
       lastClickAction &&
-      IRREVERSIBLE_LABEL_PATTERN.test(lastClickAction.label || '')
+      isIrreversibleLabel(lastClickAction.label)
     ) {
       // Never fire Salva/Registra/Invia/Elimina twice on our own initiative: the visual change
       // of a successful save can sit under the diff threshold, so a retry here could double-post.

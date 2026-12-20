@@ -1211,18 +1211,21 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
         // Retry with the app-specific skill libraries stripped out: the core rules still describe
         // every action, but the prompt drops by several thousand characters, so the model that
         // just timed out on the full one has a real chance of answering inside the budget.
+        // Function replacer, not a string: a "$&" or "$'" appearing in a skill prompt would
+        // otherwise be expanded as a replacement pattern and corrupt the instruction.
+        const compactSkillBlock = selectActiveSkillPlugins({
+          goal,
+          details: body.details,
+          openWindows: body.openWindows,
+          foregroundWindow: body.foregroundWindow,
+          queueState: incomingQueue,
+          stuckCount,
+          episodicMemory,
+          maxDynamicSkills: 0,
+        }).promptBlock;
         const compactSystemInstruction = systemInstruction.replace(
           skillSelection.promptBlock,
-          selectActiveSkillPlugins({
-            goal,
-            details: body.details,
-            openWindows: body.openWindows,
-            foregroundWindow: body.foregroundWindow,
-            queueState: incomingQueue,
-            stuckCount,
-            episodicMemory,
-            maxDynamicSkills: 0,
-          }).promptBlock
+          () => compactSkillBlock
         );
         try {
           interaction = await withTimeout(

@@ -144,7 +144,7 @@ const SKILL_AGENZIA_ENTRATE_PORTALE: AgentSkillPlugin = {
   match: (h) =>
     // \b on short tokens: bare "ade" matched scadenza/cade/accade, "cie" matched società/specie,
     // so an ordinary "apri Chrome e cerca la scadenza" used to load the whole tax portal library.
-    /(agenzia|entrate|\bade\b|ivaservizi|corrispettiv|cassetto|f24|quietanz|lipe|esterometr|bollo|fisconline|entratel|\bspid\b|\bcns\b|\bcie\b|\bsdi\b|fattur|partita iva|p\.iva|xml|p7m|ciclo|delega|consultazione|telematico|dichiaraz|\b730\b|tasse|redditi|commercialista)/i.test(
+    /(agenzia|entrate|\bade\b|ivaservizi|corrispettiv|cassetto|f24|quietanz|lipe|esterometr|bollo|fisconline|entratel|\bspid\b|\bcns\b|\bcie\b|\bsdi\b|fattur|partita iva|p\.iva|xml|p7m|ciclo|delega|consultazione|telematico|dichiaraz|\b730\b|\b770\b|tasse|redditi|commercialista|intrastat|versament|\bcu\b|certificazione unica|\binps\b|\binail\b|\bdurc\b|visura)/i.test(
       h
     ),
   prompt: `[SKILL: AGENZIA DELLE ENTRATE PRO — FATTURE E CORRISPETTIVI 2026, CASSETTO FISCALE, F24 & BOLLO]
@@ -181,8 +181,9 @@ const SKILL_BUFFETTI_EBRIDGE_CONTABILITA: AgentSkillPlugin = {
   match: (h) =>
     // "e bridge" / "bufetti": voice dictation rarely writes the hyphen or doubles the f.
     // "scadenzari" and not "scadenz": a plain "cerca la scadenza" in a browser task used to
-    // pull this whole 4k-char accounting library into the prompt for nothing.
-    /(e[- ]?bridge|ebridge|buff?ett?i|dylog|remote desktop|desktop remoto|mstsc|\brdp\b|contabil|gestionale|prima nota|castelletto|partita iva|natura iva|imponibil|aliquota|ritenut|bollo|scadenzari|test reale|fattur|ciclo|contropartit|causale|mastrin|anagrafic|piano dei conti|libro giornale|bilancio|fornitor|client)/i.test(
+    // pull this whole 4k-char accounting library into the prompt for nothing. Bare "client" is
+    // left out for the same reason ("rispondi al cliente" in a PEC task); "anagrafic" covers it.
+    /(e[- ]?bridge|ebridge|buff?ett?i|dylog|remote desktop|desktop remoto|mstsc|\brdp\b|contabil|gestionale|prima nota|castelletto|partita iva|natura iva|imponibil|aliquota|ritenut|bollo|scadenzari|test reale|fattur|ciclo|contropartit|causale|mastrin|anagrafic|piano dei conti|libro giornale|bilancio|cespit|registro acquisti|registro vendite|riconciliazione|liquidazione|fornitor)/i.test(
       h
     ),
   prompt: `[SKILL: BUFFETTI e-BRIDGE PRO (DYLOG / LOCALE & RDP) — CONTABILITÀ & FATTURE]

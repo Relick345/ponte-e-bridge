@@ -20,6 +20,7 @@ import { analyzeInvoiceAnomalies, inferNaturaIva } from '../src/utils/anomalyEng
 import type { ParsedInvoice, VatSummaryLine } from '../src/types/invoice.ts';
 import { buildAppDesktopPy, buildLauncherBootPy } from '../src/utils/desktopRuntimeSource.ts';
 import { selectActiveSkillPlugins } from '../src/utils/agentSkills.ts';
+import { isIrreversibleLabel } from '../src/services/autonomousDesktopAgent.ts';
 
 let failures = 0;
 let passed = 0;
@@ -232,6 +233,56 @@ check(
   skillSelectionExcel.activeSkillIds.includes('skill_foreground_first_protocol') &&
     skillSelectionMic.activeSkillIds.includes('skill_foreground_first_protocol')
 );
+
+// Termini che un commercialista detta spesso e che prima non attivavano nessuna libreria.
+for (const [phrase, expected] of [
+  ['invia il 770 e la CU', 'skill_agenzia_entrate_portale'],
+  ['controlla il DURC e la visura camerale', 'skill_agenzia_entrate_portale'],
+  ['verifica i contributi INPS', 'skill_agenzia_entrate_portale'],
+  ['compila il modello Intrastat', 'skill_agenzia_entrate_portale'],
+  ['fai la riconciliazione bancaria', 'skill_buffetti_ebridge_contabilita'],
+  ['apri il libro cespiti', 'skill_buffetti_ebridge_contabilita'],
+  ['apri il registro acquisti', 'skill_buffetti_ebridge_contabilita'],
+] as const) {
+  check(
+    `Frase dettata "${phrase}" attiva la libreria giusta`,
+    selectActiveSkillPlugins({ goal: phrase }).activeSkillIds.includes(expected)
+  );
+}
+
+check(
+  'Una PEC al cliente non trascina dentro la libreria contabile e-Bridge',
+  !selectActiveSkillPlugins({ goal: 'apri la PEC e rispondi al cliente' }).activeSkillIds.includes(
+    'skill_buffetti_ebridge_contabilita'
+  )
+);
+
+// ---------------------------------------------------------------------------------------
+section('4b. Guardia click non ripetibili (autonomousDesktopAgent.ts)');
+// ---------------------------------------------------------------------------------------
+
+// Un re-click automatico su questi tasti registrerebbe/invierebbe/cancellerebbe due volte.
+for (const label of [
+  'Salva Prima Nota',
+  'Registra movimento',
+  'Conferma',
+  'Invia allo SdI',
+  'Invio',
+  'OK',
+  'Sì',
+  'Elimina riga',
+  'Storna fattura',
+  'Contabilizza lotto',
+  'Procedi',
+  'Firma digitale',
+]) {
+  check(`Nessun re-click automatico su "${label}"`, isIrreversibleLabel(label));
+}
+
+// Questi invece devono poter essere ritentati: un click a vuoto non fa danni.
+for (const label of ['Cerca ditta', 'Pagina successiva', 'Registro IVA', 'Consultazione', 'Scarica XML']) {
+  check(`Re-click automatico consentito su "${label}"`, !isIrreversibleLabel(label));
+}
 
 // ---------------------------------------------------------------------------------------
 section('5. Compilazione Python (py_compile) senza warning');
