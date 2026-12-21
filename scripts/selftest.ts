@@ -11,6 +11,7 @@
  *
  * Run with: npm run selftest
  */
+import { checkInvoiceWorkflow } from './invoiceWorkflowChecks.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -297,7 +298,7 @@ for (const label of ['Cerca ditta', 'Pagina successiva', 'Registro IVA', 'Consul
   check('targetId trovato -> centro controllo e zoom_click diventa click',
     !hit.error && hit.action.x === 412 && hit.action.y === 805 && hit.action.type === 'click' && hit.action.label === 'Salva');
   const keep = resolveControlTarget({ type: 'click', label: 'x', targetId: 'c9', x: 10, y: 20 } as never, ctrls);
-  check('targetId assente ma x,y presenti -> azione invariata', !keep.error && keep.action.x === 10 && keep.action.y === 20);
+  check('targetId scaduto -> rileggi il controllo prima di cliccare', Boolean(keep.error));
   const miss = resolveControlTarget({ type: 'click', label: 'x', targetId: 'c9' } as never, ctrls);
   check('targetId assente senza x,y -> errore, nessun click alla cieca', Boolean(miss.error));
   const off = resolveControlTarget({ type: 'click', label: 'x', targetId: 'c2' } as never, ctrls);
@@ -398,7 +399,7 @@ await (async () => {
           ? { ok: true, controls: [{ id: 'u1', className: 'Edit', text: 'Password', x: 300, y: 400, w: 50, h: 10, enabled: true }] }
           : { ok: true, windows: [], foreground: { title: 'Agenzia Entrate - Chrome', processName: 'chrome.exe', isBrowser: true } },
       postBridgeAction: async (path: string, payload: Record<string, unknown>) => {
-        if (path === '/action/type') typed.push(String(payload.text));
+        if (path === '/action/type-ade-credential') typed.push(String(payload.text));
         return { ok: true };
       },
       renderGrid: async (d: string) => d,
@@ -420,6 +421,9 @@ await (async () => {
 })();
 
 // ---------------------------------------------------------------------------------------
+section('Flusso fatture e browser');
+await checkInvoiceWorkflow(check, generatedPy);
+
 section('5. Compilazione Python (py_compile) senza warning');
 // ---------------------------------------------------------------------------------------
 
