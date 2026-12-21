@@ -1,3 +1,4 @@
+import { parseAppOrder } from './src/services/desktopAppSequence.ts';
 import 'dotenv/config';
 import fs from 'fs';
 import http from 'http';
@@ -576,12 +577,13 @@ const DESKTOP_CONTROL_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
+        appNames: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Una voce per app, in ordine. Mai concatenare i nomi.' },
         appName: {
           type: Type.STRING,
-          description: 'Nome esatto del programma Windows da aprire.',
+          description: 'Nome esatto di una sola app Windows.',
         },
       },
-      required: ['appName'],
+      required: [],
     },
   },
   {
@@ -697,7 +699,7 @@ REGOLA #1 — run_autonomous_task PER LAVORI LUNGHI DI NAVIGAZIONE / EXCEL / RDP
 REGOLA #2 — AZIONI SINGOLE ISTANTANEE (FINESTRE & APP):
 - Chiudere / ridurre / ingrandire / portare avanti 1 o TUTTE le finestre (incluse quelle ridotte a icona) -> close_or_manage_window(action, windowDescription, closeAll, includeMinimized: true).
 - Sapere quali/quante finestre sono aperte (incluse ridotte a icona) -> list_open_windows().
-- Aprire un'app -> open_windows_app(appName).
+- Aprire app -> open_windows_app(appName) per una sola app, oppure open_windows_app(appNames:[...]) per un elenco ordinato. Usa un nome per voce. Non digitare i nomi nella ricerca Windows.
 - Un singolo click o una singola pressione tasti -> click_on_screen / press_keyboard_shortcut.
 
 REGOLA #3 — AUTO-PROTEZIONE ASSOLUTA & STILE VOCALE:
@@ -1036,9 +1038,6 @@ header = una riga con ditta, tipo maschera e documento visibili. Non inventare c
   // ALWAYS launch the HD Autonomous Engine even if Gemini Live hesitates or refuses!)
   app.post('/api/route-voice-command', async (req, res) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        return res.status(503).json({ intent: 'chat', goal: '' });
-      }
       const body = req.body as {
         transcript?: string;
         hasPausedTask?: boolean;
@@ -1047,6 +1046,9 @@ header = una riga con ditta, tipo maschera e documento visibili. Non inventare c
       if (!transcript || transcript.length < 4) {
         return res.json({ intent: 'chat', goal: '' });
       }
+
+      if (parseAppOrder(transcript).length) return res.json({ intent: 'autonomous', goal: transcript });
+      if (!process.env.GEMINI_API_KEY) return res.status(503).json({ intent: 'chat', goal: '' });
 
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
@@ -1063,7 +1065,7 @@ Regole FERREE:
 - Se l'utente chiede di copiare, sostituire, correggere, sincronizzare, scrivere, inserire, spostare file/cartelle, rinominare, confrontare documenti, elaborare più file/fatture in sequenza, rendere identici dati in gestionale / Remote Desktop / Buffetti e-Bridge / Agenzia delle Entrate / fogli / moduli / schede, oppure di cliccare/scorrere/cercare/compilare qualsiasi cosa -> intent = "autonomous" e in "goal" riformula in italiano nitido tutto ciò che l'utente vuole ottenere!
 - Se l'utente dice "continua", "riprendi", "vai avanti", "sì salva", "ok procedi" (e hasPausedTask=true) -> intent = "resume".
 - Se l'utente chiede di chiudere/ridurre/ingrandire/portare avanti una o tutte le finestre/cartelle -> intent = "window" (closeAll=true se al plurale o "tutte").
-- Se l'utente chiede di aprire un programma (Excel, Chrome, Esplora file, Remote Desktop, ecc.) -> intent = "open_app".
+- Se l'utente chiede di aprire un solo programma -> intent = "open_app". Più app o più operazioni -> intent = "autonomous". Tieni i nomi separati e preserva l'ordine.
 - Se l'utente chiede solo di leggere/controllare un dato piccolo sullo schermo senza modificare nulla -> intent = "read_hd".
 - Se l'utente sta solo salutando, ringraziando ("grazie", "ok", "ciao") o facendo una chiacchierata generica senza chiedere azioni sul PC -> intent = "chat".`,
         input: JSON.stringify({ transcript, hasPausedTask: Boolean(body?.hasPausedTask) }),

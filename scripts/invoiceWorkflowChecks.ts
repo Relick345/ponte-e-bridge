@@ -1,3 +1,5 @@
+import { openDesktopApps, parseAppOrder } from '../src/services/desktopAppSequence';
+import { recoverRdpSession } from '../src/services/rdpRecovery';
 import { spawnSync } from 'node:child_process';
 import type { AgentQueueItem } from '../src/utils/agentSkills';
 import type { WindowField } from '../src/utils/fieldMap';
@@ -8,6 +10,41 @@ import {
 } from '../src/services/autonomousDesktopAgent';
 
 export async function checkInvoiceWorkflow(check: (label: string, ok: boolean, detail?: string) => void, runtime: string) {
+  const requested = parseAppOrder('Apri Discord, ChatGPT e poi Bionic');
+  check('Il comando dello screenshot diventa tre aperture ordinate', requested.join('|') === 'Discord|ChatGPT|Bionic');
+  check('Apertura seguita da una ricerca è un obiettivo composto', parseAppOrder('Apri Google e cerca il primo video su YouTube').length === 0);
+  check('Il nome con trattino e quello con e interna restano interi', parseAppOrder('Apri e-Bridge e Agenzia delle Entrate').join('|') === 'e-Bridge|Agenzia delle Entrate');
+  const appCalls: string[] = [];
+  let discordReads = 0;
+  const opened = await openDesktopApps(requested, {
+    sleep: async () => {},
+    postBridgeAction: async (route, body) => {
+      appCalls.push(route + ':' + body.appName);
+      return body.appName === 'ChatGPT' ? { ok:false, error:'non installato' } : { ok:true };
+    },
+    getBridgeJson: async route => {
+      appCalls.push(route);
+      return { ok:true, visible:route.endsWith('Bionic') || ++discordReads === 2 };
+    },
+  });
+  check('Verifica la prima finestra prima di inviare la seconda apertura',
+    appCalls.slice(0, 4).join('|') === '/apps/open:Discord|/apps/visible?name=Discord|/apps/visible?name=Discord|/apps/open:ChatGPT');
+  check('Un’app mancante non impedisce la terza e non viene dichiarata aperta',
+    !opened.ok && opened.outcomes.map(o => o.ok).join('|') === 'true|false|true' &&
+    appCalls.every(call => !call.startsWith('/action/')));
+  let rdpReads = 0;
+  let retryClicks = 0;
+  const rdp = {
+    sleep: async () => {},
+    getBridgeJson: async () => [{ ok:true, state:'disconnected', canRetry:true },
+      { ok:true, state:'waiting' }, { ok:true, state:'idle' }][rdpReads++],
+    postBridgeAction: async () => { retryClicks++; return { ok:true, retried:true }; },
+  };
+  check('RDP prova una sola riconnessione e richiede una nuova lettura', await recoverRdpSession(rdp, () => false, () => {}) === 'reobserve' && retryClicks === 1);
+  check('RDP cede il controllo davanti a credenziali o certificato',
+    await recoverRdpSession({ ...rdp, getBridgeJson:async () => ({ ok:true, state:'manual' }) }, () => false, () => {}) === 'blocked' && retryClicks === 1);
+  check('Ferma cancella il tentativo prima di un clic RDP',
+    await recoverRdpSession(rdp, () => true, () => {}) === 'interrupted' && retryClicks === 1);
   check('Il comando vocale avvia il ciclo fatture', isInvoiceBatchOrder('Inizia a fare le fatture!'));
   check('La lettura di una fattura non avvia il lotto', !isInvoiceBatchOrder('Leggi la fattura 21'));
   check('Una richiesta negativa non avvia il lotto', !isInvoiceBatchOrder('Non fare le fatture'));
