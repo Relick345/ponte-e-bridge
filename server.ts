@@ -18,6 +18,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { APP_RELEASE_DATE, APP_RELEASE_NOTES, APP_VERSION } from './src/version.ts';
 import { buildAppDesktopPy } from './src/utils/desktopRuntimeSource.ts';
 import { selectActiveSkillPlugins } from './src/utils/agentSkills.ts';
+import { INVOICE_CYCLE_INSTRUCTIONS } from './src/utils/invoiceWorkflow.ts';
 import type { AgentQueueItem, ForegroundControlBox } from './src/utils/agentSkills.ts';
 import { mapCropLocalToGlobal } from './src/utils/microZoomMath.ts';
 import type { CropBoundsNorm } from './src/utils/microZoomMath.ts';
@@ -1134,6 +1135,8 @@ Regole FERREE:
             note?: string;
           }>;
         };
+        continuousLoop?: boolean;
+        pendingInvoiceWrite?: { id: string; label: string };
         queueState?: AgentQueueItem[];
         stuckCount?: number;
         episodicMemory?: string[];
@@ -1280,6 +1283,7 @@ Regole FERREE:
 Le skill [SKILL: ...] qui sotto sono scorciatoie CONOSCIUTE per essere più veloce, non regole fisse: sono linee guida di massima, scritte per il caso tipico. App, siti e portali vengono ridisegnati — se lo screenshot reale mostra un layout diverso da quello descritto, FIDATI SEMPRE dello screenshot e adattati, non insistere sulla skill.
 
 ${skillSelection.promptBlock}
+${body.continuousLoop === true ? INVOICE_CYCLE_INSTRUCTIONS : ''}
 
 [SICUREZZA & MODALITÀ]
 - MAI chiudere "Ponte e-Bridge" né premere Alt+F4 su Ponte e-Bridge né premere Win+L.
@@ -1291,9 +1295,11 @@ ${skillSelection.promptBlock}
 - Controllo: ${controlMode}. ${modeRules}
 
 [JSON OUTPUT OBBLIGATORIO — SOLO JSON VALIDO]
-{"status":"continue"|"done"|"needs_user_confirmation"|"wait_and_retry"|"blocked","thought":"breve analisi + coordinate","progressSummary":"stato breve","scratchpad":"[PIANO] 1.✓ ... 2.→ ... 3. ... | [DIFF]/[OK]/[TODO] compatto","queueState":[{"id":"1","name":"...","status":"active"|"pending"|"done"|"failed"}],"learnedInsights":[{"op":"save"|"fix"|"forget","label":"Nome stabile tasto/campo/regola","kind":"button"|"field"|"tab"|"menu"|"shortcut"|"workflow","x":500,"y":300,"note":"Breve nota riutilizzabile"}],"finalAuditPassed":false,"userMessage":"solo se done/needs_user_confirmation/blocked","actions":[...]}
+{"status":"continue"|"done"|"needs_user_confirmation"|"wait_and_retry"|"blocked","thought":"breve analisi + coordinate","progressSummary":"stato breve","scratchpad":"[PIANO] 1.✓ ... 2.→ ... 3. ... | [DIFF]/[OK]/[TODO] compatto","queueState":[{"id":"1","name":"...","status":"active"|"pending"|"done"|"failed","note":"riscontro osservato"}],"sourceEndEvidence":"solo a fine lotto","learnedInsights":[{"op":"save"|"fix"|"forget","label":"Nome stabile tasto/campo/regola","kind":"button"|"field"|"tab"|"menu"|"shortcut"|"workflow","x":500,"y":300,"note":"Breve nota riutilizzabile"}],"finalAuditPassed":false,"userMessage":"solo se done/needs_user_confirmation/blocked","actions":[...]}
 
 [AZIONI DISPONIBILI]
+- browser_search: {type,label,target:"google"|"youtube",text:"query"} (ricerca nel browser già davanti); youtube_fullscreen: {type,label} sul video aperto. Terminano lo step.
+- compare_invoice_xml: {type,label,filePath,bodyNumber?:1} (rilegge XML o .p7m e confronta i campi della fattura e-Bridge in primo piano; bodyNumber seleziona un corpo in file multipli, anche su read_local_file).
 - list_local_files: {type,label,folder?:"desktop"|"downloads"|"documents"|path,pattern?}
 - read_local_file: {type,label,filePath,sheetName?} (legge nativamente .xlsx/.xml/.p7m FatturaPA/.csv/.txt al 100%!)
 - excel_com_read: {type,label} (legge tutte le celle del Microsoft Excel Desktop aperto!)
@@ -1333,6 +1339,7 @@ MAI status="done" finché esistono elementi pending/active in queueState o senza
 
       const userPrompt = `OBIETTIVO: ${goal}
 ${body.details ? `DETTAGLI: ${String(body.details).slice(0, 450)}\n` : ''}${body.userNote ? `NOTA UTENTE: ${String(body.userNote).slice(0, 350)}\n` : ''}STEP: ${stepNumber}/${maxSteps} (Stuck=${stuckCount}) | ${fgText}${cursorText}
+${body.pendingInvoiceWrite ? 'REGISTRAZIONE IN ATTESA DI RISCONTRO: ' + JSON.stringify(body.pendingInvoiceWrite).slice(0, 250) + '. Cerca il documento senza registrarlo ancora. Se presente verifica dati ed esito e aggiorna la voce. Solo se la ricerca nella ditta e nel periodo corretti prova che manca, restituisci verifiedAbsentId uguale al suo id con actions:[] e il riscontro nello scratchpad.' : ''}
 FINESTRE:\n${windowsText}
 ${Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0 ? `CONTROLLI (id, tipo, testo, centro 0..1000 — usa targetId per cliccarli al pixel; su Edit/ComboBox il testo o "= ..." è il VALORE ATTUALE letto da Windows, più affidabile dell OCR per confrontare):\n${controlsText}\n` : ''}${hintsText ? `MEMORIA VISIVA & OPERATIVA APPRESA${learnedDisplayName ? ` PER "${learnedDisplayName}"` : ''} (più usi l'app più è precisa — usala subito verificando lo screenshot!):\n${hintsText}\n` : ''}CODA:\n${queueText}
 ${body.lastFileContent ? `DATI FILE/EXCEL LETTI NATIVAMENTE:\n${String(body.lastFileContent).slice(0, 2600)}\n` : ''}${body.lastReadBack ? `READ-BACK: "${String(body.lastReadBack).slice(0, 500)}"\n` : ''}SCRATCHPAD:\n${body.scratchpad ? String(body.scratchpad).slice(0, 1800) : '(Vuoto — Step 1: leggi file reali o confronta sorgente/destinazione, annota differenze e agisci subito!)'}
@@ -1461,12 +1468,12 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
                   : 'pending',
               ...(q.note ? { note: String(q.note).slice(0, 140) } : {}),
             }))
-        : incomingQueue;
+        : [];
 
       // ANTI-PREMATURE-DONE GUARD: never stop while pending/active files remain in the autonomous queue!
       const remainingQueueItems = parsedQueue.filter((q) => q.status === 'pending' || q.status === 'active');
       let progressSummary = String(parsed.progressSummary || '');
-      if (status === 'done' && remainingQueueItems.length > 0) {
+      if (body.continuousLoop !== true && status === 'done' && remainingQueueItems.length > 0) {
         status = 'continue';
         progressSummary = `File completato — passo automaticamente al prossimo (${remainingQueueItems[0].name})`;
       }
@@ -1506,7 +1513,9 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
         queueState: parsedQueue,
         activeSkills: skillSelection.activeSkillIds,
         learnedInsights: parsedInsights,
-        finalAuditPassed: status === 'done' ? Boolean(parsed.finalAuditPassed) : false,
+        finalAuditPassed: status === 'done' && parsed.finalAuditPassed === true,
+        verifiedAbsentId: typeof parsed.verifiedAbsentId === 'string' ? parsed.verifiedAbsentId : undefined,
+        sourceEndEvidence: typeof parsed.sourceEndEvidence === 'string' ? parsed.sourceEndEvidence.trim().slice(0, 250) : '',
         userMessage: String(parsed.userMessage || ''),
         actions: clampedActions,
         plannerProvider,
