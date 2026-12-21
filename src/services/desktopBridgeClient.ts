@@ -1,3 +1,4 @@
+import { openDesktopApps } from './desktopAppSequence';
 import { isRunningInsideStandaloneExe, resolveApiUrl } from './apiConfig';
 import {
   findFieldByLabel,
@@ -43,6 +44,8 @@ export interface ExecutedActionLog {
 }
 
 export interface DesktopToolCallbacks {
+  shouldStop?: () => boolean;
+  onAppStep?: (message: string, ok: boolean) => void;
   speedMode?: 'safe' | 'normal' | 'fast';
   onTargetLocated?: (target: { x: number; y: number; label: string; ok: boolean }) => void;
   onAfterFrame?: (dataUrl: string) => void;
@@ -1189,62 +1192,15 @@ export async function executeDesktopToolCall(
     };
   }
 
-  // 2. OPEN ANY WINDOWS APP INSTANTLY (direct Win32 launch in <50ms, fast Start Menu fallback)
   if (name === 'open_windows_app') {
-    const appName = String(args.appName || '').trim();
-    if (!appName) {
-      return {
-        ok: false,
-        label: 'Nome app mancante',
-        response: { success: false, error: 'Specifica il nome del programma da aprire.' },
-      };
-    }
-    const beforeImg = await fetchDesktopScreenshot(false);
-    const directRes = await postBridgeAction('/apps/open', { appName });
-    if (directRes.ok) {
-      const post = await captureAndPublishAfterFrame(beforeImg, callbacks, 340);
-      return {
-        ok: true,
-        label: `Aperto "${appName}" (avvio diretto · Δ${post.changePercent}%)`,
-        response: {
-          success: true,
-          appName,
-          methodUsed: 'Avvio diretto Windows',
-          screenChanged: post.changed,
-          changePercent: post.changePercent,
-          verificationNote: `Aperto "${appName}"! Rispondi subito a voce ("Aperto!").`,
-        },
-      };
-    }
-
-    // Fast Start Menu fallback for custom installed apps (e.g. Buffetti e-Bridge)
-    const winRes = await postBridgeAction('/action/keys', { keys: ['win'], repeat: 1 });
-    if (!winRes.ok) {
-      return {
-        ok: false,
-        label: `Errore apertura Start: ${winRes.error}`,
-        response: { success: false, error: winRes.error },
-      };
-    }
-    await sleep(240);
-    await postBridgeAction('/action/type', {
-      text: appName,
-      replaceExisting: false,
-      pressTabAfter: false,
-    });
-    await sleep(260);
-    await postBridgeAction('/action/keys', { keys: ['enter'], repeat: 1 });
-    const post = await captureAndPublishAfterFrame(beforeImg, callbacks, 450);
+    const names = Array.isArray(args.appNames) ? args.appNames.filter((value): value is string => typeof value === 'string') : String(args.appName || '');
+    const result = await openDesktopApps(names, { postBridgeAction, getBridgeJson, sleep }, callbacks?.shouldStop, callbacks?.onAppStep);
+    const after = await fetchDesktopScreenshot(false);
+    if (after) callbacks?.onAfterFrame?.(after);
     return {
-      ok: true,
-      label: `Avviato "${appName}" via Start (Δ${post.changePercent}%)`,
-      response: {
-        success: true,
-        appName,
-        screenChanged: post.changed,
-        changePercent: post.changePercent,
-        verificationNote: buildVerificationNote(post.changed, post.changePercent, `Apertura ${appName}`),
-      },
+      ok: result.ok,
+      label: result.detail,
+      response: { success: result.ok, apps: result.outcomes, verificationNote: result.detail },
     };
   }
 

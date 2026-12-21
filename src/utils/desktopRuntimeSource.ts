@@ -2696,10 +2696,116 @@ class DesktopBridgeApi:
 
         return {"ok": False, "error": f"Azione finestra non supportata: {act}"}
 
+    def _app_name_key(self, name: str) -> str:
+        import unicodedata
+        folded = unicodedata.normalize("NFKD", str(name).casefold())
+        return "".join(ch for ch in folded if ch.isalnum())
+
+    def _app_windows(self, name: str) -> list:
+        key = self._app_name_key(name)
+        identities = {
+            "discord": ("discord", "discordcanary", "discordptb"),
+            "chatgpt": ("chatgpt",),
+            "bionic": ("bionic", "bionicreading"),
+            "bionicreading": ("bionic", "bionicreading"),
+            "chrome": ("chrome", "googlechrome", "chromeexe"),
+            "googlechrome": ("chrome", "googlechrome", "chromeexe"),
+            "edge": ("edge", "microsoftedge", "msedge"),
+            "desktopremoto": ("mstsc", "desktopremoto", "remotedesktop"),
+            "remotedesktop": ("mstsc", "desktopremoto", "remotedesktop"),
+            "connessionedesktopremoto": ("mstsc", "desktopremoto", "remotedesktop"),
+            "ebridge": ("ebridge", "buffettiebridge"),
+            "buffettiebridge": ("ebridge", "buffettiebridge"),
+            "esplorafile": ("esplorafile",),
+            "blocconote": ("notepad", "blocconote"),
+            "calcolatrice": ("calculatorapp", "calc", "calcolatrice"),
+            "agenziadelleentrate": ("agenziadelleentrate", "fattureecorrispettivi"),
+        }
+        accepted = identities.get(key, (key,))
+        matches = []
+        for win in self.list_user_windows():
+            if win.get("isSelf"):
+                continue
+            proc = self._app_name_key(str(win.get("processName", "")).removesuffix(".exe"))
+            title = re.split(r"\\s+[-–—|]\\s+", str(win.get("title", "")))
+            title_keys = [self._app_name_key(part) for part in title]
+            if key and (proc in accepted or any(t in accepted for t in title_keys)
+                        or key == "esplorafile" and win.get("className") in ("CabinetWClass", "ExploreWClass")):
+                matches.append(win)
+        return matches
+
+    def _installed_app_id(self, name: str):
+        """Use the Windows Start catalog with exact names. The PowerShell script is fixed."""
+        key = self._app_name_key(name)
+        candidates = {"bionic": {"bionic", "bionicreading"}, "ebridge": {"ebridge", "buffettiebridge"},
+                      "buffettiebridge": {"ebridge", "buffettiebridge"}}.get(key, {key})
+        now = time.monotonic()
+        catalog, expires = getattr(self, "_start_catalog", ([], 0))
+        if now >= expires:
+            script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress"
+            output = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                                    capture_output=True, encoding="utf-8-sig", timeout=5,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
+            data = json.loads(output.stdout or "[]")
+            catalog = data if isinstance(data, list) else [data]
+            self._start_catalog = (catalog, now + 60)
+        exact = [entry for entry in catalog if self._app_name_key(entry.get("Name", "")) == key]
+        matches = exact or [entry for entry in catalog if self._app_name_key(entry.get("Name", "")) in candidates]
+        app_ids = {entry.get("AppID") for entry in matches if entry.get("AppID")}
+        if len(app_ids) == 1:
+            return next(iter(app_ids))
+        return None
+
+    def _rdp_connection_dialog(self):
+        fg = self._get_foreground_info()
+        hwnd = int(fg.get("hwnd") or 0)
+        if not hwnd or fg.get("processName") != "mstsc.exe":
+            return "idle", None
+        user32 = ctypes.windll.user32
+        class_name = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, class_name, 128)
+        if class_name.value != "#32770":
+            return "idle", None
+        mon_l, mon_t, width, height = self._get_primary_monitor_rect()
+        controls = self._win32_child_controls(hwnd, mon_l, mon_t, width, height, 45)
+        message = " ".join(c["text"].lower() for c in controls if c["className"].lower() == "static")
+        title = str(fg.get("title", "")).lower()
+        if re.search(r"password|credential|credenzial|certificat|identit|trust|attendibilit|smart card", title + " " + message):
+            return "manual", None
+        if re.search(r"reconnecting|trying to reconnect|attempt.*reconnect|riconnessione in corso|tentativo.*riconnession", message):
+            return "waiting", None
+        if not re.search(r"disconnected|lost.*connection|connection.*lost|ended|can't connect|cannot connect|disconness|conness.*interrott|sessione.*terminat|impossibile.*connett", message):
+            return "idle", None
+        retry_labels = {"riprova", "riconnetti", "riconnettersi", "retry", "reconnect", "try again", "tenta di nuovo"}
+        buttons = [c for c in controls if c["enabled"] and c["className"].lower() == "button"
+                   and c["text"].replace("&", "").strip().lower() in retry_labels]
+        return "disconnected", buttons[0] if len(buttons) == 1 else None
+
+    def recover_rdp_connection(self):
+        with self.action_lock:
+            state, retry = self._rdp_connection_dialog()
+            if state != "disconnected" or not retry:
+                return {"ok": True, "state": state, "retried": False}
+            fg = self._get_foreground_info()
+            px, py = self._norm_to_px(retry["x"], retry["y"])
+            if fg.get("processName") != "mstsc.exe" or self._get_root_hwnd_at(px, py) != fg.get("hwnd"):
+                return {"ok": True, "state": "disconnected", "retried": False}
+            pyautogui.click(px, py)
+            return {"ok": True, "state": "waiting", "retried": True}
+
     def open_direct_app(self, app_name: str) -> dict:
-        """Avvia istantaneamente (<50ms) le app Windows piu comuni senza dover aprire il Menu Start."""
+        """Focus an existing app or launch one exact entry without typing in Windows Search."""
         raw = str(app_name or "").strip()
-        low = raw.lower()
+        if not raw or len(raw) > 80:
+            return {"ok": False, "error": "Indica il nome di una sola app."}
+        low = raw.casefold()
+        for found in self._app_windows(raw):
+            if found.get("minimized"):
+                ctypes.windll.user32.ShowWindow(found["hwnd"], 9)
+            ctypes.windll.user32.SetForegroundWindow(found["hwnd"])
+            if self._get_foreground_info().get("hwnd") == found.get("hwnd"):
+                return {"ok": True, "verified": True, "appName": raw}
+            return {"ok": True, "windowQuery": raw, "appName": raw}
         direct_map = {
             "esplora file": ["explorer.exe"],
             "esplora risorse": ["explorer.exe"],
@@ -2762,19 +2868,18 @@ class DesktopBridgeApi:
             "area riservata agenzia": ["cmd", "/c", "start", "", "https://iampe.agenziaentrate.gov.it/sam/UI/Login?realm=/agenziaentrate"],
         }
         cmd = direct_map.get(low)
-        if not cmd:
-            for k, v in direct_map.items():
-                if k in low and len(k) >= 4:
-                    cmd = v
-                    break
-        if not cmd:
-            return {"ok": False, "useStartMenuFallback": True}
         try:
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if cmd[0] == "cmd" else 0
-            subprocess.Popen(cmd, creationflags=creation_flags)
-            return {"ok": True, "launchedDirectly": True, "appName": raw}
+            if cmd:
+                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if cmd[0] == "cmd" else 0
+                subprocess.Popen(cmd, creationflags=creation_flags)
+            else:
+                app_id = self._installed_app_id(raw)
+                if not app_id:
+                    return {"ok": False, "error": "Nessuna app univoca nel catalogo Start. Usa il nome esatto."}
+                os.startfile("shell:AppsFolder\\\\" + app_id)
+            return {"ok": True, "launchedDirectly": True, "appName": raw, "windowQuery": raw}
         except Exception as exc:
-            return {"ok": False, "useStartMenuFallback": True, "error": str(exc)}
+            return {"ok": False, "error": str(exc)}
 
     def execute_keys(self, keys: list, repeat: int = 1, speed: str = "") -> dict:
         with self.action_lock:
@@ -3884,6 +3989,17 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                 self._send_json(200 if res.get("ok") else 500, res)
                 return
 
+            if route == "/rdp/connection":
+                state, retry = api._rdp_connection_dialog()
+                self._send_json(200, {"ok": True, "state": state, "canRetry": retry is not None})
+                return
+
+            if route == "/apps/visible":
+                qs = urllib.parse.parse_qs(parsed.query)
+                matches = api._app_windows(str((qs.get("name") or [""])[0]))
+                self._send_json(200, {"ok": True, "visible": any(not w.get("minimized") for w in matches)})
+                return
+
             if route == "/windows/fields":
                 qs = urllib.parse.parse_qs(parsed.query)
                 res = api.get_window_fields(str((qs.get("title") or [""])[0]))
@@ -3988,6 +4104,8 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     include_minimized=bool(body.get("includeMinimized", True)),
                 )
                 self._send_json(200, res)
+            elif route == "/rdp/recover":
+                self._send_json(200, api.recover_rdp_connection())
             elif route == "/apps/open":
                 res = api.open_direct_app(str(body.get("appName") or ""))
                 self._send_json(200, res)

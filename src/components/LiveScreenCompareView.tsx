@@ -77,6 +77,8 @@ import { MemoryInspectorModal } from './MemoryInspectorModal';
 
 import { isInvoiceBatchOrder } from '../utils/invoiceWorkflow';
 
+import { parseAppOrder } from '../services/desktopAppSequence';
+
 interface LiveScreenCompareViewProps {
   ditta: DittaProfile;
   invoices: ParsedInvoice[];
@@ -222,6 +224,9 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   const autonomousSignalRef = useRef<'none' | 'pause' | 'stop'>('none');
   const autonomousRunningRef = useRef<boolean>(false);
   const lastSpokenProgressRef = useRef<string>('');
+  const directDesktopActionRef = useRef(false);
+  const latestAppOrderRef = useRef<{ id: string; names: string[] } | null>(null);
+  const handledAppOrderRef = useRef('');
   const lastToolCallAtRef = useRef<number>(0);
   const lastAutoRoutedUserKeyRef = useRef<string>('');
   const autoRouteTimerRef = useRef<number | null>(null);
@@ -316,7 +321,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
 
   const launchAutonomousTask = useCallback(
     async (checkpoint: AutonomousTaskCheckpoint, userNote = '', approvedSaveOnce = false) => {
-      if (autonomousRunningRef.current) {
+      if (autonomousRunningRef.current || directDesktopActionRef.current) {
         return {
           ok: false,
           status: 'running' as const,
@@ -449,7 +454,21 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         autoRouteTimerRef.current = null;
       }
       const responses = [];
-      for (const call of calls) {
+      for (const originalCall of calls) {
+        let call = originalCall;
+        if (autonomousRunningRef.current || directDesktopActionRef.current) {
+          responses.push({ id:call.id, name:call.name, response:{ success:false, error:'Un’attività sta già usando il desktop.' } });
+          continue;
+        }
+        const order = latestAppOrderRef.current;
+        if (call.name === 'open_windows_app' && order && order.names.length > 1) {
+          if (handledAppOrderRef.current === order.id) {
+            responses.push({ id:call.id, name:call.name, response:{ success:false, verificationNote:'Sequenza già eseguita. Usa il risultato del primo comando.' } });
+            continue;
+          }
+          handledAppOrderRef.current = order.id;
+          call = { ...call, args: { appNames: order.names } };
+        }
         const currentSettings = settingsRef.current;
 
         if (call.name === 'run_autonomous_task') {
@@ -536,8 +555,12 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
           continue;
         }
 
+        directDesktopActionRef.current = true;
+        autonomousSignalRef.current = 'none';
         const outcome = await executeDesktopToolCall(call, {
           speedMode: currentSettings.rdpSpeed,
+          shouldStop: () => autonomousSignalRef.current !== 'none',
+          onAppStep: (label, ok) => appendActionLog({ label, ok, toolName: 'open_app' }),
           onTargetLocated: (target) => showTargetMarker(target),
           onAfterFrame: (afterDataUrl) => {
             setNativeFrameUrl(afterDataUrl);
@@ -547,7 +570,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
               sendVideoFrameRef.current(rawB64, true);
             }
           },
-        });
+        }).finally(() => { directDesktopActionRef.current = false; });
         appendActionLog({
           ok: outcome.ok,
           toolName: call.name || 'azione',
@@ -583,6 +606,11 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   });
 
   sendVideoFrameRef.current = liveAgent.sendVideoFrame;
+  const latestUserTurn = liveAgent.transcripts.filter(t => t.role === 'user').at(-1);
+  const appOrder = latestUserTurn ? parseAppOrder(latestUserTurn.text) : [];
+  latestAppOrderRef.current = latestUserTurn && appOrder.length > 0
+    ? { id: latestUserTurn.id, names: appOrder } : null;
+
   const { disconnect: disconnectLive, startPtt, stopPtt } = liveAgent;
 
   const stopSession = useCallback(() => {
@@ -762,7 +790,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
 
     autoRouteTimerRef.current = window.setTimeout(async () => {
       autoRouteTimerRef.current = null;
-      if (autonomousRunningRef.current) return;
+      if (autonomousRunningRef.current || directDesktopActionRef.current) return;
       if (lastToolCallAtRef.current >= armedAt - 1500) return;
       if (dedupeKey === lastAutoRoutedUserKeyRef.current) return;
 
@@ -771,6 +799,11 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
       try {
         if (isInvoiceBatchOrder(userText)) {
           await handleStartContinuousAdeCycle();
+          return;
+        }
+        if (parseAppOrder(userText).length) {
+          handledAppOrderRef.current = latestUser.id;
+          await startAutonomousGoal(userText, 'Apertura app in sequenza.');
           return;
         }
         const resp = await fetch(resolveApiUrl('/api/route-voice-command'), {

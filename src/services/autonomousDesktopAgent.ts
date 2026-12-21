@@ -1,3 +1,5 @@
+import { recoverRdpSession } from './rdpRecovery';
+import { openDesktopApps, parseAppOrder } from './desktopAppSequence';
 import { browserRecipe } from '../utils/browserRecipes';
 import { compareXmlInvoice, invoiceQueuePage, mergeInvoiceQueue, type XmlInvoiceHeader } from '../utils/invoiceWorkflow';
 import { ControlMode, RdpSpeed } from '../types/invoice';
@@ -137,6 +139,7 @@ export interface AutonomousTaskCheckpoint {
   continuousLoop?: boolean;
   invoiceCompanyVat?: string;
   pendingInvoiceWrite?: { id: string; label: string };
+  mustRereadRdpInvoice?: boolean;
   pendingSaveTarget?: { x: number; y: number; label: string } | null;
 }
 
@@ -345,6 +348,7 @@ export function loadSavedAutonomousCheckpoint(): AutonomousTaskCheckpoint | null
       taskPlan: Array.isArray(parsed.taskPlan) ? parsed.taskPlan : undefined,
       continuousLoop: Boolean(parsed.continuousLoop),
       invoiceCompanyVat: typeof parsed.invoiceCompanyVat === 'string' ? parsed.invoiceCompanyVat : undefined,
+      mustRereadRdpInvoice: parsed.mustRereadRdpInvoice === true,
       pendingInvoiceWrite: typeof parsed.pendingInvoiceWrite?.id === 'string' ? parsed.pendingInvoiceWrite : undefined,
       pendingSaveTarget:
         parsed.pendingSaveTarget &&
@@ -981,13 +985,7 @@ async function executeSingleAgentAction(
   }
 
   if (action.type === 'open_app') {
-    const appName = String(action.target || '').trim();
-    const res = await deps.postBridgeAction('/apps/open', { appName });
-    if (res.ok) {
-      await deps.sleep(speedMode === 'safe' ? 500 : 320);
-      return { ok: true, detail: `Aperto "${appName}"` };
-    }
-    return { ok: false, detail: `Impossibile aprire "${appName}": ${res.error || ''}` };
+    return openDesktopApps(action.target || '', deps, () => callbacks.shouldStopOrPause() !== 'none');
   }
 
   if (action.type === 'zoom_click') {
@@ -1363,6 +1361,20 @@ export async function runAutonomousDesktopLoop(
   // Lower Ponte e-Bridge behind target windows (without minimizing WebView2)
   await deps.postBridgeAction('/windows/lower-self', {}, 1500).catch(() => {});
 
+  const requestedApps = !cp.continuousLoop ? parseAppOrder(cp.goal) : [];
+  if (requestedApps.length) {
+    const opened = await openDesktopApps(requestedApps, deps, () => callbacks.shouldStopOrPause() !== 'none', (message, ok) => {
+      commit({ progressSummary: message });
+      callbacks.onActionLog({ ok, toolName: 'open_app', label: message });
+    });
+    const frame = await deps.fetchScreenshot(false, 2200);
+    if (frame) callbacks.onFrame?.(frame);
+    const status = opened.ok ? 'completed' : callbacks.shouldStopOrPause() === 'none' ? 'blocked' : 'paused';
+    commit({ status, stepCount: cp.stepCount + opened.outcomes.length, progressSummary: opened.detail,
+      pauseReason: opened.ok ? '' : opened.detail });
+    return { ok: opened.ok, status, stepsExecuted: opened.outcomes.length, summary: opened.detail, userMessage: opened.detail, checkpoint: { ...cp } };
+  }
+
   const timings = getSpeedTimings(cp.speedMode);
 
   let repeatedIdlePlans = 0;
@@ -1473,6 +1485,26 @@ export async function runAutonomousDesktopLoop(
           })
         : undefined;
 
+    if (foregroundWindow?.processName?.toLowerCase() === 'mstsc.exe') {
+      const recovery = await recoverRdpSession(deps, () => callbacks.shouldStopOrPause() !== 'none',
+        () => commit({ progressSummary: 'Desktop remoto scollegato. Verifico la riconnessione…' }));
+      if (recovery === 'interrupted') continue;
+      if (recovery === 'blocked') {
+        const msg = 'Desktop remoto richiede un intervento. Coda salvata, riprendi dopo la riconnessione.';
+        commit({ status: 'awaiting_confirm', pauseReason: msg, progressSummary: msg, pendingSaveTarget: null, mustRereadRdpInvoice: Boolean(cp.continuousLoop) });
+        return { ok:false, status:'awaiting_confirm', stepsExecuted:stepsInThisBurst, summary:msg, userMessage:msg, checkpoint:{ ...cp } };
+      }
+      if (recovery === 'reobserve') {
+        pendingUserNote = 'Il dialogo RDP è scomparso. Verifica che la sessione, la ditta e la fattura siano quelle attese. Rileggi la maschera e verifica l’eventuale registrazione pendente prima di agire.';
+        approvedSaveOnce = false;
+        cp.pendingSaveTarget = null;
+        cp.lastReadBack = '';
+        cp.lastFileContent = '';
+        commit({ progressSummary: 'Rilettura Desktop remoto dopo il tentativo di riconnessione.', mustRereadRdpInvoice: Boolean(cp.continuousLoop) });
+        continue;
+      }
+    }
+
     const controlWindow = (ctrlRes as { foreground?: WindowSnapshot }).foreground;
     const foregroundControls: ForegroundControlBox[] = (!controlWindow || sameWindow(foregroundWindow, controlWindow)) && Array.isArray(ctrlRes.controls)
       ? (ctrlRes.controls as ForegroundControlBox[]).slice(0, 40)
@@ -1552,7 +1584,8 @@ export async function runAutonomousDesktopLoop(
         cursorPos,
         recentHistory: cp.recentHistory.slice(-10),
         lastStepFeedback: cp.lastStepFeedback,
-        userNote: pendingUserNote,
+        userNote: [pendingUserNote, cp.mustRereadRdpInvoice &&
+          'Dopo la disconnessione porta RDP in primo piano e rileggi la scheda con read_window_fields o compare_invoice_xml, prima di scrivere o registrare.'].filter(Boolean).join(' '),
         secretsAvailable: AGENT_SECRET_NAMES.filter((n) => Boolean(callbacks.getSecret?.(n))),
       },
       timeoutMs
@@ -1895,6 +1928,12 @@ export async function runAutonomousDesktopLoop(
       const recipe = (act.type === 'browser_search' || act.type === 'youtube_fullscreen')
         ? browserRecipe(act, foregroundWindow, foregroundControls) : undefined;
       if (callbacks.shouldStopOrPause() !== 'none') break;
+      const editsField = ['type_text', 'click_and_type', 'tab_fill', 'zoom_set_cell', 'excel_set_cell', 'excel_com_write'].includes(act.type);
+      if (cp.mustRereadRdpInvoice && (write || editsField)) {
+        stepDetails.push('Rileggi la scheda dopo la riconnessione prima di modificare o registrare.');
+        allOk = false;
+        break;
+      }
       if (cp.continuousLoop && write && !resolved.error) {
         const active = cp.queueState?.filter(q => q.status === 'active') || [];
         if (cp.pendingInvoiceWrite || active.length !== 1) {
@@ -1911,6 +1950,10 @@ export async function runAutonomousDesktopLoop(
         : recipe && !recipe.action ? { ok: Boolean(recipe.ok), detail: recipe.detail || '' }
         : await executeSingleAgentAction(recipe?.action || act, cp.speedMode, hdImg, callbacks, deps, learnedKnowledge.hints, cp.invoiceCompanyVat);
       if (!res.ok) allOk = false;
+      if (res.ok && foregroundWindow?.processName?.toLowerCase() === 'mstsc.exe' &&
+          (act.type === 'compare_invoice_xml' || act.type === 'read_window_fields' && res.detail.includes('[RDP]'))) {
+        cp.mustRereadRdpInvoice = false;
+      }
       if (res.ok && act.type === 'remember_location' && typeof act.x === 'number' && typeof act.y === 'number') {
         uiLearningMemory.learnElement({
           foreground: foregroundWindow,
