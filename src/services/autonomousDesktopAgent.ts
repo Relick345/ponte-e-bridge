@@ -1,7 +1,7 @@
 import { browserRecipe } from '../utils/browserRecipes';
 import { compareXmlInvoice, invoiceQueuePage, mergeInvoiceQueue, type XmlInvoiceHeader } from '../utils/invoiceWorkflow';
 import { ControlMode, RdpSpeed } from '../types/invoice';
-import { AgentQueueItem, ForegroundControlBox, ForegroundWindowRect } from '../utils/agentSkills';
+import { AgentQueueItem, AgentTaskStep, ForegroundControlBox, ForegroundWindowRect } from '../utils/agentSkills';
 import { formatFieldMapForModel, valuesMatch, type WindowFieldMap } from '../utils/fieldMap';
 import { CropBoundsNorm, mapCropLocalToGlobal } from '../utils/microZoomMath';
 import { resolveApiUrl } from './apiConfig';
@@ -128,6 +128,7 @@ export interface AutonomousTaskCheckpoint {
   pauseReason: string;
   updatedAt: string;
   queueState?: AgentQueueItem[];
+  taskPlan?: AgentTaskStep[];
   stuckCount?: number;
   episodicMemory?: string[];
   lastReadBack?: string;
@@ -230,6 +231,7 @@ export interface AgentStepApiResponse {
   progressSummary: string;
   scratchpad: string;
   queueState?: AgentQueueItem[];
+  taskPlan?: AgentTaskStep[];
   activeSkills?: string[];
   learnedInsights?: AiLearnedInsightInput[];
   finalAuditPassed: boolean;
@@ -340,6 +342,7 @@ export function loadSavedAutonomousCheckpoint(): AutonomousTaskCheckpoint | null
       lastReadBack: String(parsed.lastReadBack || ''),
       lastFileContent: String(parsed.lastFileContent || ''),
       activeSkills: Array.isArray(parsed.activeSkills) ? parsed.activeSkills : [],
+      taskPlan: Array.isArray(parsed.taskPlan) ? parsed.taskPlan : undefined,
       continuousLoop: Boolean(parsed.continuousLoop),
       invoiceCompanyVat: typeof parsed.invoiceCompanyVat === 'string' ? parsed.invoiceCompanyVat : undefined,
       pendingInvoiceWrite: typeof parsed.pendingInvoiceWrite?.id === 'string' ? parsed.pendingInvoiceWrite : undefined,
@@ -357,6 +360,32 @@ export function loadSavedAutonomousCheckpoint(): AutonomousTaskCheckpoint | null
   } catch {
     return null;
   }
+}
+
+function parseScratchpadTaskPlan(scratchpad: string | undefined): AgentTaskStep[] | undefined {
+  if (!scratchpad) return undefined;
+  const match = scratchpad.match(/\[PIANO\]\s*([^|\n]+)/i);
+  if (!match) return undefined;
+  const segment = match[1].trim();
+  const re = /(\d+)\.\s*([✓✔→✗✘]|->)?\s*([^0-9]+?)(?=(?:\s+\d+\.|$))/g;
+  const steps: AgentTaskStep[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(segment)) !== null) {
+    const idx = m[1];
+    const marker = (m[2] || '').trim();
+    const title = (m[3] || '').trim().replace(/[;,]+$/, '').trim();
+    if (!title) continue;
+    const status: AgentTaskStep['status'] =
+      marker === '✓' || marker === '✔'
+        ? 'done'
+        : marker === '→' || marker === '->'
+        ? 'active'
+        : marker === '✗' || marker === '✘'
+        ? 'failed'
+        : 'pending';
+    steps.push({ id: `s${idx}`, title, status });
+  }
+  return steps.length > 0 ? steps : undefined;
 }
 
 export function saveAutonomousCheckpoint(cp: AutonomousTaskCheckpoint | null): void {
@@ -1592,6 +1621,14 @@ export async function runAutonomousDesktopLoop(
       if (row?.note && (row.status === 'done' || row.status === 'failed') ||
         (plan.verifiedAbsentId === cp.pendingInvoiceWrite.id && plan.actions?.length === 0)) {
         cp.pendingInvoiceWrite = undefined;
+      }
+    }
+    if (Array.isArray(plan.taskPlan) && plan.taskPlan.length > 0) {
+      cp.taskPlan = plan.taskPlan;
+    } else if (plan.scratchpad) {
+      const derivedPlan = parseScratchpadTaskPlan(plan.scratchpad);
+      if (derivedPlan && derivedPlan.length > 0) {
+        cp.taskPlan = derivedPlan;
       }
     }
     if (Array.isArray(plan.activeSkills) && plan.activeSkills.length > 0) {

@@ -1,5 +1,5 @@
-import type { AgentQueueItem } from './agentSkills';
-import { normalizeLabel, valuesMatch, type WindowField } from './fieldMap';
+import type { AgentQueueItem } from './agentSkills.ts';
+import { normalizeLabel, valuesMatch, type WindowField } from './fieldMap.ts';
 
 /** Explicit batch orders only. A question, a single invoice or a negative instruction is not a batch. */
 export function isInvoiceBatchOrder(text: string): boolean {

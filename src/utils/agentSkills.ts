@@ -25,6 +25,13 @@ export interface AgentQueueItem {
   note?: string;
 }
 
+export interface AgentTaskStep {
+  id: string;
+  title: string;
+  status: 'pending' | 'active' | 'done' | 'failed' | 'skipped';
+  note?: string;
+}
+
 export interface SkillSelectionContext {
   goal: string;
   details?: string;

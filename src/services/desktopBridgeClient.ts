@@ -109,7 +109,7 @@ export async function renderCoordinateGridOnImage(dataUrl: string): Promise<stri
 
   // Major 100-unit subtle solid lines
   ctx.save();
-  ctx.strokeStyle = 'rgba(14, 165, 233, 0.24)';
+  ctx.strokeStyle = 'rgba(14, 165, 233, 0.25)';
   ctx.lineWidth = 1;
   for (let v = 100; v < 1000; v += 100) {
     const px = Math.round((v / 1000) * w) + 0.5;
@@ -125,13 +125,30 @@ export async function renderCoordinateGridOnImage(dataUrl: string): Promise<stri
     ctx.stroke();
   }
 
+  // Precision crosshair markers at major 200-unit interior intersections (zero text occlusion, dramatic coordinate accuracy!)
+  ctx.strokeStyle = 'rgba(250, 204, 21, 0.62)';
+  ctx.lineWidth = 1.25;
+  const crossArm = Math.max(4, Math.round(w * 0.004));
+  for (let gx = 200; gx <= 800; gx += 200) {
+    const px = Math.round((gx / 1000) * w) + 0.5;
+    for (let gy = 200; gy <= 800; gy += 200) {
+      const py = Math.round((gy / 1000) * h) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(px - crossArm, py);
+      ctx.lineTo(px + crossArm, py);
+      ctx.moveTo(px, py - crossArm);
+      ctx.lineTo(px, py + crossArm);
+      ctx.stroke();
+    }
+  }
+
   // Crisp 25-unit ticks strictly on the 4 outer edges (X top/bottom + Y left/right)
-  ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
+  ctx.strokeStyle = 'rgba(250, 204, 21, 0.9)';
   ctx.lineWidth = 1.5;
   for (let v = 25; v < 1000; v += 25) {
     const px = Math.round((v / 1000) * w) + 0.5;
     const py = Math.round((v / 1000) * h) + 0.5;
-    const tickLen = v % 100 === 0 ? 10 : v % 50 === 0 ? 7 : 4;
+    const tickLen = v % 100 === 0 ? 11 : v % 50 === 0 ? 7 : 4;
     ctx.beginPath();
     ctx.moveTo(px, 0);
     ctx.lineTo(px, tickLen);
@@ -147,8 +164,8 @@ export async function renderCoordinateGridOnImage(dataUrl: string): Promise<stri
   }
 
   // Edge-only coordinate badges (strictly along outer margins — NEVER covering center Excel cells or buttons!)
-  const fontSize = Math.max(10, Math.round(w * 0.0075));
-  const smallFontSize = Math.max(8, Math.round(w * 0.006));
+  const fontSize = Math.max(10, Math.round(w * 0.0078));
+  const smallFontSize = Math.max(8, Math.round(w * 0.0062));
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
@@ -158,7 +175,7 @@ export async function renderCoordinateGridOnImage(dataUrl: string): Promise<stri
     const padX = small ? 2.5 : 3.5;
     const tw = ctx.measureText(text).width + padX * 2;
     const th = fs + 3;
-    ctx.fillStyle = small ? 'rgba(2, 6, 23, 0.68)' : 'rgba(2, 6, 23, 0.82)';
+    ctx.fillStyle = small ? 'rgba(2, 6, 23, 0.72)' : 'rgba(2, 6, 23, 0.86)';
     ctx.fillRect(cx - tw / 2, cy - th / 2, tw, th);
     ctx.fillStyle = small ? '#7dd3fc' : '#fde047';
     ctx.fillText(text, cx, cy + 0.5);
@@ -191,7 +208,7 @@ export async function renderCoordinateGridOnImage(dataUrl: string): Promise<stri
   }
 
   ctx.restore();
-  return canvas.toDataURL('image/jpeg', 0.78);
+  return canvas.toDataURL('image/jpeg', 0.82);
 }
 
 /**
@@ -211,7 +228,23 @@ export async function renderMicroZoomGridOnImage(dataUrl: string): Promise<strin
   ctx.drawImage(img, 0, 0, w, h);
 
   ctx.save();
-  ctx.strokeStyle = 'rgba(250, 204, 21, 0.34)';
+  // Subtle 50-unit micro-guide lines
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.16)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([2, 6]);
+  for (let v = 50; v < 1000; v += 100) {
+    const px = Math.round((v / 1000) * w) + 0.5;
+    const py = Math.round((v / 1000) * h) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(px, 0);
+    ctx.lineTo(px, h);
+    ctx.moveTo(0, py);
+    ctx.lineTo(w, py);
+    ctx.stroke();
+  }
+
+  // Crisp 100-unit dashed lines
+  ctx.strokeStyle = 'rgba(250, 204, 21, 0.42)';
   ctx.lineWidth = 1;
   ctx.setLineDash([4, 4]);
   for (let v = 100; v < 1000; v += 100) {
@@ -229,6 +262,18 @@ export async function renderMicroZoomGridOnImage(dataUrl: string): Promise<strin
   }
   ctx.setLineDash([]);
 
+  // Center reference crosshair at (500,500)
+  const cx500 = Math.round(w * 0.5) + 0.5;
+  const cy500 = Math.round(h * 0.5) + 0.5;
+  ctx.strokeStyle = 'rgba(248, 113, 113, 0.72)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(cx500 - 10, cy500);
+  ctx.lineTo(cx500 + 10, cy500);
+  ctx.moveTo(cx500, cy500 - 10);
+  ctx.lineTo(cx500, cy500 + 10);
+  ctx.stroke();
+
   const fs = Math.max(10, Math.round(w * 0.017));
   ctx.font = `700 ${fs}px ui-monospace, Consolas, monospace`;
   ctx.textAlign = 'center';
@@ -237,15 +282,17 @@ export async function renderMicroZoomGridOnImage(dataUrl: string): Promise<strin
   const drawBadge = (text: string, cx: number, cy: number) => {
     const tw = ctx.measureText(text).width + 6;
     const th = fs + 4;
-    ctx.fillStyle = 'rgba(2, 6, 23, 0.84)';
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.86)';
     ctx.fillRect(cx - tw / 2, cy - th / 2, tw, th);
     ctx.fillStyle = '#fde047';
     ctx.fillText(text, cx, cy + 0.5);
   };
 
-  for (let v = 100; v <= 900; v += 200) {
-    drawBadge(`X${v}`, Math.round((v / 1000) * w), Math.round(h * 0.94));
-    drawBadge(`Y${v}`, Math.max(22, Math.round(w * 0.05)), Math.round((v / 1000) * h));
+  for (let v = 100; v <= 900; v += 100) {
+    if (v % 200 === 0 || v === 100 || v === 900) {
+      drawBadge(`X${v}`, Math.round((v / 1000) * w), Math.round(h * 0.94));
+      drawBadge(`Y${v}`, Math.max(22, Math.round(w * 0.05)), Math.round((v / 1000) * h));
+    }
   }
 
   ctx.restore();

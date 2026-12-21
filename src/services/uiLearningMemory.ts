@@ -1,6 +1,33 @@
 import { ForegroundControlBox, ForegroundWindowRect } from '../utils/agentSkills';
 
-export type LearnedItemKind = 'button' | 'field' | 'tab' | 'menu' | 'shortcut' | 'workflow';
+export type LearnedItemKind =
+  | 'button'
+  | 'field'
+  | 'tab'
+  | 'menu'
+  | 'shortcut'
+  | 'workflow'
+  | 'skill_fix';
+
+export type LearnedMemoryCategoryFilter = 'all' | 'skills' | 'flows' | 'ui';
+
+export function getMemoryCategoryGroup(
+  kind: LearnedItemKind
+): Exclude<LearnedMemoryCategoryFilter, 'all'> {
+  if (kind === 'skill_fix') return 'skills';
+  if (kind === 'shortcut' || kind === 'workflow') return 'flows';
+  return 'ui';
+}
+
+export interface MemoryAutoEvent {
+  id: string;
+  timestamp: string;
+  appKey: string;
+  appName: string;
+  action: 'added' | 'updated' | 'deleted' | 'auto_pruned';
+  label: string;
+  reason: string;
+}
 
 export interface LearnedUiItem {
   id: string;
@@ -17,7 +44,7 @@ export interface LearnedUiItem {
   misses: number;
   /** 0..100 computed confidence score */
   confidence: number;
-  source: 'auto_action' | 'ai_vision' | 'uia_scan' | 'bridge_sync';
+  source: 'auto_action' | 'ai_vision' | 'uia_scan' | 'bridge_sync' | 'skill_correction' | 'user_edited';
   updatedAt: string;
 }
 
@@ -44,6 +71,9 @@ export interface LearningStats {
   appsCount: number;
   totalItems: number;
   totalHits: number;
+  skillFixesCount: number;
+  flowsCount: number;
+  uiElementsCount: number;
 }
 
 export interface AiLearnedInsightInput {
@@ -57,8 +87,10 @@ export interface AiLearnedInsightInput {
 }
 
 const STORAGE_KEY = 'ponte_ai_visual_memory_v2';
+const EVENTS_STORAGE_KEY = 'ponte_ai_memory_events_v1';
 const MAX_APPS = 36;
 const MAX_ITEMS_PER_APP = 35;
+const MAX_AUTO_EVENTS = 40;
 /** Rules and menu paths (no coordinates) get their own room, so clicks never push them out. */
 const MAX_FACTS_PER_APP = 20;
 
@@ -309,7 +341,16 @@ function normalizeLabelKey(label: string): string {
 }
 
 function calcConfidence(hits: number, misses: number, source: LearnedUiItem['source']): number {
-  const base = source === 'uia_scan' ? 78 : source === 'ai_vision' ? 68 : 72;
+  const base =
+    source === 'user_edited'
+      ? 92
+      : source === 'uia_scan'
+      ? 78
+      : source === 'skill_correction'
+      ? 76
+      : source === 'ai_vision'
+      ? 68
+      : 72;
   const score = base + Math.min(26, hits * 6) - misses * 18;
   return Math.max(10, Math.min(99, Math.round(score)));
 }
@@ -324,6 +365,7 @@ function isUsefulUiLabel(raw: string): boolean {
 
 class UiLearningMemoryManager {
   private profiles: Map<string, LearnedAppProfile> = new Map();
+  private autoEvents: MemoryAutoEvent[] = [];
   private dirtyAppKeys: Set<string> = new Set();
   private listeners: Set<() => void> = new Set();
   private cloudSyncHandler: ((profile: LearnedAppProfile) => Promise<void>) | null = null;
@@ -337,15 +379,24 @@ class UiLearningMemoryManager {
     try {
       if (typeof window === 'undefined' || !window.localStorage) return;
       const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as LearnedAppProfile[];
-      if (!Array.isArray(parsed)) return;
-      for (const p of parsed) {
-        if (p && p.appKey && Array.isArray(p.items)) {
-          this.profiles.set(p.appKey, {
-            ...p,
-            items: trimProfileItems(p.items),
-          });
+      if (raw) {
+        const parsed = JSON.parse(raw) as LearnedAppProfile[];
+        if (Array.isArray(parsed)) {
+          for (const p of parsed) {
+            if (p && p.appKey && Array.isArray(p.items)) {
+              this.profiles.set(p.appKey, {
+                ...p,
+                items: trimProfileItems(p.items),
+              });
+            }
+          }
+        }
+      }
+      const rawEvents = window.localStorage.getItem(EVENTS_STORAGE_KEY);
+      if (rawEvents) {
+        const parsedEvents = JSON.parse(rawEvents) as MemoryAutoEvent[];
+        if (Array.isArray(parsedEvents)) {
+          this.autoEvents = parsedEvents.slice(0, MAX_AUTO_EVENTS);
         }
       }
     } catch {
@@ -358,9 +409,32 @@ class UiLearningMemoryManager {
       if (typeof window === 'undefined' || !window.localStorage) return;
       const ordered = this.getAllProfiles().slice(0, MAX_APPS);
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(ordered));
+      window.localStorage.setItem(
+        EVENTS_STORAGE_KEY,
+        JSON.stringify(this.autoEvents.slice(0, MAX_AUTO_EVENTS))
+      );
     } catch {
       // ignore storage quota errors
     }
+  }
+
+  private pushAutoEvent(ev: Omit<MemoryAutoEvent, 'id' | 'timestamp'>) {
+    const entry: MemoryAutoEvent = {
+      id: `ev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: new Date().toISOString(),
+      ...ev,
+    };
+    this.autoEvents = [entry, ...this.autoEvents].slice(0, MAX_AUTO_EVENTS);
+  }
+
+  public getAutoEvents(): MemoryAutoEvent[] {
+    return [...this.autoEvents];
+  }
+
+  public clearAutoEvents() {
+    if (this.autoEvents.length === 0) return;
+    this.autoEvents = [];
+    this.emit();
   }
 
   private emit() {
@@ -460,13 +534,27 @@ class UiLearningMemoryManager {
   public getStats(): LearningStats {
     let totalItems = 0;
     let totalHits = 0;
+    let skillFixesCount = 0;
+    let flowsCount = 0;
+    let uiElementsCount = 0;
     for (const p of this.profiles.values()) {
       totalItems += p.items.length;
       for (const it of p.items) {
         totalHits += it.hits;
+        const group = getMemoryCategoryGroup(it.kind);
+        if (group === 'skills') skillFixesCount++;
+        else if (group === 'flows') flowsCount++;
+        else uiElementsCount++;
       }
     }
-    return { appsCount: this.profiles.size, totalItems, totalHits };
+    return {
+      appsCount: this.profiles.size,
+      totalItems,
+      totalHits,
+      skillFixesCount,
+      flowsCount,
+      uiElementsCount,
+    };
   }
 
   private getOrCreateProfile(
@@ -667,7 +755,17 @@ class UiLearningMemoryManager {
       it.updatedAt = new Date().toISOString();
       changed = true;
       // Auto-evict stale/broken buttons after repeated misses
-      return !(it.misses >= 2 && it.misses > it.hits);
+      const keep = !(it.misses >= 2 && it.misses > it.hits);
+      if (!keep) {
+        this.pushAutoEvent({
+          appKey: profile.appKey,
+          appName: profile.displayName,
+          action: 'auto_pruned',
+          label: it.label,
+          reason: 'Auto-rimossa dopo errori ripetuti sullo schermo',
+        });
+      }
+      return keep;
     });
 
     if (changed) {
@@ -722,13 +820,29 @@ class UiLearningMemoryManager {
     insights: AiLearnedInsightInput[]
   ): number {
     if (!Array.isArray(insights) || insights.length === 0) return 0;
+    const ctx = deriveAppContext(foreground);
     let count = 0;
     for (const ins of insights.slice(0, 6)) {
       if (!ins || !ins.label) continue;
       if (ins.op === 'forget') {
-        if (this.forgetLabel(foreground, ins.label)) count++;
+        if (this.forgetLabel(foreground, ins.label)) {
+          this.pushAutoEvent({
+            appKey: ctx.appKey,
+            appName: ctx.displayName,
+            action: 'deleted',
+            label: ins.label,
+            reason: ins.note || 'Rimossa dall’AI perché errata o obsoleta',
+          });
+          this.emit();
+          count++;
+        }
         continue;
       }
+      const existingProfile = this.profiles.get(ctx.appKey);
+      const normKey = normalizeLabelKey(ins.label);
+      const existedBefore = Boolean(
+        existingProfile && existingProfile.items.some((it) => normalizeLabelKey(it.label) === normKey)
+      );
       const ok = this.learnElement({
         foreground,
         label: ins.label,
@@ -740,7 +854,28 @@ class UiLearningMemoryManager {
         verifiedHit: false,
         replace: ins.op === 'fix',
       });
-      if (ok) count++;
+      if (ok) {
+        if (ins.op === 'fix') {
+          this.pushAutoEvent({
+            appKey: ctx.appKey,
+            appName: ctx.displayName,
+            action: 'updated',
+            label: ins.label,
+            reason: ins.note || 'Corretta dall’AI dopo verifica sullo schermo',
+          });
+          this.emit();
+        } else if (!existedBefore) {
+          this.pushAutoEvent({
+            appKey: ctx.appKey,
+            appName: ctx.displayName,
+            action: 'added',
+            label: ins.label,
+            reason: ins.note || 'Nuova regola o elemento salvato automaticamente',
+          });
+          this.emit();
+        }
+        count++;
+      }
     }
     return count;
   }
@@ -843,6 +978,36 @@ class UiLearningMemoryManager {
       displayName: ctx.displayName,
       hints: [...positions, ...facts],
     };
+  }
+
+  public updateItem(
+    appKey: string,
+    itemId: string,
+    patch: { label?: string; kind?: LearnedItemKind; note?: string }
+  ): boolean {
+    const profile = this.profiles.get(appKey);
+    if (!profile) return false;
+    const idx = profile.items.findIndex((it) => it.id === itemId);
+    if (idx < 0) return false;
+    const prev = profile.items[idx];
+    const nextLabel =
+      patch.label !== undefined ? String(patch.label).trim().slice(0, 96) : prev.label;
+    if (nextLabel.length < 2) return false;
+    const now = new Date().toISOString();
+    profile.items[idx] = {
+      ...prev,
+      label: nextLabel,
+      kind: patch.kind || prev.kind,
+      note: patch.note !== undefined ? String(patch.note).trim().slice(0, 220) : prev.note,
+      source: 'user_edited',
+      misses: 0,
+      confidence: calcConfidence(prev.hits, 0, 'user_edited'),
+      updatedAt: now,
+    };
+    profile.updatedAt = now;
+    this.dirtyAppKeys.add(appKey);
+    this.emit();
+    return true;
   }
 
   public deleteItem(appKey: string, itemId: string) {

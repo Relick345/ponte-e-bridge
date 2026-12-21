@@ -181,6 +181,36 @@ export async function controlDesktopWindow(
   return false;
 }
 
+export type DesktopResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+
+export async function startDesktopWindowResize(edge: DesktopResizeEdge): Promise<boolean> {
+  if (!isRunningInsideStandaloneExe()) return false;
+  try {
+    const resp = await fetch('/desktop/window', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'start_resize', edge }),
+    });
+    if (resp.ok) return true;
+  } catch {
+    // fallback below
+  }
+  try {
+    const bridge = (
+      window as unknown as {
+        pywebview?: { api?: { start_resize?: (e: string) => Promise<{ ok?: boolean }> } };
+      }
+    ).pywebview?.api;
+    if (bridge?.start_resize) {
+      const res = await bridge.start_resize(edge);
+      return Boolean(res?.ok);
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
 export async function saveDesktopRemoteUrls(patch: {
   apiServerUrl?: string;
   updateManifestUrl?: string;

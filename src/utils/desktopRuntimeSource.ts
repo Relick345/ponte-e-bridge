@@ -2601,12 +2601,32 @@ class DesktopBridgeApi:
                 "titles": titles_acted[:10],
             }
 
+        def _force_foreground_window(target_hwnd: int) -> bool:
+            try:
+                if user32.IsIconic(target_hwnd):
+                    user32.ShowWindow(target_hwnd, SW_RESTORE)
+                cur_fg = user32.GetForegroundWindow()
+                cur_tid = user32.GetWindowThreadProcessId(cur_fg, None) if cur_fg else 0
+                tgt_tid = user32.GetWindowThreadProcessId(target_hwnd, None)
+                attached = False
+                if cur_tid and tgt_tid and cur_tid != tgt_tid:
+                    attached = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
+                try:
+                    user32.BringWindowToTop(target_hwnd)
+                    user32.SetForegroundWindow(target_hwnd)
+                finally:
+                    if attached:
+                        user32.AttachThreadInput(cur_tid, tgt_tid, False)
+                return bool(user32.GetForegroundWindow() == target_hwnd)
+            except Exception:
+                return False
+
         if act == "maximize":
             for w in selected:
                 try:
                     hwnd = int(w["hwnd"])
                     user32.ShowWindow(hwnd, SW_MAXIMIZE)
-                    user32.SetForegroundWindow(hwnd)
+                    _force_foreground_window(hwnd)
                 except Exception:
                     pass
             return {
@@ -2618,16 +2638,12 @@ class DesktopBridgeApi:
 
         if act in ("focus", "restore"):
             hwnd = int(selected[0]["hwnd"])
-            try:
-                if user32.IsIconic(hwnd):
-                    user32.ShowWindow(hwnd, SW_RESTORE)
-                user32.SetForegroundWindow(hwnd)
-            except Exception:
-                pass
+            verified_fg = _force_foreground_window(hwnd)
             return {
                 "ok": True,
                 "action": "focus",
                 "actedCount": 1,
+                "verifiedForeground": verified_fg,
                 "titles": [selected[0]["title"]],
             }
 
@@ -2636,9 +2652,7 @@ class DesktopBridgeApi:
 
             hwnd = int(selected[0]["hwnd"])
             try:
-                if user32.IsIconic(hwnd):
-                    user32.ShowWindow(hwnd, SW_RESTORE)
-                user32.SetForegroundWindow(hwnd)
+                _force_foreground_window(hwnd)
 
                 class _MonitorInfo(ctypes.Structure):
                     _fields_ = [

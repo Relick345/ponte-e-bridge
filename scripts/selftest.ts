@@ -171,6 +171,7 @@ check('EnumChildWindows resta il percorso veloce per le app classiche', generate
 check('Estrazione .p7m presente nel runtime Python', generatedPy.includes('_extract_xml_from_p7m') && generatedPy.includes('_parse_p7m_fatturapa'));
 check('Scrittura Excel COM preserva gli zeri iniziali (NumberFormat testo)', generatedPy.includes("NumberFormat = '@'"));
 check('Nessun handler di route duplicato nel router do_POST', (generatedPy.match(/elif route == "\/files\/read":/g) || []).length === 1);
+check('Attivazione finestra primo piano Win32 verificata (_force_foreground_window + AttachThreadInput)', generatedPy.includes('def _force_foreground_window') && generatedPy.includes('AttachThreadInput') && generatedPy.includes('verifiedForeground'));
 
 const generatedLauncher = buildLauncherBootPy();
 check('launcher_boot.py generato correttamente', generatedLauncher.includes('app_desktop.py') && generatedLauncher.length > 500);
@@ -184,6 +185,12 @@ check('Skill Excel attivata per un obiettivo su Excel Desktop', skillSelectionEx
 
 const skillSelectionRdp = selectActiveSkillPlugins({ goal: 'Inserisci i dati in Buffetti e-Bridge via Remote Desktop' });
 check('Skill e-Bridge/RDP attivata per un obiettivo su Remote Desktop', skillSelectionRdp.activeSkillIds.includes('skill_buffetti_ebridge_contabilita'));
+check(
+  'Protocollo universale primo piano + memoria auto-correttiva sempre attivi',
+  skillSelectionRdp.promptBlock.includes('PROTOCOLLO UNIVERSALE') &&
+    skillSelectionRdp.promptBlock.includes('op:"fix"') &&
+    skillSelectionRdp.promptBlock.includes('op:"forget"')
+);
 check('Il prompt composto non contiene mai un rifiuto pre-scritto', !skillSelectionRdp.promptBlock.toLowerCase().includes('non posso'));
 
 // Substring false positives: "attiva" used to match iva, "scadenza" matched the accounting

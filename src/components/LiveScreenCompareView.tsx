@@ -5,6 +5,9 @@ import {
   Brain,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Circle,
   ClipboardCheck,
   Columns2,
   FileSearch,
@@ -24,9 +27,9 @@ import {
   RefreshCw,
   Save,
   ShieldCheck,
+  SkipForward,
   SlidersHorizontal,
   Square,
-  Trash2,
   Upload,
   Volume2,
   VolumeX,
@@ -67,8 +70,10 @@ import {
 import {
   LearnedAppProfile,
   LearningStats,
+  MemoryAutoEvent,
   uiLearningMemory,
 } from '../services/uiLearningMemory';
+import { MemoryInspectorModal } from './MemoryInspectorModal';
 
 import { isInvoiceBatchOrder } from '../utils/invoiceWorkflow';
 
@@ -129,21 +134,21 @@ const SPEED_MODE_OPTIONS: Array<{
   },
   {
     key: 'normal',
-    label: 'Normale',
-    desc: 'Bilanciata 99,99%: velocità e precisione contabile con verifica continua',
+    label: 'Turbo Intelligente',
+    desc: 'Consigliata: scorciatoie prima, micro-zoom 4× solo su icone piccole, passo-passo verificato',
     Icon: Gauge,
   },
   {
     key: 'fast',
     label: 'Veloce',
-    desc: 'Rapida 99,99%: modifica a blocchi veloci + controllo finale Full HD',
+    desc: 'Rapida 99,99%: azioni a blocchi fulminei + controllo finale Full HD',
     Icon: Zap,
   },
 ];
 
 const SPEED_MODE_LABEL_MAP: Record<RdpSpeed, string> = {
   safe: 'Sicura 100%',
-  normal: 'Normale',
+  normal: 'Turbo Intelligente',
   fast: 'Veloce',
 };
 
@@ -228,17 +233,22 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   isScreenSharingRef.current = isScreenSharing;
 
   const [showMemoryModal, setShowMemoryModal] = useState(false);
+  const [expandStepList, setExpandStepList] = useState(false);
   const [learnedProfiles, setLearnedProfiles] = useState<LearnedAppProfile[]>(() =>
     uiLearningMemory.getAllProfiles()
   );
   const [learningStats, setLearningStats] = useState<LearningStats>(() =>
     uiLearningMemory.getStats()
   );
+  const [memoryAutoEvents, setMemoryAutoEvents] = useState<MemoryAutoEvent[]>(() =>
+    uiLearningMemory.getAutoEvents()
+  );
 
   useEffect(() => {
     const syncMem = () => {
       setLearnedProfiles(uiLearningMemory.getAllProfiles());
       setLearningStats(uiLearningMemory.getStats());
+      setMemoryAutoEvents(uiLearningMemory.getAutoEvents());
     };
     syncMem();
     return uiLearningMemory.subscribe(syncMem);
@@ -1894,6 +1904,83 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
           </div>
         )}
 
+        {/* Mini-lista compatta live in alto: scaletta degli step pianificati e spuntati in tempo reale */}
+        {autonomousCp && Array.isArray(autonomousCp.taskPlan) && autonomousCp.taskPlan.length > 0 && (() => {
+          const steps = autonomousCp.taskPlan!;
+          const doneCount = steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
+          const visibleSteps = expandStepList ? steps : steps.slice(0, 6);
+          const hasHidden = steps.length > 6;
+          return (
+            <div className="border-t border-slate-200/80 dark:border-slate-800/80 px-4 py-2 bg-slate-50/75 dark:bg-slate-950/35">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <div className="flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                  <ListOrdered className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  <span className="font-semibold text-slate-800 dark:text-slate-100">
+                    Scaletta step
+                  </span>
+                  <span aria-hidden="true" className="text-slate-400">·</span>
+                  <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {doneCount}/{steps.length} completati
+                  </span>
+                </div>
+                {hasHidden && (
+                  <button
+                    type="button"
+                    onClick={() => setExpandStepList((v) => !v)}
+                    className="flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap shrink-0"
+                  >
+                    {expandStepList ? (
+                      <>
+                        Mostra meno <ChevronUp className="h-3 w-3" />
+                      </>
+                    ) : (
+                      <>
+                        Tutti ({steps.length}) <ChevronDown className="h-3 w-3" />
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+
+              <ol className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px]">
+                {visibleSteps.map((st, idx) => (
+                  <li
+                    key={st.id || idx}
+                    title={st.note || st.title}
+                    className={`flex items-center gap-1.5 min-w-0 max-w-full ${
+                      st.status === 'done'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : st.status === 'active'
+                        ? 'text-indigo-700 dark:text-indigo-300 font-semibold'
+                        : st.status === 'failed'
+                        ? 'text-red-600 dark:text-red-400 font-medium'
+                        : st.status === 'skipped'
+                        ? 'text-slate-400 dark:text-slate-500 line-through'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {st.status === 'done' ? (
+                      <Check className="h-3.5 w-3.5 shrink-0" />
+                    ) : st.status === 'active' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    ) : st.status === 'failed' ? (
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    ) : st.status === 'skipped' ? (
+                      <SkipForward className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <Circle className="h-3 w-3 shrink-0 opacity-60" />
+                    )}
+                    <span className="font-mono tabular-nums text-[10.5px] opacity-75 shrink-0">
+                      {idx + 1}.
+                    </span>
+                    <span className="truncate max-w-[260px]">{st.title}</span>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          );
+        })()}
+
         {/* Coda multi-fattura/file: visibile solo quando l'agente sta lavorando un batch (2+ elementi) */}
         {autonomousCp && Array.isArray(autonomousCp.queueState) && autonomousCp.queueState.length > 0 && (
           <div className="border-t border-slate-100 dark:border-slate-800/80 px-4 py-2.5 bg-slate-50/60 dark:bg-slate-950/25">
@@ -2354,164 +2441,19 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         </div>
       </div>
 
-      {/* Adaptive Visual Learning Memory Viewer Modal */}
+      {/* Categorized, Editable & Self-Correcting Skill & UI Memory Modal */}
       {showMemoryModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 backdrop-blur-[2px] p-4">
-          <div className="w-full max-w-2xl max-h-[82vh] flex flex-col rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400">
-                  <Brain className="h-5 w-5" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Memoria Visiva & Operativa Appresa
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Più usi l’app, più l’AI ricorda tasti, campi e flussi (adattati automaticamente alla finestra).
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowMemoryModal(false)}
-                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-3 divide-x divide-slate-100 dark:divide-slate-800 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-center">
-              <div className="py-2.5 px-3">
-                <div className="text-base font-bold font-mono text-slate-900 dark:text-slate-100">
-                  {learningStats.appsCount}
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">App / Siti conosciuti</div>
-              </div>
-              <div className="py-2.5 px-3">
-                <div className="text-base font-bold font-mono text-indigo-600 dark:text-indigo-400">
-                  {learningStats.totalItems}
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Tasti e regole appresi</div>
-              </div>
-              <div className="py-2.5 px-3">
-                <div className="text-base font-bold font-mono text-emerald-600 dark:text-emerald-400">
-                  {learningStats.totalHits}
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Conferme verificate</div>
-              </div>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-5 space-y-4">
-              {learnedProfiles.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center">
-                  <Brain className="h-8 w-8 mx-auto text-slate-300 dark:text-slate-600 mb-2" />
-                  <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-                    La memoria è pronta ad apprendere
-                  </p>
-                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                    Appena usi l’AI su Agenzia delle Entrate, Buffetti e-Bridge, Chrome, YouTube o Windows, memorizzerà automaticamente ogni tasto, campo e scorciatoia verificati e li sincronizzerà nel tuo account.
-                  </p>
-                </div>
-              ) : (
-                learnedProfiles.map((profile) => (
-                  <div
-                    key={profile.appKey}
-                    className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden"
-                  >
-                    <div className="flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                          {profile.displayName}
-                        </span>
-                        <span className="rounded bg-slate-200/80 dark:bg-slate-700 px-1.5 py-0.5 text-[10px] font-mono text-slate-600 dark:text-slate-300">
-                          {profile.items.length} elementi
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          uiLearningMemory.deleteAppProfile(profile.appKey);
-                          onDeleteLearnedApp?.(profile.appKey);
-                          if (bridgeStatus.connected) {
-                            postBridgeAction('/ui/forget-location', {
-                              appKey: profile.appKey,
-                              label: '',
-                            }).catch(() => {});
-                          }
-                        }}
-                        title="Dimentica questa app"
-                        className="flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-slate-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                        Svuota
-                      </button>
-                    </div>
-                    <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                      {profile.items.map((item) => (
-                        <div
-                          key={item.id}
-                          className="flex items-start justify-between gap-3 px-3.5 py-2.5 text-xs hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-medium text-slate-900 dark:text-slate-100">
-                                {item.label}
-                              </span>
-                              <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300">
-                                {item.kind === 'button'
-                                  ? 'Pulsante'
-                                  : item.kind === 'field'
-                                  ? 'Campo'
-                                  : item.kind === 'tab'
-                                  ? 'Scheda'
-                                  : item.kind === 'menu'
-                                  ? 'Menu'
-                                  : item.kind === 'shortcut'
-                                  ? 'Scorciatoia'
-                                  : 'Flusso'}
-                              </span>
-                              {typeof item.x === 'number' && typeof item.y === 'number' && (
-                                <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                                  ({item.x},{item.y})
-                                  {typeof item.relX === 'number' ? ' · adattivo' : ''}
-                                </span>
-                              )}
-                              <span className="font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
-                                {item.confidence}% · {item.hits} usi
-                              </span>
-                            </div>
-                            {item.note && (
-                              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                                {item.note}
-                              </p>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              uiLearningMemory.deleteItem(profile.appKey, item.id);
-                              if (bridgeStatus.connected) {
-                                postBridgeAction('/ui/forget-location', {
-                                  appKey: profile.appKey,
-                                  label: item.label,
-                                }).catch(() => {});
-                              }
-                            }}
-                            title="Rimuovi elemento"
-                            className="rounded p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 shrink-0"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        </div>
+        <MemoryInspectorModal
+          profiles={learnedProfiles}
+          stats={learningStats}
+          autoEvents={memoryAutoEvents}
+          bridgeConnected={bridgeStatus.connected}
+          onClose={() => setShowMemoryModal(false)}
+          onDeleteApp={(appKey) => onDeleteLearnedApp?.(appKey)}
+          onForgetBridgeLocation={(appKey, label) => {
+            postBridgeAction('/ui/forget-location', { appKey, label }).catch(() => {});
+          }}
+        />
       )}
     </div>
   );
