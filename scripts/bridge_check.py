@@ -61,4 +61,34 @@ out["rdp_type"] = list(keys)
 keys.clear()
 api.execute_type("100,00", True, True, force_paste=True)
 out["rdp_paste"] = list(keys)
+
+# The page-goes-blue bug: a click that missed the field must never end in Ctrl+A.
+app.time.sleep = lambda s: None
+chrome = {"processName": "chrome.exe", "isBrowser": True, "title": "Prova - Google Chrome"}
+api._get_foreground_info = lambda: chrome
+
+
+def run(focus, fn):
+    api._focused_control_type_id = lambda: focus
+    keys.clear()
+    res = fn()
+    return {"ok": res.get("ok"), "missed": bool(res.get("focusMissed")), "keys": list(keys)}
+
+
+DOCUMENT, EDIT = 50030, 50004
+out["page"] = {
+    "type_missed": run(DOCUMENT, lambda: api.execute_type("Rossi", True)),
+    "type_field": run(EDIT, lambda: api.execute_type("Rossi", True)),
+    "read_missed": run(DOCUMENT, lambda: api.execute_read_selection()),
+    "keys_missed": run(DOCUMENT, lambda: api.execute_keys(["ctrl", "a"])),
+    "keys_field": run(EDIT, lambda: api.execute_keys(["ctrl", "a"])),
+    "sequence_missed": run(DOCUMENT, lambda: api.execute_key_sequence([{"keys": ["ctrl", "a"]}, {"text": "x"}])),
+}
+own = lambda title, proc: api._is_self_hwnd(1, 1, title, proc)
+out["self"] = {
+    "studio_tab": own("Ponte FatturaPA — Workspace e-Bridge | Google AI Studio - Google Chrome", "chrome.exe"),
+    "pages_tab": own("Ponte e-Bridge - Google Chrome", "chrome.exe"),
+    "app_mode": own("Ponte e-Bridge", "msedge.exe"),
+    "exe": own("qualsiasi", "Ponte_eBridge.exe"),
+}
 print(json.dumps(out))

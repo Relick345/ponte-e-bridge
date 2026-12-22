@@ -4,7 +4,7 @@ import { browserRecipe } from '../utils/browserRecipes';
 import { compareXmlInvoice, invoiceQueuePage, mergeInvoiceQueue, type XmlInvoiceHeader } from '../utils/invoiceWorkflow';
 import { ControlMode, RdpSpeed } from '../types/invoice';
 import { AgentQueueItem, AgentTaskStep, ForegroundControlBox, ForegroundWindowRect } from '../utils/agentSkills';
-import { formatFieldMapForModel, valuesMatch, type WindowFieldMap } from '../utils/fieldMap';
+import { formatFieldMapForModel, normalizeLabel, valuesMatch, type WindowFieldMap } from '../utils/fieldMap';
 import { CropBoundsNorm, mapCropLocalToGlobal } from '../utils/microZoomMath';
 import { resolveApiUrl } from './apiConfig';
 import { compareInvoice, fillFields, readFormInFront, type FormIo } from './formRunner';
@@ -54,7 +54,7 @@ export function resolveControlTarget(
   act: AgentActionItem,
   controls: ForegroundControlBox[]
 ): { action: AgentActionItem; error?: string } {
-  if (!act.targetId) return { action: act };
+  if (!act.targetId) return { action: snapToControl(act, controls) };
   const wanted = String(act.targetId).trim().toLowerCase();
   const ctrl = controls.find((c) => String(c.id).toLowerCase() === wanted);
   if (!ctrl) {
@@ -73,6 +73,41 @@ export function resolveControlTarget(
       label: isIrreversibleLabel(ctrl.text) ? ctrl.text : act.label || ctrl.text || ctrl.className,
     },
   };
+}
+
+const CLICKABLE = /button|edit|combo|check|radio|link|menuitem|tabitem|listitem|treeitem/i;
+const SNAP_ACTIONS = new Set(['click', 'zoom_click', 'click_and_type', 'hover']);
+const words = (s: string) => normalizeLabel(s).split(' ').filter((w) => w.length > 1);
+
+/**
+ * The model's x,y come from looking at a picture; Windows knows the real boxes. When the point clearly means
+ * one of them, use that box. Otherwise the action is returned as is (and gets a micro-zoom check later).
+ */
+export function snapToControl(act: AgentActionItem, controls: ForegroundControlBox[]): AgentActionItem {
+  if (!SNAP_ACTIONS.has(act.type) || typeof act.x !== 'number' || typeof act.y !== 'number') return act;
+  const { x, y } = act;
+  const typing = act.type === 'click_and_type';
+  // Distance from the point to the edge of the box: 0 = inside.
+  const gap = (c: ForegroundControlBox) => Math.hypot(Math.max(0, Math.abs(x - c.x) - c.w / 2), Math.max(0, Math.abs(y - c.y) - c.h / 2));
+  const boxes = controls.filter(
+    (c) =>
+      c.enabled !== false && c.h <= 80 && c.w <= 500 &&
+      (typing ? /edit|combo/i : CLICKABLE).test(c.className) &&
+      // Never turn a harmless click into a Save or a Delete.
+      (!isIrreversibleLabel(c.text) || isIrreversibleLabel(act.label))
+  );
+  const wanted = new Set(words(act.label));
+  // The text of a classic Win32 box ("c12") is its value, not its name.
+  const score = (c: ForegroundControlBox) => {
+    const own = typing && !/^u/i.test(c.id) ? [] : words(c.text);
+    return own.length && own.every((w) => wanted.has(w)) ? own.length : 0;
+  };
+  const near = boxes.filter((c) => gap(c) <= 60 && score(c) > 0).sort((a, b) => score(b) - score(a) || gap(a) - gap(b));
+  const inside = boxes.filter((c) => gap(c) === 0).sort((a, b) => a.w * a.h - b.w * b.h);
+  const edge = boxes.filter((c) => gap(c) <= 14).sort((a, b) => gap(a) - gap(b));
+  const hit = near[0] || inside[0] || (typing ? edge[0] : undefined);
+  if (!hit) return act;
+  return { ...act, targetId: hit.id, x: hit.x, y: hit.y, type: act.type === 'zoom_click' ? 'click' : act.type };
 }
 
 type WindowSnapshot = { hwnd?: number; title?: string; processName?: string; rect?: ForegroundWindowRect };
@@ -621,7 +656,7 @@ async function resolveMicroZoomCoords(
   coarseY: number,
   targetDescription: string,
   deps: AutonomousEngineDeps
-): Promise<{ x: number; y: number; zoomed: boolean; confidence: number }> {
+): Promise<{ x: number; y: number; zoomed: boolean; confidence: number; absent?: boolean }> {
   const cropRes = await deps.postBridgeAction(
     '/screen/crop',
     { x: coarseX, y: coarseY, radius: 120 },
@@ -651,6 +686,8 @@ async function resolveMicroZoomCoords(
     y: Number.isFinite(coarseY) ? coarseY : fallback.y,
     zoomed: false,
     confidence: located?.confidence || 0.4,
+    // The zoomed picture was read and the target is not there (as opposed to: the check was not available).
+    absent: Boolean(located && !located.found),
   };
 }
 
@@ -698,6 +735,11 @@ interface ActionExecutionResult {
   /** Form map read by this action: the ids the model will use next. */
   formMap?: WindowFieldMap;
   settledInfo?: { settled: boolean; sawChange: boolean; waitedMs: number; interrupted: boolean };
+}
+
+/** A point given by Windows, or read from the form itself, needs no second look. */
+function isExactPoint(action: AgentActionItem, form?: WindowFieldMap): boolean {
+  return Boolean(action.targetId) || Boolean(form?.fields.some((f) => Math.abs(f.x - action.x!) <= 4 && Math.abs(f.y - action.y!) <= 4));
 }
 
 async function executeSingleAgentAction(
@@ -1163,30 +1205,38 @@ async function executeSingleAgentAction(
   }
 
   if (action.type === 'click_and_type') {
-    const x = Number(action.x ?? 0);
-    const y = Number(action.y ?? 0);
-    const useTriple = Boolean(action.tripleClick);
-    callbacks.onTargetLocated?.({ x, y, label, ok: true });
-    const cRes = await deps.postBridgeAction('/action/click', {
-      x,
-      y,
-      tripleClick: useTriple,
-      speed: speedMode,
-    });
-    if (!cRes.ok) {
-      return { ok: false, detail: `Errore click (${x},${y}): ${cRes.error || ''}` };
+    let x = Number(action.x ?? 0);
+    let y = Number(action.y ?? 0);
+    let zoomed = isExactPoint(action, lastFormMap);
+    let tRes: Awaited<ReturnType<typeof deps.postBridgeAction>> = { ok: false };
+    // Second round only when Windows says the first click missed the field.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!zoomed) {
+        const refined = await resolveMicroZoomCoords(x, y, `casella di testo: ${label}`, deps);
+        if (refined.absent) return { ok: false, detail: `Campo "${label}" non trovato vicino a (${x},${y}): niente scritto.` };
+        ({ x, y } = refined);
+        zoomed = true;
+      }
+      if (callbacks.shouldStopOrPause() !== 'none') return { ok: false, detail: 'Fermato prima di scrivere.' };
+      callbacks.onTargetLocated?.({ x, y, label, ok: true });
+      const cRes = await deps.postBridgeAction('/action/click', { x, y, speed: speedMode });
+      if (!cRes.ok) {
+        return { ok: false, detail: `Errore click (${x},${y}): ${cRes.error || ''}` };
+      }
+      await deps.sleep(timings.clickSettleMs);
+      tRes = await deps.postBridgeAction('/action/type', {
+        text: String(action.text ?? ''),
+        // The bridge empties only the focused field, so a triple click (which grabs page text on a miss) is not needed.
+        replaceExisting: action.replaceExisting !== false,
+        pressTabAfter: Boolean(action.pressTabAfter && !action.pressEnter),
+        pressEnter: Boolean(action.pressEnter),
+        speed: speedMode,
+        useUnicode: Boolean(action.useUnicode),
+        excelSafe: true,
+      });
+      if (!tRes.focusMissed) break;
+      zoomed = false;
     }
-    await deps.sleep(timings.clickSettleMs);
-    const tRes = await deps.postBridgeAction('/action/type', {
-      text: String(action.text ?? ''),
-      // When tripleClick selected the field text cleanly, avoid Ctrl+A on the whole page!
-      replaceExisting: useTriple ? false : action.replaceExisting !== false,
-      pressTabAfter: Boolean(action.pressTabAfter && !action.pressEnter),
-      pressEnter: Boolean(action.pressEnter),
-      speed: speedMode,
-      useUnicode: Boolean(action.useUnicode),
-      excelSafe: true,
-    });
     // Field hit through a Windows control id: re-read its real value, exact check with no screenshot.
     if (tRes.ok && action.targetId && !action.pressEnter) {
       await deps.sleep(60);
@@ -1203,7 +1253,7 @@ async function executeSingleAgentAction(
     return {
       ok: tRes.ok,
       detail: tRes.ok
-        ? `Scritto "${String(action.text ?? '').slice(0, 36)}" a (${x},${y})${useTriple ? ' [3x]' : ''}`
+        ? `Scritto "${String(action.text ?? '').slice(0, 36)}" a (${x},${y})`
         : `Errore scrittura: ${tRes.error || ''}`,
       usedUnicode: Boolean(tRes.usedUnicode),
       resolvedCoords: { x, y },
@@ -1241,8 +1291,14 @@ async function executeSingleAgentAction(
   }
 
   if (action.type === 'click') {
-    const x = Number(action.x ?? 0);
-    const y = Number(action.y ?? 0);
+    let x = Number(action.x ?? 0);
+    let y = Number(action.y ?? 0);
+    if (!isExactPoint(action, lastFormMap)) {
+      const refined = await resolveMicroZoomCoords(x, y, label, deps);
+      if (refined.absent) return { ok: false, detail: `"${label}" non è vicino a (${x},${y}): nessun click. Riguarda lo screenshot.` };
+      if (callbacks.shouldStopOrPause() !== 'none') return { ok: false, detail: 'Fermato prima del click.' };
+      ({ x, y } = refined);
+    }
     callbacks.onTargetLocated?.({ x, y, label, ok: true });
     const cRes = await deps.postBridgeAction('/action/click', {
       x,

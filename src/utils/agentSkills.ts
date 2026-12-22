@@ -87,7 +87,7 @@ const SKILL_COGNITIVE_ARCHITECT: AgentSkillPlugin = {
 - Ordine di velocità: 1) scorciatoie tastiera / key_sequence; 2) targetId dalla lista CONTROLLI o MEMORIA APPRESA; 3) x,y dallo screenshot (zoom_click se piccolo).
 - REGOLA DEL SALTO: in uno step concatena solo azioni che NON cambiano la schermata (click campo + testo + Tab). L'ULTIMA azione è l'unica che può aprire/cambiare pagina, scheda, finestra o app (Invio su ricerca, link, focus). Poi STOP: lo step dopo parte da uno screenshot nuovo.
 - PLAN->ACT->VERIFY: scratchpad [DIFF] Campo: "vecchio"->"nuovo"; [OK] solo dopo verifica.
-- SELF-HEAL: se Δ0% o bersaglio mancato cambia SUBITO tecnica (zoom_click, tripleClick, focus, shortcut, useUnicode, wait_until_settled).`,
+- SELF-HEAL: se Δ0% o bersaglio mancato cambia SUBITO tecnica (zoom_click, focus, shortcut, useUnicode, wait_until_settled).`,
 };
 
 const SKILL_CONTINUOUS_LEARNING_MEMORY: AgentSkillPlugin = {
@@ -111,7 +111,7 @@ const SKILL_PRECISION_GROUNDING: AgentSkillPlugin = {
   prompt: `[SKILL: PRECISIONE PIXEL]
 - Griglia 0..1000 ai bordi; cerchio rosso + freccia = CURSORE REALE (cursorPos).
 - Bersaglio nella lista CONTROLLI -> targetId (centro esatto, niente stima). Altrimenti tasti piccoli, icone, X, checkbox, schede, celle dense -> zoom_click / zoom_set_cell con label descrittiva.
-- Sostituire testo in moduli web/e-Bridge/RDP: click_and_type (in RDP il campo viene svuotato da solo); tripleClick:true se Ctrl+A rischia di prendere la pagina.
+- Sostituire testo in moduli web/e-Bridge/RDP: click_and_type (svuota da solo il campo cliccato). MAI Ctrl+A a mano, MAI triplo click su una pagina.
 - key_sequence(steps:[{keys:["ctrl","l"]},{text:"..."},{keys:["enter"]}]) = catena tastiera in 1 step. hover(x,y,label) per menu o per puntare Salva senza cliccare.
 - scroll: (x,y) DENTRO il pannello da scorrere (affiancati: sinistra x<450, destra x>550).
 - useUnicode=true per accenti/simboli (àèéìòù€) e su Remote Desktop.`,
@@ -255,7 +255,7 @@ const SKILL_BROWSER_AND_GOOGLE_SUITE: AgentSkillPlugin = {
   * Vai a URL/cerca: key_sequence Ctrl+L -> testo -> Enter.
   * Schede: Ctrl+T nuova, Ctrl+W chiudi, Ctrl+Shift+T riapri chiusa, Ctrl+Tab / Ctrl+Shift+Tab prossima/precedente, Ctrl+1..8 scheda N, Ctrl+9 ultima.
   * Navigazione & strumenti: Alt+Left indietro, Alt+Right avanti, F5 ricarica, Ctrl+F trova nella pagina (Invio/Shift+Invio scorre, Esc chiude), Ctrl+J Download, Ctrl+H Cronologia, Ctrl+P stampa/salva PDF, F11 schermo intero browser, Ctrl++ / Ctrl+- / Ctrl+0 zoom.
-  * Input web: clicca dentro l'input (zoom_click o tripleClick:true per sostituire in sicurezza); MAI Ctrl+A sulla pagina intera!
+  * Input web: clicca dentro l'input con click_and_type; MAI Ctrl+A sulla pagina intera!
 - YOUTUBE (TASTI PLAYER ISTANTANEI — 100% PRECISI!):
   * Ricerca: browser_search(target:"youtube",text:query). Sul nuovo elenco apri il primo video organico richiesto, saltando inserzioni; verifica titolo e player nel nuovo screenshot. youtube_fullscreen usa il controllo del player, anche se il focus era nella ricerca. Verifica il risultato prima di done.
   * F = schermo intero (NO click cieco sull'iconcina! Assicurati solo che il focus non sia nella barra Cerca).
@@ -419,9 +419,9 @@ export function buildReflexionDirective(
 
   const escalationBlock =
     stuckCount >= 2
-      ? `🚨 REFLEXION ATTIVA (${stuckCount} step senza avanzamento): VIETATO ripetere le stesse coordinate/azione! Diagnostica la causa in "thought" e cambia tecnica: zoom_click / zoom_set_cell, tripleClick, hover, key_sequence, read_selection, manage_window(focus), useUnicode=true, wait_until_settled o shortcut tastiera.`
+      ? `🚨 REFLEXION ATTIVA (${stuckCount} step senza avanzamento): VIETATO ripetere le stesse coordinate/azione! Diagnostica la causa in "thought" e cambia tecnica: zoom_click / zoom_set_cell, hover, key_sequence, read_selection, manage_window(focus), useUnicode=true, wait_until_settled o shortcut tastiera.`
       : stuckCount === 1
-      ? `⚠️ Step precedente Δ0%: valuta zoom_click, tripleClick, manage_window(focus), key_sequence, useUnicode=true o wait_until_settled.`
+      ? `⚠️ Step precedente Δ0%: valuta zoom_click, manage_window(focus), key_sequence, useUnicode=true o wait_until_settled.`
       : '';
 
   return [escalationBlock, memoryBlock].filter(Boolean).join('\n');

@@ -1330,7 +1330,7 @@ ${body.continuousLoop === true ? INVOICE_CYCLE_INSTRUCTIONS : ''}
 - excel_set_cell: {type,label,x,y,text,cellRef?(SOLO Excel Desktop, MAI browser!),confirmKey?:"enter"|"tab"|"down"|"none",useUnicode?}
 - zoom_set_cell / zoom_click: {type,label(descrizione visiva!),x,y,text?,doubleClick?,tripleClick?,rightClick?,confirmKey?,useUnicode?} (Micro-Zoom 4x sub-pixel per tasti piccoli, icone, X, celle!)
 - hover: {type,label,x,y} (sposta il cursore in modo fluido SENZA cliccare: per menu a tendina hover o per posizionare il mouse sul tasto Salva in modalità Chiedi conferma!)
-- click_and_type: {type,label,x,y,text,replaceExisting?,tripleClick?:false,pressEnter?,pressTabAfter?,useUnicode?} (imposta tripleClick:true per selezionare SOLO il testo del campo in web/e-Bridge/RDP senza rischiare Ctrl+A sull'intera pagina!)
+- click_and_type: {type,label,x,y,text,replaceExisting?,pressEnter?,pressTabAfter?,useUnicode?} (svuota SOLO il campo cliccato e scrive. Se il click manca il campo non scrive niente e lo dice.)
 - click: {type,label,x,y,doubleClick?,tripleClick?,rightClick?}
 - targetId (su click / zoom_click / click_and_type / hover / zoom_set_cell): se il bersaglio è nella lista CONTROLLI qui sotto, passa targetId:"c3" invece di stimare x,y — il click va al centro ESATTO dato da Windows, senza Micro-Zoom. Usa x,y solo per ciò che non è nella lista. Gli id valgono solo per questo step.
 - drag: {type,label,fromX,fromY,toX,toY,duration?:0.3}

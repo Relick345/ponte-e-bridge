@@ -1544,6 +1544,42 @@ class DesktopBridgeApi:
         except Exception:
             return 0
 
+    def _focus_is_text(self, fg: dict):
+        """True = il focus e' in un campo di testo, False = no, None = non si sa."""
+        ctrl_type = 0
+        # Dopo un click il browser aggiorna il focus con un attimo di ritardo.
+        for attempt in range(5 if fg.get("isBrowser") else 1):
+            if attempt:
+                time.sleep(0.06)
+            ctrl_type = self._focused_control_type_id()
+            if ctrl_type in self._UIA_TEXT_INPUT_TYPE_IDS:
+                return True
+        return False if ctrl_type else None
+
+    def _select_field_text(self, fg: dict, gap: float) -> bool:
+        """Seleziona il testo del SOLO campo attivo. Unico punto dell'app che preme Ctrl+A per conto suo:
+        se il click ha mancato il campo non preme niente, altrimenti si selezionerebbe tutta la pagina."""
+        proc = str(fg.get("processName") or "").lower()
+        # In Remote Desktop UIA vede solo il contenitore: si seleziona la riga del campo, mai la pagina.
+        state = None if proc == "mstsc.exe" else self._focus_is_text(fg)
+        if state is False or (state is None and proc in ("taskmgr.exe", "explorer.exe", "systemsettings.exe")):
+            return False
+        if state:
+            pyautogui.hotkey("ctrl", "a")
+        else:
+            pyautogui.press("end")
+            time.sleep(gap)
+            pyautogui.hotkey("shift", "home")
+        time.sleep(gap)
+        return True
+
+    def _blocks_select_all(self, keys: list) -> bool:
+        """Ctrl+A chiesto dall'AI in un browser senza un campo attivo: selezionerebbe tutta la pagina."""
+        if set(keys) != {"ctrl", "a"}:
+            return False
+        fg = self._get_foreground_info()
+        return bool(fg.get("isBrowser") and not fg.get("isExcel") and not self._focus_is_text(fg))
+
     def _ensure_uia(self):
         """COM objects belong to the thread/apartment that created them."""
         state = self._uia_thread
@@ -1750,7 +1786,8 @@ class DesktopBridgeApi:
             if screen_w <= 0 or screen_h <= 0:
                 return {"ok": True, "controls": [], "foreground": fg}
 
-            controls = self._win32_child_controls(fg_hwnd, mon_l, mon_t, screen_w, screen_h, max_controls)
+            # Un browser non ha HWND per i suoi campi: i pochi che espone sono contenitori inutili.
+            controls = [] if fg.get("isBrowser") else self._win32_child_controls(fg_hwnd, mon_l, mon_t, screen_w, screen_h, max_controls)
             source = "win32"
             is_rdp = str(fg.get("processName") or "").lower() == "mstsc.exe"
             if is_rdp:
@@ -2341,8 +2378,9 @@ class DesktopBridgeApi:
                 return True
             if self.main_hwnd and int(hwnd) == int(self.main_hwnd):
                 return True
-            t_low = (title or "").lower()
-            if "ponte e-bridge" in t_low or "ponte fatturapa" in t_low:
+            # Il titolo deve essere ESATTO: una scheda "Ponte FatturaPA - Google Chrome" non e' l'app. Scambiarla
+            # per l'app mandava Chrome dietro a tutto, e il click finiva sulla finestra sotto.
+            if (title or "").strip().lower() == "ponte e-bridge":
                 return True
             if (proc_name or "").lower() in ("ponte_ebridge.exe", "ponte_ebridge_ai.exe"):
                 return True
@@ -2949,6 +2987,9 @@ class DesktopBridgeApi:
                         "error": "Bloccato Win+L per evitare di bloccare la sessione Windows.",
                     }
 
+                if self._blocks_select_all(normalized):
+                    return {"ok": False, "focusMissed": True, "error": "Bloccato Ctrl+A: nessun campo attivo, selezionerebbe tutta la pagina. Prima clicca nel campo."}
+
                 # PROTEZIONE ASSOLUTA ANTI-AUTOCHIUSURA: blocca Alt+F4 se in primo piano c'e Ponte e-Bridge!
                 if set(normalized) == {"alt", "f4"}:
                     fg_info = self._get_foreground_info()
@@ -3008,6 +3049,8 @@ class DesktopBridgeApi:
                             continue
                         if set(normalized) == {"win", "l"}:
                             return {"ok": False, "error": "Bloccato Win+L nella sequenza tasti."}
+                        if self._blocks_select_all(normalized):
+                            return {"ok": False, "focusMissed": True, "executed": executed, "error": "Bloccato Ctrl+A: nessun campo attivo, selezionerebbe tutta la pagina."}
                         if set(normalized) == {"alt", "f4"} and self._get_foreground_info().get("isSelf"):
                             return {"ok": False, "blockedSelfClose": True, "error": "Bloccato Alt+F4 su Ponte e-Bridge."}
                         reps = max(1, min(10, int(raw_step.get("repeat") or 1)))
@@ -3157,23 +3200,13 @@ class DesktopBridgeApi:
                 # SICUREZZA GENERALE: se il click precedente ha mancato il campo (bersaglio piccolo) il
                 # focus resta sulla pagina/finestra: verifica con UIA che il focus sia davvero un campo
                 # di testo prima di selezionare tutto, altrimenti rischi di selezionare l'intera pagina.
-                focus_type = self._focused_control_type_id()
-                focus_is_safe = focus_type == 0 or focus_type in self._UIA_TEXT_INPUT_TYPE_IDS
-                if replace_existing and fg_proc == "mstsc.exe":
-                    # Dentro Remote Desktop UIA locale vede solo il contenitore mstsc, quindi la guardia
-                    # sopra bloccava SEMPRE Ctrl+A e il testo nuovo veniva ACCODATO al vecchio valore.
-                    # Fine riga + Shift+Home seleziona solo il contenuto del campo remoto, mai la pagina.
-                    pyautogui.press("end")
-                    time.sleep(prof["key_gap"])
-                    pyautogui.hotkey("shift", "home")
-                    time.sleep(prof["key_gap"])
+                field_selected = bool(replace_existing and self._select_field_text(fg, prof["key_gap"]))
+                if field_selected:
                     pyautogui.press("backspace")
                     time.sleep(max(0.018, prof["key_gap"] * 0.55))
-                elif replace_existing and not is_list_heavy_app and focus_is_safe:
-                    pyautogui.hotkey("ctrl", "a")
-                    time.sleep(prof["key_gap"])
-                    pyautogui.press("backspace")
-                    time.sleep(max(0.018, prof["key_gap"] * 0.55))
+                elif replace_existing and is_browser:
+                    # Fuori da un campo ogni lettera e' una scorciatoia della pagina: meglio fermarsi e dirlo.
+                    return {"ok": False, "focusMissed": True, "error": "Il click non e' finito in un campo di testo: niente scritto."}
 
                 has_non_ascii = any(ord(ch) > 127 for ch in val)
                 # In Remote Desktop gli appunti arrivano al server in ritardo: Ctrl+V subito dopo la copia puo'
@@ -3196,7 +3229,7 @@ class DesktopBridgeApi:
                     "ok": True,
                     "excelSafe": False,
                     "usedUnicode": should_unicode,
-                    "focusLikelyMissed": bool(replace_existing and not is_list_heavy_app and not focus_is_safe),
+                    "focusLikelyMissed": bool(replace_existing and not is_list_heavy_app and not field_selected),
                 }
             except pyautogui.FailSafeException:
                 self.stop_blue_border()
@@ -3369,7 +3402,9 @@ class DesktopBridgeApi:
 
                 fg = self._get_foreground_info()
                 is_excel = bool(fg.get("isExcel"))
-                fg_proc = str(fg.get("processName") or "").lower()
+                field_selected = bool(
+                    not is_excel and not double_click and self._select_field_text(fg, max(0.04, prof["key_gap"]))
+                )
 
                 marker = f"__PONTE_RB_{secrets.token_hex(4)}__"
                 try:
@@ -3377,10 +3412,6 @@ class DesktopBridgeApi:
                 except Exception:
                     pass
                 time.sleep(0.03)
-
-                if not is_excel and not double_click and fg_proc not in ("taskmgr.exe", "explorer.exe"):
-                    pyautogui.hotkey("ctrl", "a")
-                    time.sleep(max(0.04, prof["key_gap"]))
 
                 pyautogui.hotkey("ctrl", "c")
                 time.sleep(max(0.11, prof["paste_gap"] * 1.4))
@@ -3392,6 +3423,8 @@ class DesktopBridgeApi:
                         copied = str(raw_clip or "").strip()
                 except Exception:
                     copied = ""
+                if field_selected:
+                    pyautogui.press("end")  # non lasciare il campo selezionato
 
                 return {
                     "ok": True,

@@ -1,10 +1,10 @@
 // Single source of truth for Ponte e-Bridge AI app & Windows .exe OTA release version.
 // Increment APP_VERSION whenever you publish a new build so installed Windows .exe clients
 // detect and apply the 1-click update automatically.
-export const APP_VERSION = '2.22.0';
+export const APP_VERSION = '2.28.0';
 export const APP_RELEASE_DATE = '2026-12-22';
 export const APP_RELEASE_NOTES =
-  'Confronto fattura AdE ed e-Bridge fatto dal codice, al centesimo: legge il file scaricato (.xml e .p7m), corregge i campi sicuri, rilegge e verifica in una sola azione. Se in e-Bridge è aperta un’altra fattura non scrive niente. In Remote Desktop scrive a tasti e non con gli appunti, e controlla che la finestra sia davvero davanti.';
+  'Corretto: la pagina diventava tutta selezionata e i clic finivano nel punto sbagliato. Una scheda Chrome con “Ponte FatturaPA” nel titolo non è più scambiata per l’app. Ctrl+A solo dentro un campo attivo. I clic si agganciano ai campi veri di Windows; in Remote Desktop il punto è ricontrollato da vicino. Se il campo è mancato non scrive.';
 
 export function compareSemver(a: string, b: string): number {
   const pa = a.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);

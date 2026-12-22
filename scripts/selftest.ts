@@ -21,7 +21,7 @@ import { analyzeInvoiceAnomalies, inferNaturaIva } from '../src/utils/anomalyEng
 import type { ParsedInvoice, VatSummaryLine } from '../src/types/invoice.ts';
 import { buildAppDesktopPy, buildLauncherBootPy } from '../src/utils/desktopRuntimeSource.ts';
 import { selectActiveSkillPlugins } from '../src/utils/agentSkills.ts';
-import { isIrreversibleLabel, resolveControlTarget } from '../src/services/autonomousDesktopAgent.ts';
+import { isIrreversibleLabel, resolveControlTarget, snapToControl } from '../src/services/autonomousDesktopAgent.ts';
 import { findFieldByLabel, parseLooseNumber, valuesMatch } from '../src/utils/fieldMap.ts';
 import { runAutonomousDesktopLoop } from '../src/services/autonomousDesktopAgent.ts';
 import { compareInvoice, fillFields, type FormIo } from '../src/services/formRunner.ts';
@@ -429,6 +429,48 @@ await (async () => {
   check('la password non finisce in log e checkpoint', logs.every((l) => !l.includes(SECRET)));
 })();
 
+// Il punto stimato dall'AI si aggancia al campo vero di Windows.
+await (async () => {
+  const c = (id: string, className: string, text: string, x: number, y: number, w = 60, h = 20) => ({ id, className, text, x, y, w, h, enabled: true });
+  const ctrls = [c('u1', 'Edit', 'Email', 700, 590, 150), c('u2', 'Edit', 'Password', 700, 645, 150), c('u3', 'Button', 'Accedi con Email e Password', 700, 680, 150), c('u4', 'Button', 'Elimina', 500, 300), c('u5', 'Document', 'Pagina', 500, 500, 900, 900)];
+  const at = (type: string, label: string, x: number, y: number) => snapToControl({ type, label, x, y } as never, ctrls);
+  check('scrittura 20 punti fuori: va al centro del campo giusto', at('click_and_type', 'Campo Password', 690, 668).targetId === 'u2');
+  check('il nome vince sul campo più vicino', at('click_and_type', 'Email', 700, 640).targetId === 'u1');
+  check('scrittura lontana da ogni campo: non indovina', !at('click_and_type', 'Codice fiscale', 200, 200).targetId);
+  check('un click innocuo non diventa Elimina', !at('click', 'Icona ingranaggio', 500, 300).targetId);
+
+  const run = async (action: Record<string, unknown>, locate: unknown, missFirst = false) => {
+    const sent: Array<{ path: string; x?: unknown }> = [];
+    let types = 0;
+    let step = 0;
+    await runAutonomousDesktopLoop(
+      { taskId: 's', goal: 'g', details: '', speedMode: 'fast', controlMode: 'hybrid_tab', requireSaveConfirm: false, stepCount: 0, maxSteps: 2, scratchpad: '', recentHistory: [], lastStepFeedback: '', progressSummary: '', status: 'running', pauseReason: '', updatedAt: '' } as never,
+      { shouldStopOrPause: () => 'none', onCheckpointUpdate: () => {}, onActionLog: () => {} },
+      '',
+      {
+        fetchScreenshot: async () => 'frame',
+        getBridgeJson: async (p: string) => (p === '/windows/controls' ? { ok: true, controls: [] } : { ok: true, windows: [], foreground: { title: 'SRV', processName: 'mstsc.exe' } }),
+        postBridgeAction: async (path: string, p: Record<string, unknown>) => {
+          if (path === '/screen/crop') return { ok: true, dataUrl: 'crop', bounds: { xmin: 300, xmax: 540, ymin: 300, ymax: 540 } };
+          if (path.startsWith('/action/')) sent.push({ path, x: p.x });
+          if (path === '/action/type' && missFirst && types++ === 0) return { ok: false, focusMissed: true, error: 'mancato' };
+          return { ok: true };
+        },
+        requestMicroZoomLocate: async () => locate,
+        requestAgentStep: async () => ({ ok: true, data: { status: step++ ? 'done' : 'continue', actions: step === 1 ? [action] : [], thought: '', progressSummary: '', scratchpad: '', finalAuditPassed: true, userMessage: '' } }),
+        renderGrid: async (d: string) => d, renderMicroZoomGrid: async (d: string) => d,
+        computeDiff: async () => ({ changed: true, changePercent: 3 }), sleep: async () => {}, saveCheckpoint: () => {},
+      } as never
+    );
+    return sent;
+  };
+  const click = { type: 'click', label: 'Fatture', x: 420, y: 420 };
+  check('click in Remote Desktop: usa il punto corretto dallo zoom', (await run(click, { found: true, x: 433, y: 411, confidence: 0.9 }))[0]?.x === 433);
+  check('bersaglio assente nello zoom: nessun click', (await run(click, { found: false, x: 0, y: 0, confidence: 0 })).length === 0);
+  const write = await run({ type: 'click_and_type', label: 'Numero', x: 420, y: 420, text: '7' }, { found: true, x: 433, y: 411, confidence: 0.9 }, true);
+  check('campo mancato: ricontrolla e riprova una volta', write.filter((s) => s.path === '/action/type').length === 2, JSON.stringify(write));
+})();
+
 // Confronto fattura AdE <-> e-Bridge: lo fa il codice, e nel dubbio non scrive.
 await (async () => {
   const fattura = {
@@ -512,6 +554,13 @@ await (async () => {
     check('"chiudi e-Bridge" non chiude la sessione remota', r.close_ebridge_keeps_rdp === true);
     check('50 preferiti di Chrome non cacciano i campi della pagina', r.rank?.n === 45 && r.rank.names.length === 3 && r.rank.ids === 45);
     check('in RDP scrive a tasti, non con gli appunti', r.rdp_type?.join(' ') === 'end shift+home backspace unicode:100,00 tab', JSON.stringify(r.rdp_type));
+    const selectsAll = (x: { keys: string[] }) => x.keys.includes('ctrl+a');
+    const pg = r.page || {};
+    check('click fuori dal campo: non seleziona la pagina e non scrive', pg.type_missed?.ok === false && pg.type_missed.missed && pg.type_missed.keys.length === 0, JSON.stringify(pg.type_missed));
+    check('click nel campo: svuota e scrive', pg.type_field?.ok && pg.type_field.keys.join(' ') === 'ctrl+a backspace unicode:Rossi', JSON.stringify(pg.type_field));
+    check('rilettura senza campo attivo: mai Ctrl+A', pg.read_missed && !selectsAll(pg.read_missed), JSON.stringify(pg.read_missed));
+    check('Ctrl+A chiesto dall AI: bloccato sulla pagina, permesso nel campo', pg.keys_missed?.ok === false && !selectsAll(pg.keys_missed) && selectsAll(pg.keys_field) && pg.sequence_missed?.keys.length === 0);
+    check('la scheda "Ponte FatturaPA" in Chrome non è scambiata per l app', r.self?.studio_tab === false && r.self.pages_tab === false && r.self.app_mode === true && r.self.exe === true, JSON.stringify(r.self));
     check('secondo tentativo in RDP: appunti', r.rdp_paste?.join(' ') === 'end shift+home backspace copy:100,00 ctrl+v tab', JSON.stringify(r.rdp_paste));
   } finally {
     rmSync(dir, { recursive: true, force: true });
