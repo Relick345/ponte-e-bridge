@@ -1620,12 +1620,21 @@ class DesktopBridgeApi:
         found = root.FindAllBuildCache(4, automation.ControlViewCondition, cache)  # TreeScope_Descendants
         controls: list = []
         seen_keys = set()
+        page = None  # rettangolo della pagina web (Document piu' grande), in 0..1000
         total = int(found.Length or 0)
         for i in range(min(total, 4000)):
-            if len(controls) >= max_controls:
+            if len(controls) >= max(max_controls, 600):
                 break
             try:
                 el = found.GetElement(i)
+                if int(el.CachedControlType or 0) == 50030 and not el.CachedIsOffscreen:
+                    r = el.CachedBoundingRectangle
+                    box = (
+                        (r.left - mon_l) * 1000.0 / screen_w, (r.top - mon_t) * 1000.0 / screen_h,
+                        (r.right - mon_l) * 1000.0 / screen_w, (r.bottom - mon_t) * 1000.0 / screen_h,
+                    )
+                    if page is None or (box[2] - box[0]) * (box[3] - box[1]) > (page[2] - page[0]) * (page[3] - page[1]):
+                        page = box
                 value_fn = None
                 if read_values:
                     value_fn = lambda e=el: "" if e.GetCachedPropertyValue(30019) else " ".join(str(e.GetCachedPropertyValue(30045) or "").split())[:240]
@@ -1642,7 +1651,42 @@ class DesktopBridgeApi:
                 )
             except Exception:
                 continue
-        return controls
+        return self._rank_controls(controls, page, max_controls)
+
+    def _rank_controls(self, controls: list, page, max_controls: int) -> list:
+        """Tiene i controlli piu' utili quando sono troppi: prima quelli cliccabili DENTRO la pagina, poi il suo
+        testo, poi la barra del browser. Senza questo, preferiti e schede di Chrome riempivano la lista."""
+        clickable = {self._UIA_CONTROL_TYPE_NAMES.get(t) for t in self._UIA_INTERACTIVE_TYPE_IDS}
+
+        def _rank(c):
+            in_page = page is None or (page[0] <= c["x"] <= page[2] and page[1] <= c["y"] <= page[3])
+            c["inPage"] = in_page
+            return (0 if in_page else 2) + (0 if c["className"] in clickable else 1)
+
+        order = sorted(range(len(controls)), key=lambda i: (_rank(controls[i]), i))[:max_controls]
+        kept = [controls[i] for i in sorted(order)]
+        for n, c in enumerate(kept):
+            c["id"] = f"u{n + 1}"
+        return kept
+
+    def browser_url(self) -> dict:
+        """Indirizzo scritto nella barra di Chrome/Edge/Firefox in primo piano (via UIA, nessun tasto premuto)."""
+        try:
+            fg = self._get_foreground_info()
+            if not fg.get("isBrowser"):
+                return {"ok": False, "error": "In primo piano non c'e' un browser.", "isBrowser": False}
+            automation, _walker = self._ensure_uia()
+            root = automation.ElementFromHandle(int(fg.get("hwnd") or 0)) if automation is not None else None
+            if root is not None:
+                # ClassName della barra in Chrome/Edge/Brave, AutomationId in Firefox.
+                for prop_id, wanted in ((30012, "OmniboxViewViews"), (30011, "urlbar-input")):
+                    el = root.FindFirst(4, automation.CreatePropertyCondition(prop_id, wanted))
+                    val = self._uia_value(el) if el else ""
+                    if val:
+                        return {"ok": True, "url": val, "isBrowser": True}
+            return {"ok": False, "error": "Barra degli indirizzi non leggibile.", "isBrowser": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "isBrowser": True}
 
     def _uia_controls(self, fg_hwnd: int, mon_l: int, mon_t: int, screen_w: int, screen_h: int, max_controls: int, time_budget_s: float = 1.1, read_values: bool = False, visited_budget: int = 500) -> list:
         """Cammina l'albero UI Automation reale della finestra in primo piano: UNICO modo affidabile
@@ -1812,7 +1856,26 @@ class DesktopBridgeApi:
                 best = txt
         return (best or "").rstrip(":").strip()
 
-    def get_window_fields(self, title_query: str = "", max_items: int = 180) -> dict:
+    @staticmethod
+    def _ebridge_window(query: str, wins: list):
+        """Finestra di e-Bridge: programma locale se c'e', altrimenti la finestra Remote Desktop (il cui titolo
+        e' il nome del server). Mai una scheda del browser che ha solo 'e-Bridge' nel titolo. None = query diversa."""
+        q = str(query or "").lower()
+        if not any(tok in q for tok in ("bridge", "rdp", "remot", "buffetti", "mstsc")):
+            return None
+        browsers = ("chrome.exe", "brave.exe", "msedge.exe", "firefox.exe", "opera.exe")
+
+        def _proc(w):
+            return str(w.get("processName") or "").lower()
+
+        if "bridge" in q or "buffetti" in q:
+            for w in wins:
+                title = str(w.get("title") or "").lower()
+                if _proc(w) not in browsers and any(k in title for k in ("e-bridge", "ebridge", "buffetti")):
+                    return w
+        return next((w for w in wins if _proc(w) == "mstsc.exe"), None)
+
+    def get_window_fields(self, title_query: str = "", max_items: int = 400) -> dict:
         """Mappa campi (etichetta -> valore) di una finestra, letta da Win32/UI Automation SENZA screenshot e
         SENZA AI: via veloce (~100-400ms) ed esatta per leggere e-Bridge, moduli e pagine AdE nel browser.
         title_query vuoto = finestra in primo piano; altrimenti la prima finestra il cui titolo (o processo)
@@ -1825,17 +1888,11 @@ class DesktopBridgeApi:
             proc = str(fg.get("processName") or "")
             q = str(title_query or "").strip().lower()
             if q:
-                match = None
-                for w in self.list_user_windows():
-                    if w.get("isSelf"):
-                        continue
-                    if q in str(w.get("title") or "").lower() or q in str(w.get("processName") or "").lower():
-                        match = w
-                        break
-                if match is None and any(tok in q for tok in ("bridge", "rdp", "remot", "buffetti")):
-                    # e-Bridge gira quasi sempre dentro Remote Desktop: il titolo e' quello del server.
+                wins = [w for w in self.list_user_windows() if not w.get("isSelf")]
+                match = self._ebridge_window(q, wins)
+                if match is None:
                     match = next(
-                        (w for w in self.list_user_windows() if not w.get("isSelf") and str(w.get("processName") or "").lower() == "mstsc.exe"),
+                        (w for w in wins if q in str(w.get("title") or "").lower() or q in str(w.get("processName") or "").lower()),
                         None,
                     )
                 if match is None:
@@ -1867,7 +1924,8 @@ class DesktopBridgeApi:
             if len(raw) < 6:
                 uia = self._uia_controls(hwnd, mon_l, mon_t, sw, sh, max_items, time_budget_s=2.2, read_values=True, visited_budget=2500)
                 if len(uia) > len(raw):
-                    raw = uia
+                    # Pagina web: solo il contenuto, non barra degli indirizzi, schede e preferiti.
+                    raw = [c for c in uia if c.get("inPage", True)] or uia
                     source = "uia"
 
             inputs, texts, buttons = [], [], []
@@ -1910,7 +1968,7 @@ class DesktopBridgeApi:
                 "processName": proc,
                 "source": source,
                 "fields": fields,
-                "texts": [{"text": t.get("text"), "x": t["x"], "y": t["y"]} for t in texts[:140]],
+                "texts": [{"text": t.get("text"), "x": t["x"], "y": t["y"]} for t in texts[:260]],
                 "buttons": [
                     {"text": b.get("text"), "type": b.get("className"), "x": b["x"], "y": b["y"], "enabled": bool(b.get("enabled", True))}
                     for b in buttons[:60]
@@ -2459,6 +2517,36 @@ class DesktopBridgeApi:
         haystack = f"{title} {proc} {cls.lower()}"
         return all(tok in haystack for tok in tokens)
 
+    def _bring_to_front(self, hwnd: int) -> bool:
+        """Porta una finestra davanti e CONTROLLA che ci sia. Windows puo' rifiutare SetForegroundWindow in
+        silenzio (foreground lock): allora ci si aggancia al thread della finestra attiva e si riprova."""
+        user32 = ctypes.windll.user32
+        attached = None
+        try:
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)
+            if int(user32.GetForegroundWindow() or 0) == hwnd:
+                return True
+            user32.SetForegroundWindow(hwnd)
+            for _ in range(4):
+                if int(user32.GetForegroundWindow() or 0) == hwnd:
+                    return True
+                time.sleep(0.03)
+            me = int(ctypes.windll.kernel32.GetCurrentThreadId())
+            other = int(user32.GetWindowThreadProcessId(int(user32.GetForegroundWindow() or 0), None) or 0)
+            if other and other != me and user32.AttachThreadInput(me, other, True):
+                attached = (me, other)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            time.sleep(0.06)
+            return int(user32.GetForegroundWindow() or 0) == hwnd
+        except Exception as exc:
+            log_diag(f"_bring_to_front: {exc}")
+            return False
+        finally:
+            if attached:
+                user32.AttachThreadInput(attached[0], attached[1], False)
+
     def manage_windows(
         self,
         action: str = "close",
@@ -2517,7 +2605,9 @@ class DesktopBridgeApi:
             else:
                 matched = []
         else:
-            matched = [w for w in other_wins if self._matches_window_target(w, tgt)]
+            # "e-Bridge" dentro Remote Desktop: la finestra giusta e' mstsc. Mai per "close": chiuderebbe la sessione.
+            ebridge = self._ebridge_window(tgt, other_wins) if act != "close" else None
+            matched = [ebridge] if ebridge else [w for w in other_wins if self._matches_window_target(w, tgt)]
 
         if not include_minimized:
             matched = [w for w in matched if not w.get("minimized")]
@@ -2610,17 +2700,12 @@ class DesktopBridgeApi:
 
         if act in ("focus", "restore"):
             hwnd = int(selected[0]["hwnd"])
-            try:
-                if user32.IsIconic(hwnd):
-                    user32.ShowWindow(hwnd, SW_RESTORE)
-                user32.SetForegroundWindow(hwnd)
-            except Exception:
-                pass
             return {
                 "ok": True,
                 "action": "focus",
                 "actedCount": 1,
                 "titles": [selected[0]["title"]],
+                "isForeground": self._bring_to_front(hwnd),
             }
 
         if act in ("snap_left", "snap_right"):
@@ -2869,6 +2954,7 @@ class DesktopBridgeApi:
         speed: str = "",
         use_unicode: bool = False,
         excel_safe: bool = True,
+        force_paste: bool = False,
     ) -> dict:
         with self.action_lock:
             try:
@@ -2936,12 +3022,15 @@ class DesktopBridgeApi:
                     time.sleep(max(0.018, prof["key_gap"] * 0.55))
 
                 has_non_ascii = any(ord(ch) > 127 for ch in val)
-                should_unicode = bool(use_unicode or is_browser or is_list_heavy_app or has_non_ascii)
+                # In Remote Desktop gli appunti arrivano al server in ritardo: Ctrl+V subito dopo la copia puo'
+                # incollare il valore PRECEDENTE. Quindi tasti Unicode; appunti (con attesa) solo come secondo tentativo.
+                is_rdp = fg_proc == "mstsc.exe"
+                should_unicode = bool(not force_paste and (use_unicode or is_browser or is_list_heavy_app or has_non_ascii or is_rdp))
                 if should_unicode:
                     self._send_unicode_text(val, char_delay=char_delay)
-                else:
+                elif val != "":
                     pyperclip.copy(val)
-                    time.sleep(0.018)
+                    time.sleep(0.35 if is_rdp else 0.018)
                     pyautogui.hotkey("ctrl", "v")
                 time.sleep(prof["paste_gap"])
 
@@ -3252,6 +3341,7 @@ class DesktopBridgeApi:
                     "isDir": e["isDir"],
                     "ext": e["ext"],
                     "size": e["size"],
+                    "ageSeconds": int(max(0, time.time() - e["mtime"])),
                 }
                 for e in entries[:limit]
             ]
@@ -3415,49 +3505,63 @@ class DesktopBridgeApi:
 
         cedente = next((el for el in root.iter() if _local(el.tag) == "CedentePrestatore"), None)
         cessionario = next((el for el in root.iter() if _local(el.tag) == "CessionarioCommittente"), None)
-        dati_gen = next((el for el in root.iter() if _local(el.tag) == "DatiGeneraliDocumento"), None)
-        riepiloghi = [el for el in root.iter() if _local(el.tag) == "DatiRiepilogo"]
 
-        if dati_gen is not None or cedente is not None:
-            supplier_name = _first_text(cedente, ("Denominazione",))
-            if not supplier_name:
-                fn = _first_text(cedente, ("Nome",))
-                ln = _first_text(cedente, ("Cognome",))
-                supplier_name = f"{fn} {ln}".strip()
+        # Un file puo' contenere piu' fatture (un Body ciascuna): i riepiloghi IVA vanno letti per Body,
+        # altrimenti gli importi di fatture diverse si sommano tra loro.
+        bodies = [el for el in root.iter() if _local(el.tag) == "FatturaElettronicaBody"] or [root]
+
+        def _party_name(party) -> str:
+            name = _first_text(party, ("Denominazione",))
+            if name:
+                return name
+            return f"{_first_text(party, ('Nome',))} {_first_text(party, ('Cognome',))}".strip()
+
+        fatture = []
+        for body_el in bodies:
+            dati_gen = next((el for el in body_el.iter() if _local(el.tag) == "DatiGeneraliDocumento"), None)
+            if dati_gen is None and cedente is None:
+                continue
             raw_date = _first_text(dati_gen, ("Data",))
             it_date = raw_date
-            if len(raw_date) == 10 and raw_date[4] == "-" and raw_date[7] == "-":
+            if len(raw_date) >= 10 and raw_date[4] == "-" and raw_date[7] == "-":
                 it_date = f"{raw_date[8:10]}/{raw_date[5:7]}/{raw_date[0:4]}"
-            vat_rows = []
-            for r in riepiloghi[:8]:
-                vat_rows.append(
-                    {
-                        "aliquotaIVA": _first_text(r, ("AliquotaIVA",)),
-                        "natura": _first_text(r, ("Natura",)),
-                        "imponibile": _first_text(r, ("ImponibileImporto",)),
-                        "imposta": _first_text(r, ("Imposta",)),
-                    }
-                )
-            extracted = {
-                "tipoDocumento": _first_text(dati_gen, ("TipoDocumento",)),
-                "numero": _first_text(dati_gen, ("Numero",)),
-                "data": it_date,
-                "dataISO": raw_date,
-                "importoTotaleDocumento": _first_text(dati_gen, ("ImportoTotaleDocumento",)),
-                "cedenteDenominazione": supplier_name,
-                "cedentePartitaIVA": _first_text(cedente, ("IdCodice",)),
-                "cedenteCodiceFiscale": _first_text(cedente, ("CodiceFiscale",)),
-                "cessionarioDenominazione": _first_text(cessionario, ("Denominazione",)),
-                "cessionarioPartitaIVA": _first_text(cessionario, ("IdCodice",)),
-                "riepiloghiIVA": vat_rows,
-            }
+            vat_rows = [
+                {
+                    "aliquotaIVA": _first_text(r, ("AliquotaIVA",)),
+                    "natura": _first_text(r, ("Natura",)),
+                    "imponibile": _first_text(r, ("ImponibileImporto",)),
+                    "imposta": _first_text(r, ("Imposta",)),
+                }
+                for r in body_el.iter()
+                if _local(r.tag) == "DatiRiepilogo"
+            ]
+            fatture.append(
+                {
+                    "tipoDocumento": _first_text(dati_gen, ("TipoDocumento",)),
+                    "numero": _first_text(dati_gen, ("Numero",)),
+                    "data": it_date,
+                    "dataISO": raw_date,
+                    "importoTotaleDocumento": _first_text(dati_gen, ("ImportoTotaleDocumento",)),
+                    "cedenteDenominazione": _party_name(cedente),
+                    "cedentePartitaIVA": _first_text(cedente, ("IdCodice",)),
+                    "cedenteCodiceFiscale": _first_text(cedente, ("CodiceFiscale",)),
+                    "cessionarioDenominazione": _party_name(cessionario),
+                    "cessionarioPartitaIVA": _first_text(cessionario, ("IdCodice",)),
+                    "cessionarioCodiceFiscale": _first_text(cessionario, ("CodiceFiscale",)),
+                    "riepiloghiIVA": vat_rows,
+                }
+            )
+
+        if fatture:
+            shown = fatture[0] if len(fatture) == 1 else fatture
             return {
                 "ok": True,
                 "format": "fatturapa_xml",
                 "file": os.path.basename(path),
                 "path": path,
-                "fattura": extracted,
-                "preview": json.dumps(extracted, ensure_ascii=False)[:6000],
+                "fattura": fatture[0],
+                "fatture": fatture,
+                "preview": json.dumps(shown, ensure_ascii=False)[:6000],
             }
 
         flat = []
@@ -3497,6 +3601,8 @@ class DesktopBridgeApi:
                 return self._parse_xlsx_native(candidate, sheet_name=sheet_name, max_rows=int(max_rows or 120))
             if ext == ".xml":
                 return self._parse_xml_fatturapa(candidate)
+            if ext == ".p7m":
+                return self._parse_p7m_fatturapa(candidate)
             if ext in (".csv", ".tsv", ".txt", ".json", ".log", ".ini"):
                 raw_bytes = open(candidate, "rb").read(250_000)
                 try:
@@ -3790,6 +3896,10 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                 self._send_json(200 if res.get("ok") else 500, res)
                 return
 
+            if route == "/browser/url":
+                self._send_json(200, api.browser_url())
+                return
+
             if route == "/windows/fields":
                 qs = urllib.parse.parse_qs(parsed.query)
                 res = api.get_window_fields(str((qs.get("title") or [""])[0]))
@@ -3951,6 +4061,7 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     str(body.get("speed") or ""),
                     bool(body.get("useUnicode", False)),
                     bool(body.get("excelSafe", True)),
+                    bool(body.get("forcePaste", False)),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/action/excel-cell":

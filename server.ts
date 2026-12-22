@@ -529,6 +529,22 @@ const DESKTOP_CONTROL_TOOLS: FunctionDeclaration[] = [
     },
   },
   {
+    name: 'compare_invoice',
+    description:
+      'Confronta la fattura AdE con la maschera e-Bridge aperta, corregge le differenze sicure e verifica, tutto in una chiamata e con confronto esatto fatto dal codice. Non salva mai. Se in e-Bridge c è un altra fattura non scrive niente e lo dice. Preferiscilo sempre al confronto a occhio.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        filePath: { type: Type.STRING, description: '"ultimo" = il file .xml/.p7m appena scaricato dal portale AdE nei Download, oppure percorso o nome del file.' },
+        numero: { type: Type.STRING, description: 'Numero della fattura voluta, per essere sicuri che il file sia quello giusto.' },
+        windowTitle: { type: Type.STRING, description: 'Finestra di e-Bridge. Vuoto = "e-Bridge" (trova da sola anche Remote Desktop).' },
+        invoiceDirection: { type: Type.STRING, description: '"passiva" = acquisto, "attiva" = vendita. Solo se il confronto lo chiede.' },
+        fix: { type: Type.BOOLEAN, description: 'false = solo confronto, non scrive nulla. true = corregge anche.' },
+      },
+      required: ['filePath', 'fix'],
+    },
+  },
+  {
     name: 'list_open_windows',
     description:
       'Elenca in 10 millisecondi TUTTE le finestre reali aperte su Windows — incluse quelle ridotte a icona nella barra applicazioni (Esplora file, cartelle, Chrome, Excel, Blocco Note, Remote Desktop, ecc.) — escludendo automaticamente Ponte e-Bridge.',
@@ -678,7 +694,7 @@ REGOLA ASSOLUTA #0 — ZERO RIFIUTI, ZERO SCUSE (PUOI FARE TUTTO SU EXCEL E REMO
 
 REGOLA #0.5 — PRIMA LA VIA VELOCE (TESTO DA WINDOWS), POI LA VISIONE:
 - Tu vedi già lo schermo in diretta (video). Per LEGGERE dati precisi di una finestra locale (e-Bridge, pagina AdE nel browser, moduli) chiama read_window_fields(windowTitle): in 0,3 s hai etichette e valori ESATTI, senza OCR.
-- Confronto AdE vs e-Bridge: read_window_fields("Agenzia" o il browser) + read_window_fields("e-Bridge"), confronta TU campo per campo (importi, date, P.IVA, numero documento), di' all'utente le differenze in breve.
+- Confronto AdE vs e-Bridge: se la fattura è scaricata (o si può scaricare) usa compare_invoice(filePath:"ultimo", fix): confronto esatto fatto dal codice. fix:true solo se l'utente ha chiesto di correggere. Senza file: read_window_fields sul browser e su "e-Bridge", poi di' le differenze in breve.
 - Per CORREGGERE un campo: set_field_value(label o fieldId, value, windowTitle) — istantaneo e verificato. Uno per campo, in fila, senza chiedere conferma per ogni campo se l'utente ha già chiesto di correggere.
 - Salva / Registra / Invia / Elimina: SOLO dopo conferma esplicita dell'utente.
 - e-Bridge dentro Remote Desktop: read_window_fields("e-Bridge") legge la finestra RDP con la visione UNA volta; poi set_field_value(fieldId) per ogni correzione (senza rileggere), e alla fine UNA rilettura per verificare. Se non trova i campi o serve navigare tra maschere: run_autonomous_task.
@@ -1298,7 +1314,9 @@ ${skillSelection.promptBlock}
 - read_local_file: {type,label,filePath,sheetName?} (legge nativamente .xlsx/.xml/.p7m FatturaPA/.csv/.txt al 100%!)
 - excel_com_read: {type,label} (legge tutte le celle del Microsoft Excel Desktop aperto!)
 - type_secret: {type,label,secret:"ade_user"|"ade_password"|"ade_pin",targetId? o x,y,pressEnter?} scrive una credenziale salvata nell'app nel campo indicato: TU non vedi mai il valore, non scriverlo mai con type_text/click_and_type. Credenziali disponibili: ${(Array.isArray(body.secretsAvailable) ? body.secretsAvailable.filter((n) => /^ade_(user|password|pin)$/.test(String(n))) : []).join(', ') || 'nessuna (se serve il login chiedi all utente)'}.
-- read_window_fields: {type,label,target?} (target = parte del titolo finestra, vuoto = primo piano). Legge in 0,3 s etichette e VALORI ESATTI dei campi da Windows (e-Bridge, pagina AdE nel browser) senza OCR: usalo per confrontare AdE vs e-Bridge prima di correggere. Su Remote Desktop (target:"e-Bridge" trova da solo la finestra mstsc) legge il ritaglio della finestra in alta risoluzione con UNA chiamata: poi correggi tutti i campi con click_and_type alle x,y date, senza rileggere tra un campo e l'altro.
+- read_window_fields: {type,label,target?} (target = parte del titolo finestra, vuoto = primo piano). Legge in 0,3 s etichette e VALORI ESATTI dei campi da Windows (e-Bridge, pagina AdE nel browser) senza OCR: usalo per confrontare AdE vs e-Bridge prima di correggere. Su Remote Desktop (target:"e-Bridge" trova da solo la finestra mstsc) legge il ritaglio della finestra in alta risoluzione con UNA chiamata: poi correggi con fill_fields.
+- compare_invoice: {type,label,filePath?:"ultimo"|percorso .xml/.p7m,expected?:{tipoDocumento,numero,data,importoTotaleDocumento,cedenteDenominazione,cedentePartitaIVA,cessionarioDenominazione,cessionarioPartitaIVA,riepiloghiIVA:[{aliquotaIVA,natura,imponibile,imposta}]},numero?,invoiceDirection?:"passiva"|"attiva",fix?:true} FA TUTTO DA SOLO in un'azione: legge la fattura AdE dal file (filePath:"ultimo" = appena scaricato nei Download) o dai valori che hai letto sulla pagina (expected), legge la maschera e-Bridge aperta, confronta al centesimo, scrive le correzioni sicure e rilegge per verificare. NON salva mai e non tocca nulla se in e-Bridge c'è un'altra fattura. NON confrontare tu le cifre a occhio: usa questa. fix:false = solo confronto. Se resta un dubbio l'azione risulta ERR e il resto del batch NON parte: in PIENO CONTROLLO puoi quindi mettere nello stesso step [compare_invoice, zoom_click Salva, wait_until_settled] senza rischio.
+- fill_fields: {type,label,target:"e-Bridge",fields:[{fieldId?|label?,text}]} scrive più campi della stessa maschera in un colpo e li verifica tutti con una sola rilettura. Usa i fieldId dell'ultima lettura. Se un campo non è certo non scrive niente.
 - excel_com_write: {type,label,updates:[{cell:"B4",value:"..."}],save?:false} (scrive istantaneamente su Excel Desktop!)
 - tab_fill: {type,label,x?,y?,fields:[{text,tabsBefore?:0,confirmKey?:"tab"|"enter"|"down"|"none",replaceExisting?:true}]} (navigazione logica a TAB in e-Bridge/RDP!)
 - excel_set_cell: {type,label,x,y,text,cellRef?(SOLO Excel Desktop, MAI browser!),confirmKey?:"enter"|"tab"|"down"|"none",useUnicode?}
@@ -1335,7 +1353,7 @@ MAI status="done" finché esistono elementi pending/active in queueState o senza
 ${body.details ? `DETTAGLI: ${String(body.details).slice(0, 450)}\n` : ''}${body.userNote ? `NOTA UTENTE: ${String(body.userNote).slice(0, 350)}\n` : ''}STEP: ${stepNumber}/${maxSteps} (Stuck=${stuckCount}) | ${fgText}${cursorText}
 FINESTRE:\n${windowsText}
 ${Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0 ? `CONTROLLI (id, tipo, testo, centro 0..1000 — usa targetId per cliccarli al pixel; su Edit/ComboBox il testo o "= ..." è il VALORE ATTUALE letto da Windows, più affidabile dell OCR per confrontare):\n${controlsText}\n` : ''}${hintsText ? `MEMORIA VISIVA & OPERATIVA APPRESA${learnedDisplayName ? ` PER "${learnedDisplayName}"` : ''} (più usi l'app più è precisa — usala subito verificando lo screenshot!):\n${hintsText}\n` : ''}CODA:\n${queueText}
-${body.lastFileContent ? `DATI FILE/EXCEL LETTI NATIVAMENTE:\n${String(body.lastFileContent).slice(0, 2600)}\n` : ''}${body.lastReadBack ? `READ-BACK: "${String(body.lastReadBack).slice(0, 500)}"\n` : ''}SCRATCHPAD:\n${body.scratchpad ? String(body.scratchpad).slice(0, 1800) : '(Vuoto — Step 1: leggi file reali o confronta sorgente/destinazione, annota differenze e agisci subito!)'}
+${body.lastFileContent ? `DATI FILE/EXCEL LETTI NATIVAMENTE:\n${String(body.lastFileContent).slice(0, 8000)}\n` : ''}${body.lastReadBack ? `READ-BACK: "${String(body.lastReadBack).slice(0, 500)}"\n` : ''}SCRATCHPAD:\n${body.scratchpad ? String(body.scratchpad).slice(0, 1800) : '(Vuoto — Step 1: leggi file reali o confronta sorgente/destinazione, annota differenze e agisci subito!)'}
 STORICO:\n${historyText}
 ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 600) : 'Avvio.'}`;
 

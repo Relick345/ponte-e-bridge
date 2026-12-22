@@ -175,7 +175,7 @@ const SKILL_BUFFETTI_EBRIDGE_CONTABILITA: AgentSkillPlugin = {
 SALTI (chiudono lo step): apertura/cambio maschera, F2 che apre una tabella, Salva/Registra, fattura successiva. Più campi della STESSA maschera = uno step.
 1. PRIMA DI MODIFICARE: controlla in alto Codice Ditta, Ragione Sociale e Esercizio. Moduli: Contabilità > Prima Nota (fatture acquisto/vendita, corrispettivi, generici), Studio Digitale (import XML in lotto), Anagrafiche Clienti/Fornitori, Piano dei Conti, Scadenzario, Registri/Liquidazione IVA, Cespiti.
 2. TASTI: INVIO avanza nella griglia (Data > Causale > Conto > Importo > D/A); TAB/Shift+TAB tra testata, castelletto IVA e righe; F2 o lente = tabella collegata (Conto, Cli/For, Causale, Codice IVA); ESC chiude popup/annulla riga; Ctrl+F1 elenco scorciatoie.
-3. LETTURA: in locale read_window_fields(target:"e-Bridge") dà i valori esatti; in Remote Desktop la stessa azione legge la finestra RDP ad alta risoluzione in UNA chiamata con x,y di ogni campo: poi correggi senza rileggere tra un campo e l'altro, e rileggi una volta alla fine.
+3. LETTURA: in locale read_window_fields(target:"e-Bridge") dà i valori esatti; in Remote Desktop la stessa azione legge la finestra RDP ad alta risoluzione in UNA chiamata. Fattura contro AdE: compare_invoice (confronta, corregge, verifica). Altri campi: fill_fields, tutti insieme.
 4. [DIFF] da controllare: Ragione sociale (accenti, "SocietÃ"->"Società"), P.IVA 11 cifre con zeri, CF, Tipo doc TD, Numero, Data doc e registrazione, Causale; castelletto: Codice IVA/aliquota, Natura su 0%, Imponibile, Imposta, indetraibilità, split (S), bollo 2,00, ritenuta, cassa; contropartita, Dare=Avere al centesimo, pagamento e scadenze.
 5. POPUP: "Squadratura" -> imponibile+imposta vs contropartita e totale (bollo, arrotondamenti, sconti). "Fornitore non presente" -> cerca per P.IVA o chiedi. "Documento già registrato" -> non duplicare. "Codice IVA non coerente con Natura" -> F2 e scegli il codice giusto.
 6. RDP: useUnicode=true, click_and_type svuota da solo il campo remoto, scroll con x>550 se affiancato a destra. Toolbar (Nuovo, Modifica, Salva, Fattura successiva, Esci): salva il percorso/posizione in learnedInsights.
@@ -192,11 +192,10 @@ const SKILL_ADE_CHROME_EBRIDGE_RDP_PAIR: AgentSkillPlugin = {
   prompt: `[SKILL: POSTAZIONE TIPO — AdE IN CHROME A SINISTRA, e-BRIDGE IN REMOTE DESKTOP A DESTRA]
 Ciclo per OGNI fattura (un salto per step, come da PIANO):
 1. Disposizione (una volta): Chrome snap_left, finestra Desktop remoto snap_right.
-2. AdE (Chrome, locale): apri il dettaglio della fattura -> read_window_fields(target:"Chrome") per i dati ESATTI; meglio ancora scarica l'XML e read_local_file (zero errori). Scrivi nello scratchpad [ADE] numero, data, P.IVA, imponibile/imposta per aliquota, totale.
-3. e-Bridge (RDP): porta avanti la finestra RDP -> read_window_fields(target:"e-Bridge"): UNA lettura ad alta risoluzione della maschera con x,y di ogni campo. Scrivi [EB] gli stessi dati.
-4. [DIFF]: confronta campo per campo (importi al centesimo, date, P.IVA con zeri). Nessuna differenza -> fattura "done", passa alla prossima.
-5. Correzioni in e-Bridge in UN batch: click_and_type(x,y del campo, text, pressTabAfter:true) per ogni campo diverso; in RDP preferisci TAB/INVIO per muoverti tra i campi della stessa maschera.
-6. Verifica: read_window_fields(target:"e-Bridge") una sola volta; se tutto combacia -> Salva secondo la modalità (conferma o pieno controllo) -> fattura successiva.
+2. AdE (Chrome, locale): apri il dettaglio della fattura -> read_window_fields(target:"Chrome") per i dati ESATTI; MEGLIO: clicca "Download file fattura" e usa il file (zero errori).
+3. e-Bridge: apri la maschera della STESSA fattura (numero, data, P.IVA e castelletto visibili).
+4. compare_invoice(filePath:"ultimo", numero, target:"e-Bridge") nello stesso step del download, se la maschera è già aperta. Senza file: expected con i valori letti al punto 2. Confronta, corregge e verifica da solo: NON rifare i conti e non riscrivere campi a mano.
+5. Leggi il verdetto: "TUTTO UGUALE" -> "done", prossima. "CORRETTA E RIVERIFICATA" -> Salva secondo la modalità, poi prossima. "ALTRA FATTURA" -> apri quella giusta e ripeti. "DA VERIFICARE" -> risolvi quei punti soli (fill_fields, F2 per tabelle e anagrafica); se resta un dubbio, needs_user_confirmation.
 Chrome: Ctrl+L URL, Ctrl+T/Ctrl+W schede, Ctrl+Tab scheda dopo, Alt+Left indietro, F5 ricarica, Ctrl+F trova; negli input clicca dentro (mai Ctrl+A sulla pagina).
 MEMORIA: salva in learnedInsights il percorso dei menu e la posizione dei pulsanti fissi (Salva, Fattura successiva, Torna all'elenco) relativa alla finestra; se una posizione salvata si rivela sbagliata correggila con op:"fix".`,
 };

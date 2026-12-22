@@ -20,9 +20,11 @@ import { analyzeInvoiceAnomalies, inferNaturaIva } from '../src/utils/anomalyEng
 import type { ParsedInvoice, VatSummaryLine } from '../src/types/invoice.ts';
 import { buildAppDesktopPy, buildLauncherBootPy } from '../src/utils/desktopRuntimeSource.ts';
 import { selectActiveSkillPlugins } from '../src/utils/agentSkills.ts';
-import { isIrreversibleLabel, resolveControlTarget } from '../src/services/autonomousDesktopAgent.ts';
+import { isAdeUrl, isIrreversibleLabel, resolveControlTarget } from '../src/services/autonomousDesktopAgent.ts';
 import { findFieldByLabel, parseLooseNumber, valuesMatch } from '../src/utils/fieldMap.ts';
 import { runAutonomousDesktopLoop } from '../src/services/autonomousDesktopAgent.ts';
+import { compareInvoice, fillFields, type FormIo } from '../src/services/formRunner.ts';
+import { expectedFromFattura, invoiceNumbersCompare, reconcileInvoice } from '../src/utils/reconcile.ts';
 import { uiLearningMemory } from '../src/services/uiLearningMemory.ts';
 
 let failures = 0;
@@ -418,6 +420,96 @@ await (async () => {
   check('l AI sa solo quali credenziali esistono', sentToAi[0].includes('"secretsAvailable":["ade_password"]'));
   check('la password non finisce in log e checkpoint', logs.every((l) => !l.includes(SECRET)));
 })();
+
+// Confronto fattura AdE <-> e-Bridge: lo fa il codice, e nel dubbio non scrive.
+await (async () => {
+  const fattura = {
+    tipoDocumento: 'TD01', numero: '104/2026', dataISO: '2026-03-15', importoTotaleDocumento: '',
+    cedenteDenominazione: 'ROSSI SRL', cedentePartitaIVA: '01234567890', cessionarioDenominazione: 'STUDIO', cessionarioPartitaIVA: '09876543210',
+    riepiloghiIVA: [{ aliquotaIVA: '22.00', imponibile: '1000.00', imposta: '220.00' }, { aliquotaIVA: '0.00', natura: 'N4', imponibile: '50.00', imposta: '0.00' }],
+  };
+  const inv = expectedFromFattura(fattura);
+  const mk = (o: Record<string, string>) => Object.entries(o).map(([label, value], i) => ({ id: `v${i + 1}`, label, value, x: 500, y: 100 + i * 30, w: 0, h: 0, enabled: true }));
+  const good = {
+    'N. documento': '00104/2026', 'Data doc.': '15/03/26', 'P.IVA fornitore': 'IT01234567890', 'Ragione sociale': 'Rossi S.r.l.',
+    'Aliquota riga 1': '22%', 'Imponibile riga 1': '1.000,00', 'Imposta riga 1': '220,00',
+    'Aliquota riga 2': '0', 'Natura riga 2': 'N4', 'Imponibile riga 2': '50,00', 'Imposta riga 2': '0,00', 'Totale documento': '1.270,00',
+  };
+  const fixesOf = (o: Record<string, string>) => reconcileInvoice(inv, mk({ ...good, ...o }));
+  check('totale mancante nel XML = somma dei riepiloghi', inv.totale === 1270);
+  const same = fixesOf({});
+  check('fattura uguale: nessuna correzione, nessun dubbio', same.sameInvoice === 'si' && !same.fixes.length && !same.review.length, JSON.stringify(same));
+  const f = fixesOf({ 'Data doc.': '15/02/26', 'Imposta riga 1': '202,00' }).fixes;
+  check('corregge data e imposta nel formato del campo', f.length === 2 && f[0].value === '15/03/26' && f[1].value === '220,00', JSON.stringify(f.map((x) => x.value)));
+  check('numero e data diversi = altra fattura, zero scritture', (() => { const r = fixesOf({ 'N. documento': '103/2026', 'Data doc.': '15/02/2026', 'Totale documento': '9,00' }); return r.sameInvoice === 'no' && !r.fixes.length; })());
+  check('stesso numero e fornitore ma altro anno: non tocca', fixesOf({ 'Data doc.': '15/03/2025' }).fixes.length === 0);
+  check('P.IVA sbagliata: segnalata, mai riscritta', (() => { const r = fixesOf({ 'P.IVA fornitore': '01234567899' }); return !r.fixes.length && r.review.length > 0; })());
+  check('"Data" generica: segnalata, mai riscritta', (() => { const { 'Data doc.': _d, ...rest } = good; const r = reconcileInvoice(inv, mk({ ...rest, Data: '31/03/2026' })); return !r.fixes.length && r.review.some((x) => x.key === 'data'); })());
+  check('natura IVA diversa: segnalata', fixesOf({ 'Natura riga 2': 'N1' }).review.some((x) => x.key.startsWith('natura')));
+  check('riga IVA in più: segnalata', fixesOf({ 'Aliquota riga 3': '10', 'Imponibile riga 3': '5,00', 'Imposta riga 3': '0,50' }).review.length > 0);
+  check('numero 1/10 diverso da 110, 104 parziale di 104/2026', invoiceNumbersCompare('1/10', '110') === 'diverso' && invoiceNumbersCompare('104/2026', '104') === 'parziale');
+
+  const form = mk({ ...good, 'Imposta riga 1': '1,00' });
+  const typed: string[] = [];
+  let at = -1;
+  let front = true;
+  const io: FormIo = {
+    getBridgeJson: async () => ({ ok: true, fields: form.map((x) => ({ ...x })), texts: [], buttons: [], remote: false }),
+    postBridgeAction: async (path, p) => {
+      if (path === '/windows/manage') return { ok: true, isForeground: front };
+      if (path === '/files/list') return { ok: true, files: [{ name: 'IT1_metaDato.xml', path: 'm', ageSeconds: 1 }, { name: 'a.xml.p7m', path: 'a', ageSeconds: 9000 }] };
+      if (path === '/files/read') return { ok: true, fattura, fatture: [fattura] };
+      if (path === '/action/click') at = form.findIndex((x) => x.y === p.y);
+      if (path === '/action/type') { typed.push(String(p.text)); form[at].value = String(p.text); }
+      return { ok: true };
+    },
+    readVision: async (m) => m,
+    sleep: async () => {},
+  };
+  const base = { target: 'e-Bridge', filePath: 'a.xml.p7m', fix: true, speed: 'fast' };
+  front = false;
+  const covered = await compareInvoice(io, base);
+  check('e-Bridge non in primo piano: non scrive niente', !covered.ok && typed.length === 0);
+  front = true;
+  check('"ultimo" rifiuta un file vecchio', !(await compareInvoice(io, { ...base, filePath: 'ultimo' })).ok && typed.length === 0);
+  check('fix:false non scrive', !(await compareInvoice(io, { ...base, fix: false })).ok && typed.length === 0);
+  const done = await compareInvoice(io, base);
+  check('corregge un campo solo e riverifica', done.ok && typed.join() === '220,00' && /RIVERIFICATA/.test(done.text), done.text);
+  check('numero richiesto diverso dal file: rifiuta', !(await compareInvoice(io, { ...base, numero: '999' })).ok);
+  const n = typed.length;
+  const amb = await fillFields(io, { target: '', speed: 'fast', items: [{ label: 'Totale documento', value: '1' }, { label: 'Imposta', value: '2' }] });
+  check('fill_fields: un campo ambiguo blocca tutto il gruppo', !amb.ok && typed.length === n);
+
+  check('URL AdE riconosciuti', isAdeUrl('ivaservizi.agenziaentrate.gov.it/portale/') && isAdeUrl('https://iampe.agenziaentrate.gov.it/sam?x=1'));
+  check('URL finti rifiutati', ['agenziaentrate.gov.it.evil.com', 'evil.com/agenziaentrate.gov.it', 'https://agenziaentrate.gov.it:x@evil.com', 'finta-agenziaentrate.gov.it', 'http://agenziaentrate.gov.it', ''].every((u) => !isAdeUrl(u)));
+})();
+
+// Il ponte Windows generato, eseguito davvero con Win32 e tastiera finti.
+{
+  const dir = mkdtempSync(path.join(tmpdir(), 'pebridge-bridge-'));
+  try {
+    const body = (num: string, imp: string) =>
+      `<FatturaElettronicaBody><DatiGenerali><DatiGeneraliDocumento><TipoDocumento>TD01</TipoDocumento><Data>2026-02-01</Data><Numero>${num}</Numero></DatiGeneraliDocumento></DatiGenerali><DatiBeniServizi><DatiRiepilogo><AliquotaIVA>22.00</AliquotaIVA><ImponibileImporto>${imp}</ImponibileImporto><Imposta>22.00</Imposta></DatiRiepilogo></DatiBeniServizi></FatturaElettronicaBody>`;
+    const xml = (bodies: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?><p:FatturaElettronica xmlns:p="x"><FatturaElettronicaHeader><CedentePrestatore><DatiAnagrafici><IdFiscaleIVA><IdPaese>IT</IdPaese><IdCodice>01234567890</IdCodice></IdFiscaleIVA><Anagrafica><Nome>Anna</Nome><Cognome>Rossi</Cognome></Anagrafica></DatiAnagrafici></CedentePrestatore></FatturaElettronicaHeader>${bodies}</p:FatturaElettronica>`;
+    writeFileSync(path.join(dir, 'app_desktop.py'), generatedPy);
+    writeFileSync(path.join(dir, 'f.xml'), xml(body('7', '100.00')));
+    writeFileSync(path.join(dir, 'lotto.xml'), xml(body('7', '100.00') + body('8', '900.00')));
+    writeFileSync(path.join(dir, 'f.xml.p7m'), Buffer.concat([Buffer.from([0x30, 0x82, 1, 2]), Buffer.from(xml(body('7', '100.00'))), Buffer.from([0x30, 0])]));
+    const proc = spawnSync('python3', [path.resolve(import.meta.dirname, 'bridge_check.py'), path.join(dir, 'app_desktop.py'), dir], { encoding: 'utf-8' });
+    check('il ponte Windows generato si carica e risponde', proc.status === 0, proc.stderr?.slice(-500));
+    const r = JSON.parse(proc.stdout.trim().split('\n').pop() || '{}');
+    check('fattura .p7m letta da /files/read', r.p7m?.ok && r.p7m.fattura.numero === '7' && r.p7m.fattura.cedenteDenominazione === 'Anna Rossi', JSON.stringify(r.p7m)?.slice(0, 200));
+    check('file con 2 fatture: importi separati', r.lotto?.fatture?.length === 2 && r.lotto.fatture[1].riepiloghiIVA.length === 1 && r.lotto.fatture[1].riepiloghiIVA[0].imponibile === '900.00');
+    check('"e-Bridge" = finestra RDP, non una scheda di Chrome', r.windows?.rdp_not_browser_tab === 'SRV01 - Connessione' && r.windows.local_first === 'Buffetti e-Bridge' && r.windows.other_query === null);
+    check('"chiudi e-Bridge" non chiude la sessione remota', r.close_ebridge_keeps_rdp === true);
+    check('50 preferiti di Chrome non cacciano i campi della pagina', r.rank?.n === 45 && r.rank.names.length === 3 && r.rank.ids === 45);
+    check('in RDP scrive a tasti, non con gli appunti', r.rdp_type?.join(' ') === 'end shift+home backspace unicode:100,00 tab', JSON.stringify(r.rdp_type));
+    check('secondo tentativo in RDP: appunti', r.rdp_paste?.join(' ') === 'end shift+home backspace copy:100,00 ctrl+v tab', JSON.stringify(r.rdp_paste));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 // ---------------------------------------------------------------------------------------
 section('5. Compilazione Python (py_compile) senza warning');

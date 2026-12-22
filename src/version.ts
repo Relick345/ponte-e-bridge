@@ -1,10 +1,10 @@
 // Single source of truth for Ponte e-Bridge AI app & Windows .exe OTA release version.
 // Increment APP_VERSION whenever you publish a new build so installed Windows .exe clients
 // detect and apply the 1-click update automatically.
-export const APP_VERSION = '2.19.0';
-export const APP_RELEASE_DATE = '2026-12-20';
+export const APP_VERSION = '2.20.0';
+export const APP_RELEASE_DATE = '2026-12-22';
 export const APP_RELEASE_NOTES =
-  'Più veloce: istruzioni AI dimezzate sulla postazione AdE + e-Bridge (solo la libreria della finestra attiva), lettura controlli Windows in una sola chiamata, niente scansione inutile dentro Remote Desktop, click vocali sui pulsanti che Windows conosce senza attendere la visione, mouse più rapido e allineato al pixel esatto, valori dei campi password mai letti.';
+  'Confronto fattura AdE ed e-Bridge fatto dal codice, al centesimo: legge il file scaricato (.xml e .p7m), corregge i campi sicuri, rilegge e verifica in una sola azione. Se in e-Bridge è aperta un’altra fattura non scrive niente. Non salva mai da solo se resta un dubbio. In Remote Desktop scrive a tasti e non con gli appunti, controlla che la finestra sia davvero davanti. Credenziali AdE bloccate se il browser mostra un altro sito.';
 
 export function compareSemver(a: string, b: string): number {
   const pa = a.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);

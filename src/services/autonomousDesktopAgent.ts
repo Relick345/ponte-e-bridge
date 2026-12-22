@@ -3,6 +3,7 @@ import { AgentQueueItem, ForegroundControlBox, ForegroundWindowRect } from '../u
 import { formatFieldMapForModel, valuesMatch, type WindowFieldMap } from '../utils/fieldMap';
 import { CropBoundsNorm, mapCropLocalToGlobal } from '../utils/microZoomMath';
 import { resolveApiUrl } from './apiConfig';
+import { compareInvoice, fillFields, readFormInFront, type FormIo } from './formRunner';
 import { AiLearnedInsightInput, LearnedPromptHint, uiLearningMemory } from './uiLearningMemory';
 import {
   computeScreenDiffPercent,
@@ -122,6 +123,8 @@ export interface AgentActionItem {
     | 'list_local_files'
     | 'read_local_file'
     | 'read_window_fields'
+    | 'compare_invoice'
+    | 'fill_fields'
     | 'type_secret'
     | 'excel_com_read'
     | 'excel_com_write'
@@ -189,8 +192,18 @@ export interface AgentActionItem {
   sheetName?: string;
   updates?: Array<{ cell: string; value: string }>;
   save?: boolean;
+  /** compare_invoice: AdE values read from the page (same keys as the XML), when there is no file. */
+  expected?: Record<string, unknown>;
+  numero?: string;
+  /** compare_invoice on: purchase ("passiva") or sale ("attiva"). */
+  invoiceDirection?: 'passiva' | 'attiva';
+  /** compare_invoice: false = report only, type nothing. */
+  fix?: boolean;
   fields?: Array<{
     text: string;
+    /** fill_fields: which box, by id from the last read or by its label. */
+    fieldId?: string;
+    label?: string;
     tabsBefore?: number;
     confirmKey?: 'tab' | 'enter' | 'down' | 'none';
     replaceExisting?: boolean;
@@ -274,6 +287,8 @@ export interface AutonomousEngineDeps {
     bounds: CropBoundsNorm;
   }) => Promise<{ found: boolean; x: number; y: number; confidence: number; matchedLabel?: string } | null>;
   saveCheckpoint: (cp: AutonomousTaskCheckpoint | null) => void;
+  /** One vision call that reads the fields of a Remote Desktop window. */
+  readVision: FormIo['readVision'];
   pollIntervalMs: number;
 }
 
@@ -430,6 +445,7 @@ function createDefaultDeps(): AutonomousEngineDeps {
     requestAgentStep: defaultRequestAgentStep,
     requestMicroZoomLocate: defaultRequestMicroZoomLocate,
     saveCheckpoint: saveAutonomousCheckpoint,
+    readVision: readRemoteWindowFieldsByVision,
     pollIntervalMs: 220,
   };
 }
@@ -613,7 +629,33 @@ interface ActionExecutionResult {
   fileContentText?: string;
   hoveredTarget?: { x: number; y: number; label: string };
   resolvedCoords?: { x: number; y: number };
+  /** Form map read by this action: the ids the model will use next. */
+  formMap?: WindowFieldMap;
   settledInfo?: { settled: boolean; sawChange: boolean; waitedMs: number; interrupted: boolean };
+}
+
+/** The AdE credentials may be typed only on the AdE site. Returns the reason when they must not. */
+async function secretTargetError(deps: AutonomousEngineDeps): Promise<string> {
+  const res = await deps.getBridgeJson('/browser/url', 2500);
+  if (typeof res.url === 'string' && res.url) {
+    return isAdeUrl(res.url) ? '' : 'BLOCCATO: la pagina davanti non è agenziaentrate.gov.it. Le credenziali AdE si scrivono solo lì.';
+  }
+  // Address bar not readable (or an older Windows app): fall back to the title of the front window.
+  const win = await deps.getBridgeJson('/windows', 1800);
+  const fg = (win.foreground || {}) as { title?: string; isBrowser?: boolean };
+  return fg.isBrowser && /agenzia.*entrate|fatture e corrispettivi|entratel|fisconline/i.test(String(fg.title || ''))
+    ? ''
+    : 'BLOCCATO: non vedo la pagina di accesso dell Agenzia delle Entrate in primo piano. Portala davanti e riprova.';
+}
+
+export function isAdeUrl(url: string): boolean {
+  try {
+    // Browsers hide the scheme in the address bar.
+    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`);
+    return u.protocol === 'https:' && /(^|\.)agenziaentrate\.gov\.it$/.test(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
 }
 
 async function executeSingleAgentAction(
@@ -622,7 +664,8 @@ async function executeSingleAgentAction(
   baselineFrame: string | null,
   callbacks: AutonomousRunCallbacks,
   deps: AutonomousEngineDeps,
-  trustedHints: LearnedPromptHint[] = []
+  trustedHints: LearnedPromptHint[] = [],
+  lastFormMap?: WindowFieldMap
 ): Promise<ActionExecutionResult> {
   const timings = getSpeedTimings(speedMode);
   const label = action.label || action.type;
@@ -673,30 +716,65 @@ async function executeSingleAgentAction(
       return {
         ok: true,
         detail: `${header} (${preview.length} char)`,
-        fileContentText: `${header}\n${preview.slice(0, 3800)}`,
+        fileContentText: `${header}\n${preview.slice(0, 3900)}`,
       };
     }
     return { ok: false, detail: `Impossibile leggere "${filePath}": ${res.error || ''}` };
   }
 
+  const formIo: FormIo = {
+    getBridgeJson: deps.getBridgeJson,
+    postBridgeAction: deps.postBridgeAction,
+    readVision: deps.readVision,
+    sleep: deps.sleep,
+    shouldStop: () => callbacks.shouldStopOrPause() !== 'none',
+  };
+
   if (action.type === 'read_window_fields') {
     const title = String(action.target || '').trim();
-    const res = await deps.getBridgeJson(`/windows/fields${title ? `?title=${encodeURIComponent(title)}` : ''}`, 4000);
+    let map: WindowFieldMap;
+    const res = await deps.getBridgeJson(`/windows/fields${title ? `?title=${encodeURIComponent(title)}` : ''}`, 5000);
     if (!Array.isArray(res.fields)) {
       return { ok: false, detail: `Campi non leggibili: ${res.error || 'aggiorna App Windows'}` };
     }
-    let map = res as unknown as WindowFieldMap;
-    if (map.remote) {
-      // Remote Desktop: one high-res vision read of the window crop, then the planner types from it.
-      map = await readRemoteWindowFieldsByVision(map, String(action.note || ''));
-      if (!map.ok) return { ok: false, detail: `Lettura Remote Desktop fallita: ${map.error || ''}` };
-    }
+    map = res as unknown as WindowFieldMap;
+    // Remote Desktop is read from pixels: it must really be in front, or we would read what covers it.
+    if (map.remote) map = await readFormInFront(formIo, title || 'remote desktop', String(action.note || ''));
+    if (!map.ok) return { ok: false, detail: `Lettura campi fallita: ${map.error || ''}` };
     const header = map.source === 'vision' ? 'CAMPI LETTI DALLA FINESTRA REMOTE DESKTOP (alta risoluzione, x,y già sullo schermo)' : 'CAMPI ESATTI DA WINDOWS (non OCR)';
     return {
       ok: true,
       detail: `Letti ${map.fields.length} campi da "${String(map.title || '').slice(0, 40)}"${map.source === 'vision' ? ' [RDP]' : ''}`,
-      fileContentText: `${header}:\n${formatFieldMapForModel(map).slice(0, 3800)}`,
+      fileContentText: `${header}:\n${formatFieldMapForModel(map)}`,
+      formMap: map,
     };
+  }
+
+  if (action.type === 'compare_invoice') {
+    const res = await compareInvoice(formIo, {
+      target: String(action.target || 'e-Bridge').trim(),
+      filePath: action.filePath,
+      expected: action.expected && typeof action.expected === 'object' ? action.expected : undefined,
+      numero: action.numero ? String(action.numero) : undefined,
+      direction: action.invoiceDirection === 'passiva' || action.invoiceDirection === 'attiva' ? action.invoiceDirection : undefined,
+      fix: action.fix !== false,
+      speed: speedMode,
+    });
+    return { ok: res.ok, detail: res.detail, fileContentText: res.text, formMap: res.map };
+  }
+
+  if (action.type === 'fill_fields') {
+    const res = await fillFields(formIo, {
+      target: String(action.target || '').trim(),
+      items: (Array.isArray(action.fields) ? action.fields : []).map((f) => ({
+        fieldId: f.fieldId ? String(f.fieldId) : undefined,
+        label: f.label ? String(f.label) : undefined,
+        value: String(f.text ?? ''),
+      })),
+      known: lastFormMap,
+      speed: speedMode,
+    });
+    return { ok: res.ok, detail: res.detail, fileContentText: res.text, formMap: res.map };
   }
 
   if (action.type === 'excel_com_read') {
@@ -1026,6 +1104,8 @@ async function executeSingleAgentAction(
     if (typeof action.x !== 'number' || typeof action.y !== 'number') {
       return { ok: false, detail: 'type_secret senza campo: indica targetId o x,y del campo.' };
     }
+    const blocked = await secretTargetError(deps);
+    if (blocked) return { ok: false, detail: blocked };
     callbacks.onTargetLocated?.({ x: action.x, y: action.y, label, ok: true });
     const cRes = await deps.postBridgeAction('/action/click', { x: action.x, y: action.y, speed: speedMode });
     if (!cRes.ok) return { ok: false, detail: `Errore click campo ${name}: ${cRes.error || ''}` };
@@ -1276,6 +1356,10 @@ export async function runAutonomousDesktopLoop(
   let pendingSaveTargetStep = cp.pendingSaveTarget ? cp.stepCount : -1;
   let consecutiveFailures = 0;
   let consecutiveNoChange = Number(cp.stuckCount || 0);
+  /** Last form read, so fill_fields can use the ids the model saw. */
+  let lastFormMap: WindowFieldMap | undefined;
+  /** True when the last executed step produced file/form text. */
+  let contentThisStep = Boolean(cp.lastFileContent);
 
   const commit = (patch?: Partial<AutonomousTaskCheckpoint>) => {
     if (patch) Object.assign(cp, patch);
@@ -1468,7 +1552,8 @@ export async function runAutonomousDesktopLoop(
         stuckCount: consecutiveNoChange,
         episodicMemory: cp.episodicMemory || [],
         lastReadBack: cp.lastReadBack || '',
-        lastFileContent: cp.lastFileContent || '',
+        // Full text only on the step right after the read; later it is a reminder, and tokens cost time.
+        lastFileContent: (cp.lastFileContent || '').slice(0, contentThisStep ? 8000 : 2600),
         cursorPos,
         recentHistory: cp.recentHistory.slice(-10),
         lastStepFeedback: cp.lastStepFeedback,
@@ -1666,6 +1751,7 @@ export async function runAutonomousDesktopLoop(
     let lastTypingAction: AgentActionItem | null = null;
     let lastClickAction: AgentActionItem | null = null;
     let latestReadBack = '';
+    contentThisStep = false;
     let hadWaitOrReadOnly = true;
     const executedUiTargets: Array<{
       label: string;
@@ -1703,6 +1789,8 @@ export async function runAutonomousDesktopLoop(
         act.type !== 'list_local_files' &&
         act.type !== 'read_local_file' &&
         act.type !== 'read_window_fields' &&
+        // An invoice that already matches changes nothing on screen: that is success, not a stuck loop.
+        act.type !== 'compare_invoice' &&
         act.type !== 'excel_com_read' &&
         act.type !== 'hover'
       ) {
@@ -1722,7 +1810,7 @@ export async function runAutonomousDesktopLoop(
 
       const res: ActionExecutionResult = resolved.error
         ? { ok: false, detail: resolved.error }
-        : await executeSingleAgentAction(act, cp.speedMode, hdImg, callbacks, deps, learnedKnowledge.hints);
+        : await executeSingleAgentAction(act, cp.speedMode, hdImg, callbacks, deps, learnedKnowledge.hints, lastFormMap);
       if (!res.ok) allOk = false;
       if (res.ok && act.type === 'remember_location' && typeof act.x === 'number' && typeof act.y === 'number') {
         uiLearningMemory.learnElement({
@@ -1760,8 +1848,12 @@ export async function runAutonomousDesktopLoop(
         latestReadBack = res.readBackText;
       }
       if (typeof res.fileContentText === 'string' && res.fileContentText.length > 0) {
-        cp.lastFileContent = res.fileContentText.slice(0, 4000);
+        // Two reads in one step (AdE page + e-Bridge form) must both reach the model.
+        const prev = contentThisStep ? `${cp.lastFileContent}\n\n` : '';
+        cp.lastFileContent = `${prev}${res.fileContentText.slice(0, 4000)}`.slice(-8000);
+        contentThisStep = true;
       }
+      if (res.formMap) lastFormMap = res.formMap;
       stepDetails.push(`${res.ok ? 'OK' : 'ERR'}: ${res.detail}`);
       callbacks.onActionLog({
         ok: res.ok,
