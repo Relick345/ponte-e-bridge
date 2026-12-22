@@ -1,10 +1,10 @@
 // Single source of truth for Ponte e-Bridge AI app & Windows .exe OTA release version.
 // Increment APP_VERSION whenever you publish a new build so installed Windows .exe clients
 // detect and apply the 1-click update automatically.
-export const APP_VERSION = '2.21.0';
-export const APP_RELEASE_DATE = '2026-12-21';
+export const APP_VERSION = '2.21.1';
+export const APP_RELEASE_DATE = '2026-12-22';
 export const APP_RELEASE_NOTES =
-  'Apertura ordinata delle app dal catalogo Windows con verifica della finestra. Riconnessione RDP quando il client mostra Riprova e rilettura della fattura dopo il recupero.';
+  'Sicurezza: il Ponte Windows accetta comandi solo dall’app, dal server configurato e dal sito ufficiale. Le altre pagine web aperte sul PC vengono rifiutate.';
 
 export function compareSemver(a: string, b: string): number {
   const pa = a.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
