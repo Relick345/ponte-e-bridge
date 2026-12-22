@@ -1,3 +1,4 @@
+import { parseAppOrder } from './src/services/desktopAppSequence.ts';
 import 'dotenv/config';
 import fs from 'fs';
 import http from 'http';
@@ -18,6 +19,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { APP_RELEASE_DATE, APP_RELEASE_NOTES, APP_VERSION } from './src/version.ts';
 import { buildAppDesktopPy } from './src/utils/desktopRuntimeSource.ts';
 import { selectActiveSkillPlugins } from './src/utils/agentSkills.ts';
+import { INVOICE_CYCLE_INSTRUCTIONS } from './src/utils/invoiceWorkflow.ts';
 import type { AgentQueueItem, ForegroundControlBox } from './src/utils/agentSkills.ts';
 import { mapCropLocalToGlobal } from './src/utils/microZoomMath.ts';
 import type { CropBoundsNorm } from './src/utils/microZoomMath.ts';
@@ -591,12 +593,13 @@ const DESKTOP_CONTROL_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
+        appNames: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Una voce per app, in ordine. Mai concatenare i nomi.' },
         appName: {
           type: Type.STRING,
-          description: 'Nome esatto del programma Windows da aprire.',
+          description: 'Nome esatto di una sola app Windows.',
         },
       },
-      required: ['appName'],
+      required: [],
     },
   },
   {
@@ -712,7 +715,7 @@ REGOLA #1 — run_autonomous_task PER LAVORI LUNGHI DI NAVIGAZIONE / EXCEL / RDP
 REGOLA #2 — AZIONI SINGOLE ISTANTANEE (FINESTRE & APP):
 - Chiudere / ridurre / ingrandire / portare avanti 1 o TUTTE le finestre (incluse quelle ridotte a icona) -> close_or_manage_window(action, windowDescription, closeAll, includeMinimized: true).
 - Sapere quali/quante finestre sono aperte (incluse ridotte a icona) -> list_open_windows().
-- Aprire un'app -> open_windows_app(appName).
+- Aprire app -> open_windows_app(appName) per una sola app, oppure open_windows_app(appNames:[...]) per un elenco ordinato. Usa un nome per voce. Non digitare i nomi nella ricerca Windows.
 - Un singolo click o una singola pressione tasti -> click_on_screen / press_keyboard_shortcut.
 
 REGOLA #3 — AUTO-PROTEZIONE ASSOLUTA & STILE VOCALE:
@@ -1051,9 +1054,6 @@ header = una riga con ditta, tipo maschera e documento visibili. Non inventare c
   // ALWAYS launch the HD Autonomous Engine even if Gemini Live hesitates or refuses!)
   app.post('/api/route-voice-command', async (req, res) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        return res.status(503).json({ intent: 'chat', goal: '' });
-      }
       const body = req.body as {
         transcript?: string;
         hasPausedTask?: boolean;
@@ -1062,6 +1062,9 @@ header = una riga con ditta, tipo maschera e documento visibili. Non inventare c
       if (!transcript || transcript.length < 4) {
         return res.json({ intent: 'chat', goal: '' });
       }
+
+      if (parseAppOrder(transcript).length) return res.json({ intent: 'autonomous', goal: transcript });
+      if (!process.env.GEMINI_API_KEY) return res.status(503).json({ intent: 'chat', goal: '' });
 
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
@@ -1078,7 +1081,7 @@ Regole FERREE:
 - Se l'utente chiede di copiare, sostituire, correggere, sincronizzare, scrivere, inserire, spostare file/cartelle, rinominare, confrontare documenti, elaborare più file/fatture in sequenza, rendere identici dati in gestionale / Remote Desktop / Buffetti e-Bridge / Agenzia delle Entrate / fogli / moduli / schede, oppure di cliccare/scorrere/cercare/compilare qualsiasi cosa -> intent = "autonomous" e in "goal" riformula in italiano nitido tutto ciò che l'utente vuole ottenere!
 - Se l'utente dice "continua", "riprendi", "vai avanti", "sì salva", "ok procedi" (e hasPausedTask=true) -> intent = "resume".
 - Se l'utente chiede di chiudere/ridurre/ingrandire/portare avanti una o tutte le finestre/cartelle -> intent = "window" (closeAll=true se al plurale o "tutte").
-- Se l'utente chiede di aprire un programma (Excel, Chrome, Esplora file, Remote Desktop, ecc.) -> intent = "open_app".
+- Se l'utente chiede di aprire un solo programma -> intent = "open_app". Più app o più operazioni -> intent = "autonomous". Tieni i nomi separati e preserva l'ordine.
 - Se l'utente chiede solo di leggere/controllare un dato piccolo sullo schermo senza modificare nulla -> intent = "read_hd".
 - Se l'utente sta solo salutando, ringraziando ("grazie", "ok", "ciao") o facendo una chiacchierata generica senza chiedere azioni sul PC -> intent = "chat".`,
         input: JSON.stringify({ transcript, hasPausedTask: Boolean(body?.hasPausedTask) }),
@@ -1150,6 +1153,8 @@ Regole FERREE:
             note?: string;
           }>;
         };
+        continuousLoop?: boolean;
+        pendingInvoiceWrite?: { id: string; label: string };
         queueState?: AgentQueueItem[];
         stuckCount?: number;
         episodicMemory?: string[];
@@ -1296,6 +1301,7 @@ Regole FERREE:
 Le skill [SKILL: ...] qui sotto sono scorciatoie CONOSCIUTE per essere più veloce, non regole fisse: sono linee guida di massima, scritte per il caso tipico. App, siti e portali vengono ridisegnati — se lo screenshot reale mostra un layout diverso da quello descritto, FIDATI SEMPRE dello screenshot e adattati, non insistere sulla skill.
 
 ${skillSelection.promptBlock}
+${body.continuousLoop === true ? INVOICE_CYCLE_INSTRUCTIONS : ''}
 
 [SICUREZZA & MODALITÀ]
 - MAI chiudere "Ponte e-Bridge" né premere Alt+F4 su Ponte e-Bridge né premere Win+L.
@@ -1307,15 +1313,17 @@ ${skillSelection.promptBlock}
 - Controllo: ${controlMode}. ${modeRules}
 
 [JSON OUTPUT OBBLIGATORIO — SOLO JSON VALIDO]
-{"status":"continue"|"done"|"needs_user_confirmation"|"wait_and_retry"|"blocked","thought":"breve analisi + coordinate","progressSummary":"stato breve","scratchpad":"[PIANO] 1.✓ ... 2.→ ... 3. ... | [DIFF]/[OK]/[TODO] compatto","queueState":[{"id":"1","name":"...","status":"active"|"pending"|"done"|"failed"}],"learnedInsights":[{"op":"save"|"fix"|"forget","label":"Nome stabile tasto/campo/regola","kind":"button"|"field"|"tab"|"menu"|"shortcut"|"workflow","x":500,"y":300,"note":"Breve nota riutilizzabile"}],"finalAuditPassed":false,"userMessage":"solo se done/needs_user_confirmation/blocked","actions":[...]}
+{"status":"continue"|"done"|"needs_user_confirmation"|"wait_and_retry"|"blocked","thought":"breve analisi + coordinate","progressSummary":"stato breve","scratchpad":"[PIANO] 1.✓ ... 2.→ ... 3. ... | [DIFF]/[OK]/[TODO] compatto","queueState":[{"id":"1","name":"...","status":"active"|"pending"|"done"|"failed","note":"riscontro osservato"}],"sourceEndEvidence":"solo a fine lotto","learnedInsights":[{"op":"save"|"fix"|"forget","label":"Nome stabile tasto/campo/regola","kind":"button"|"field"|"tab"|"menu"|"shortcut"|"workflow","x":500,"y":300,"note":"Breve nota riutilizzabile"}],"finalAuditPassed":false,"userMessage":"solo se done/needs_user_confirmation/blocked","actions":[...]}
 
 [AZIONI DISPONIBILI]
+- browser_search: {type,label,target:"google"|"youtube",text:"query"} (ricerca nel browser già davanti); youtube_fullscreen: {type,label} sul video aperto. Terminano lo step.
+- compare_invoice_xml: {type,label,filePath,bodyNumber?:1} (rilegge XML o .p7m e confronta i campi della fattura e-Bridge in primo piano; bodyNumber seleziona un corpo in file multipli, anche su read_local_file).
 - list_local_files: {type,label,folder?:"desktop"|"downloads"|"documents"|path,pattern?}
 - read_local_file: {type,label,filePath,sheetName?} (legge nativamente .xlsx/.xml/.p7m FatturaPA/.csv/.txt al 100%!)
 - excel_com_read: {type,label} (legge tutte le celle del Microsoft Excel Desktop aperto!)
 - type_secret: {type,label,secret:"ade_user"|"ade_password"|"ade_pin",targetId? o x,y,pressEnter?} scrive una credenziale salvata nell'app nel campo indicato: TU non vedi mai il valore, non scriverlo mai con type_text/click_and_type. Credenziali disponibili: ${(Array.isArray(body.secretsAvailable) ? body.secretsAvailable.filter((n) => /^ade_(user|password|pin)$/.test(String(n))) : []).join(', ') || 'nessuna (se serve il login chiedi all utente)'}.
 - read_window_fields: {type,label,target?} (target = parte del titolo finestra, vuoto = primo piano). Legge in 0,3 s etichette e VALORI ESATTI dei campi da Windows (e-Bridge, pagina AdE nel browser) senza OCR: usalo per confrontare AdE vs e-Bridge prima di correggere. Su Remote Desktop (target:"e-Bridge" trova da solo la finestra mstsc) legge il ritaglio della finestra in alta risoluzione con UNA chiamata: poi correggi con fill_fields.
-- compare_invoice: {type,label,filePath?:"ultimo"|percorso .xml/.p7m,expected?:{tipoDocumento,numero,data,importoTotaleDocumento,cedenteDenominazione,cedentePartitaIVA,cessionarioDenominazione,cessionarioPartitaIVA,riepiloghiIVA:[{aliquotaIVA,natura,imponibile,imposta}]},numero?,invoiceDirection?:"passiva"|"attiva",fix?:true} FA TUTTO DA SOLO in un'azione: legge la fattura AdE dal file (filePath:"ultimo" = appena scaricato nei Download) o dai valori che hai letto sulla pagina (expected), legge la maschera e-Bridge aperta, confronta al centesimo, scrive le correzioni sicure e rilegge per verificare. NON salva mai e non tocca nulla se in e-Bridge c'è un'altra fattura. NON confrontare tu le cifre a occhio: usa questa. fix:false = solo confronto. Se resta un dubbio l'azione risulta ERR e il resto del batch NON parte: in PIENO CONTROLLO puoi quindi mettere nello stesso step [compare_invoice, zoom_click Salva, wait_until_settled] senza rischio.
+- compare_invoice: {type,label,filePath?:"ultimo"|percorso .xml/.p7m,expected?:{tipoDocumento,numero,data,importoTotaleDocumento,cedenteDenominazione,cedentePartitaIVA,cessionarioDenominazione,cessionarioPartitaIVA,riepiloghiIVA:[{aliquotaIVA,natura,imponibile,imposta}]},numero?,invoiceDirection?:"passiva"|"attiva",fix?:true} FA TUTTO DA SOLO in un'azione: legge la fattura AdE dal file (filePath:"ultimo" = appena scaricato nei Download) o dai valori che hai letto sulla pagina (expected), legge la maschera e-Bridge aperta, confronta al centesimo, scrive le correzioni sicure e rilegge per verificare. NON salva mai e non tocca nulla se in e-Bridge c'è un'altra fattura. NON confrontare tu le cifre a occhio: usa questa. fix:false = solo confronto. Può seguire il clic di download nello stesso step; poi lo step finisce. Se resta un dubbio risulta ERR: NON salvare. Se è OK, Salva allo step dopo.
 - fill_fields: {type,label,target:"e-Bridge",fields:[{fieldId?|label?,text}]} scrive più campi della stessa maschera in un colpo e li verifica tutti con una sola rilettura. Usa i fieldId dell'ultima lettura. Se un campo non è certo non scrive niente.
 - excel_com_write: {type,label,updates:[{cell:"B4",value:"..."}],save?:false} (scrive istantaneamente su Excel Desktop!)
 - tab_fill: {type,label,x?,y?,fields:[{text,tabsBefore?:0,confirmKey?:"tab"|"enter"|"down"|"none",replaceExisting?:true}]} (navigazione logica a TAB in e-Bridge/RDP!)
@@ -1351,6 +1359,7 @@ MAI status="done" finché esistono elementi pending/active in queueState o senza
 
       const userPrompt = `OBIETTIVO: ${goal}
 ${body.details ? `DETTAGLI: ${String(body.details).slice(0, 450)}\n` : ''}${body.userNote ? `NOTA UTENTE: ${String(body.userNote).slice(0, 350)}\n` : ''}STEP: ${stepNumber}/${maxSteps} (Stuck=${stuckCount}) | ${fgText}${cursorText}
+${body.pendingInvoiceWrite ? 'REGISTRAZIONE IN ATTESA DI RISCONTRO: ' + JSON.stringify(body.pendingInvoiceWrite).slice(0, 250) + '. Cerca il documento senza registrarlo ancora. Se presente verifica dati ed esito e aggiorna la voce. Solo se la ricerca nella ditta e nel periodo corretti prova che manca, restituisci verifiedAbsentId uguale al suo id con actions:[] e il riscontro nello scratchpad.' : ''}
 FINESTRE:\n${windowsText}
 ${Array.isArray(body.foregroundControls) && body.foregroundControls.length > 0 ? `CONTROLLI (id, tipo, testo, centro 0..1000 — usa targetId per cliccarli al pixel; su Edit/ComboBox il testo o "= ..." è il VALORE ATTUALE letto da Windows, più affidabile dell OCR per confrontare):\n${controlsText}\n` : ''}${hintsText ? `MEMORIA VISIVA & OPERATIVA APPRESA${learnedDisplayName ? ` PER "${learnedDisplayName}"` : ''} (più usi l'app più è precisa — usala subito verificando lo screenshot!):\n${hintsText}\n` : ''}CODA:\n${queueText}
 ${body.lastFileContent ? `DATI FILE/EXCEL LETTI NATIVAMENTE:\n${String(body.lastFileContent).slice(0, 8000)}\n` : ''}${body.lastReadBack ? `READ-BACK: "${String(body.lastReadBack).slice(0, 500)}"\n` : ''}SCRATCHPAD:\n${body.scratchpad ? String(body.scratchpad).slice(0, 1800) : '(Vuoto — Step 1: leggi file reali o confronta sorgente/destinazione, annota differenze e agisci subito!)'}
@@ -1479,12 +1488,12 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
                   : 'pending',
               ...(q.note ? { note: String(q.note).slice(0, 140) } : {}),
             }))
-        : incomingQueue;
+        : [];
 
       // ANTI-PREMATURE-DONE GUARD: never stop while pending/active files remain in the autonomous queue!
       const remainingQueueItems = parsedQueue.filter((q) => q.status === 'pending' || q.status === 'active');
       let progressSummary = String(parsed.progressSummary || '');
-      if (status === 'done' && remainingQueueItems.length > 0) {
+      if (body.continuousLoop !== true && status === 'done' && remainingQueueItems.length > 0) {
         status = 'continue';
         progressSummary = `File completato — passo automaticamente al prossimo (${remainingQueueItems[0].name})`;
       }
@@ -1524,7 +1533,9 @@ ULTIMO STEP: ${body.lastStepFeedback ? String(body.lastStepFeedback).slice(0, 60
         queueState: parsedQueue,
         activeSkills: skillSelection.activeSkillIds,
         learnedInsights: parsedInsights,
-        finalAuditPassed: status === 'done' ? Boolean(parsed.finalAuditPassed) : false,
+        finalAuditPassed: status === 'done' && parsed.finalAuditPassed === true,
+        verifiedAbsentId: typeof parsed.verifiedAbsentId === 'string' ? parsed.verifiedAbsentId : undefined,
+        sourceEndEvidence: typeof parsed.sourceEndEvidence === 'string' ? parsed.sourceEndEvidence.trim().slice(0, 250) : '',
         userMessage: String(parsed.userMessage || ''),
         actions: clampedActions,
         plannerProvider,

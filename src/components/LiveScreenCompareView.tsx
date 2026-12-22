@@ -5,6 +5,9 @@ import {
   Brain,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Circle,
   ClipboardCheck,
   Columns2,
   FileSearch,
@@ -24,9 +27,9 @@ import {
   RefreshCw,
   Save,
   ShieldCheck,
+  SkipForward,
   SlidersHorizontal,
   Square,
-  Trash2,
   Upload,
   Volume2,
   VolumeX,
@@ -67,8 +70,14 @@ import {
 import {
   LearnedAppProfile,
   LearningStats,
+  MemoryAutoEvent,
   uiLearningMemory,
 } from '../services/uiLearningMemory';
+import { MemoryInspectorModal } from './MemoryInspectorModal';
+
+import { isInvoiceBatchOrder } from '../utils/invoiceWorkflow';
+
+import { parseAppOrder } from '../services/desktopAppSequence';
 
 interface LiveScreenCompareViewProps {
   ditta: DittaProfile;
@@ -127,21 +136,21 @@ const SPEED_MODE_OPTIONS: Array<{
   },
   {
     key: 'normal',
-    label: 'Normale',
-    desc: 'Bilanciata 99,99%: velocità e precisione contabile con verifica continua',
+    label: 'Turbo Intelligente',
+    desc: 'Consigliata: scorciatoie prima, micro-zoom 4× solo su icone piccole, passo-passo verificato',
     Icon: Gauge,
   },
   {
     key: 'fast',
     label: 'Veloce',
-    desc: 'Rapida 99,99%: modifica a blocchi veloci + controllo finale Full HD',
+    desc: 'Rapida 99,99%: azioni a blocchi fulminei + controllo finale Full HD',
     Icon: Zap,
   },
 ];
 
 const SPEED_MODE_LABEL_MAP: Record<RdpSpeed, string> = {
   safe: 'Sicura 100%',
-  normal: 'Normale',
+  normal: 'Turbo Intelligente',
   fast: 'Veloce',
 };
 
@@ -215,6 +224,9 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   const autonomousSignalRef = useRef<'none' | 'pause' | 'stop'>('none');
   const autonomousRunningRef = useRef<boolean>(false);
   const lastSpokenProgressRef = useRef<string>('');
+  const directDesktopActionRef = useRef(false);
+  const latestAppOrderRef = useRef<{ id: string; names: string[] } | null>(null);
+  const handledAppOrderRef = useRef('');
   const lastToolCallAtRef = useRef<number>(0);
   const lastAutoRoutedUserKeyRef = useRef<string>('');
   const autoRouteTimerRef = useRef<number | null>(null);
@@ -226,17 +238,22 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   isScreenSharingRef.current = isScreenSharing;
 
   const [showMemoryModal, setShowMemoryModal] = useState(false);
+  const [expandStepList, setExpandStepList] = useState(false);
   const [learnedProfiles, setLearnedProfiles] = useState<LearnedAppProfile[]>(() =>
     uiLearningMemory.getAllProfiles()
   );
   const [learningStats, setLearningStats] = useState<LearningStats>(() =>
     uiLearningMemory.getStats()
   );
+  const [memoryAutoEvents, setMemoryAutoEvents] = useState<MemoryAutoEvent[]>(() =>
+    uiLearningMemory.getAutoEvents()
+  );
 
   useEffect(() => {
     const syncMem = () => {
       setLearnedProfiles(uiLearningMemory.getAllProfiles());
       setLearningStats(uiLearningMemory.getStats());
+      setMemoryAutoEvents(uiLearningMemory.getAutoEvents());
     };
     syncMem();
     return uiLearningMemory.subscribe(syncMem);
@@ -303,8 +320,8 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   }, []);
 
   const launchAutonomousTask = useCallback(
-    async (checkpoint: AutonomousTaskCheckpoint, userNote = '') => {
-      if (autonomousRunningRef.current) {
+    async (checkpoint: AutonomousTaskCheckpoint, userNote = '', approvedSaveOnce = false) => {
+      if (autonomousRunningRef.current || directDesktopActionRef.current) {
         return {
           ok: false,
           status: 'running' as const,
@@ -316,6 +333,11 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
       }
 
       autonomousSignalRef.current = 'none';
+      if (checkpoint.continuousLoop && checkpoint.invoiceCompanyVat && checkpoint.invoiceCompanyVat !== ditta.partitaIva) {
+        const msg = 'Per riprendere seleziona la ditta del lotto salvato.';
+        setStatusDetail(msg);
+        return { ok:false, status:'blocked' as const, stepsExecuted:0, summary:msg, userMessage:msg, checkpoint };
+      }
       autonomousRunningRef.current = true;
       lastSpokenProgressRef.current = '';
       setPhase('fixing');
@@ -335,6 +357,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         const res = await runAutonomousDesktopLoop(
           checkpoint,
           {
+            approvedSaveOnce,
             shouldStopOrPause: () => autonomousSignalRef.current,
             getRequireSaveConfirm: () => settingsRef.current.requireSaveConfirm,
             getSecret: (name) => {
@@ -389,6 +412,15 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         }
         setStatusDetail(res.summary || res.userMessage);
         return res;
+      } catch {
+        const msg = 'Il lavoro si è interrotto. Verifica la schermata Windows e riprendi dal checkpoint.';
+        const paused = { ...(autonomousCpRef.current || checkpoint), status:'paused' as const, pauseReason:msg, progressSummary:msg };
+        saveAutonomousCheckpoint(paused);
+        autonomousCpRef.current = paused;
+        setAutonomousCp(paused);
+        setPhase(isScreenSharingRef.current ? 'watching' : 'idle');
+        setStatusDetail(msg);
+        return { ok:false, status:paused.status, stepsExecuted:paused.stepCount - checkpoint.stepCount, summary:msg, userMessage:msg, checkpoint:paused };
       } finally {
         autonomousRunningRef.current = false;
         if (isScreenSharingRef.current && settingsRef.current.blueBorderEnabled) {
@@ -399,8 +431,20 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         }
       }
     },
-    [appendActionLog, showTargetMarker]
+    [appendActionLog, ditta.partitaIva, showTargetMarker]
   );
+
+  const invoiceBatchContext = useCallback(() => {
+    // Credentials never go into the goal text: the AI only learns WHICH ones exist and types them
+    // with type_secret, so password and PIN stay out of prompts, checkpoints and logs.
+    const credSummary = adeCredentials?.codiceUtente
+      ? `Credenziali AdE salvate nell app (metodo ${adeCredentials.authMethod.toUpperCase()}): per il login usa type_secret con ade_user e ade_password${adeCredentials.pin ? ' e ade_pin' : ''}; su OTP/CAPTCHA/SPID fermati con needs_user_confirmation.${adeCredentials.codiceFiscaleDelegante ? ` CF Delegante="${adeCredentials.codiceFiscaleDelegante}".` : ''}`
+      : 'Nessuna credenziale Fisconline/Entratel salvata: se il portale chiede il login fermati subito con needs_user_confirmation per far accedere l’utente.';
+    const goal =
+      'Ciclo continuo Agenzia delle Entrate ↔ Buffetti e-Bridge: usa il foglio o XML indicato, altrimenti apri AdE e accedi (pausa su OTP/PIN), cerca e apri/scarica ogni fattura, acquisisci i documenti mancanti senza duplicarli, affianca e confronta tutti i dati fiscali e imposte con e-Bridge, correggi gli errori in e-Bridge, salva secondo modalità attiva e passa automaticamente alla fattura successiva fino al termine o a ESC.';
+    const details = `Ditta attiva: ${ditta.ragioneSociale} (P.IVA ${ditta.partitaIva}, Codice e-Bridge ${ditta.codiceDittaEBridge}, Regime IVA ${ditta.regimeIva}). ${credSummary} Modalità salvataggio: ${settingsRef.current.requireSaveConfirm ? 'CHIEDI CONFERMA (posiziona mouse con hover su Salva senza premere e attendi OK)' : 'PIENO CONTROLLO AUTONOMO (clicca Salva, verifica e passa subito alla prossima fattura in ciclo continuo)'}.`;
+    return { goal, details };
+  }, [adeCredentials, ditta]);
 
   const handleDesktopToolCalls = useCallback(
     async (calls: LiveToolCallPayload[]) => {
@@ -410,7 +454,21 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         autoRouteTimerRef.current = null;
       }
       const responses = [];
-      for (const call of calls) {
+      for (const originalCall of calls) {
+        let call = originalCall;
+        if (autonomousRunningRef.current || directDesktopActionRef.current) {
+          responses.push({ id:call.id, name:call.name, response:{ success:false, error:'Un’attività sta già usando il desktop.' } });
+          continue;
+        }
+        const order = latestAppOrderRef.current;
+        if (call.name === 'open_windows_app' && order && order.names.length > 1) {
+          if (handledAppOrderRef.current === order.id) {
+            responses.push({ id:call.id, name:call.name, response:{ success:false, verificationNote:'Sequenza già eseguita. Usa il risultato del primo comando.' } });
+            continue;
+          }
+          handledAppOrderRef.current = order.id;
+          call = { ...call, args: { appNames: order.names } };
+        }
         const currentSettings = settingsRef.current;
 
         if (call.name === 'run_autonomous_task') {
@@ -418,10 +476,13 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
           const details = String(call.args?.details || '').trim();
           const requestedMaxSteps = Math.max(10, Math.min(100, Number(call.args?.maxSteps || 60)));
 
+          const batch = isInvoiceBatchOrder(goal) ? invoiceBatchContext() : null;
           const newCp: AutonomousTaskCheckpoint = {
             taskId: `task_${Date.now()}`,
-            goal,
-            details,
+            goal: batch?.goal || goal,
+            details: [batch?.details, details].filter(Boolean).join(' '),
+            continuousLoop: Boolean(batch),
+            invoiceCompanyVat: batch ? ditta.partitaIva : undefined,
             speedMode: currentSettings.rdpSpeed,
             controlMode: currentSettings.controlMode,
             requireSaveConfirm: currentSettings.requireSaveConfirm,
@@ -494,8 +555,12 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
           continue;
         }
 
+        directDesktopActionRef.current = true;
+        autonomousSignalRef.current = 'none';
         const outcome = await executeDesktopToolCall(call, {
           speedMode: currentSettings.rdpSpeed,
+          shouldStop: () => autonomousSignalRef.current !== 'none',
+          onAppStep: (label, ok) => appendActionLog({ label, ok, toolName: 'open_app' }),
           onTargetLocated: (target) => showTargetMarker(target),
           onAfterFrame: (afterDataUrl) => {
             setNativeFrameUrl(afterDataUrl);
@@ -505,7 +570,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
               sendVideoFrameRef.current(rawB64, true);
             }
           },
-        });
+        }).finally(() => { directDesktopActionRef.current = false; });
         appendActionLog({
           ok: outcome.ok,
           toolName: call.name || 'azione',
@@ -519,7 +584,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
       }
       return responses;
     },
-    [appendActionLog, launchAutonomousTask, showTargetMarker]
+    [appendActionLog, ditta.partitaIva, invoiceBatchContext, launchAutonomousTask, showTargetMarker]
   );
 
   const handlePttInterrupt = useCallback(() => {
@@ -541,6 +606,11 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   });
 
   sendVideoFrameRef.current = liveAgent.sendVideoFrame;
+  const latestUserTurn = liveAgent.transcripts.filter(t => t.role === 'user').at(-1);
+  const appOrder = latestUserTurn ? parseAppOrder(latestUserTurn.text) : [];
+  latestAppOrderRef.current = latestUserTurn && appOrder.length > 0
+    ? { id: latestUserTurn.id, names: appOrder } : null;
+
   const { disconnect: disconnectLive, startPtt, stopPtt } = liveAgent;
 
   const stopSession = useCallback(() => {
@@ -603,22 +673,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   const handleConfirmHoverSaveAndContinue = useCallback(async () => {
     const existing = autonomousCpRef.current || loadSavedAutonomousCheckpoint();
     if (!existing || !bridgeStatus.connected || autonomousRunningRef.current) return;
-    const target = existing.pendingSaveTarget;
-    if (target) {
-      const cRes = await postBridgeAction('/action/click', {
-        x: target.x,
-        y: target.y,
-        speed: settingsRef.current.rdpSpeed,
-      });
-      appendActionLog({
-        ok: Boolean(cRes.ok),
-        toolName: 'confirm_save_click',
-        label: cRes.ok
-          ? `Confermato e cliccato "${target.label}" (${target.x},${target.y})`
-          : `Impossibile cliccare "${target.label}": ${cRes.error || ''}`,
-      });
-      await new Promise((r) => window.setTimeout(r, 450));
-    }
+    if (existing.status !== 'awaiting_confirm' || !existing.pendingSaveTarget) return;
     const currentSettings = settingsRef.current;
     const resumedCp: AutonomousTaskCheckpoint = {
       ...existing,
@@ -626,19 +681,19 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
       controlMode: currentSettings.controlMode,
       requireSaveConfirm: currentSettings.requireSaveConfirm,
       maxSteps: Math.max(existing.maxSteps, existing.stepCount + 50),
-      pendingSaveTarget: null,
       status: 'running',
       pauseReason: '',
       updatedAt: new Date().toISOString(),
     };
     const res = await launchAutonomousTask(
       resumedCp,
-      'Salvataggio confermato e cliccato: verifica che la fattura sia stata salvata, segnala "done" in queueState e passa SUBITO alla fattura successiva!'
+      'Conferma per il solo salvataggio della fattura in attesa. Rileggi identità e pulsante nello screenshot attuale. Se coincidono, esegui una sola azione Salva/Registra con writesInvoice:true. Se incerti chiedi conferma. Verifica poi l’esito.',
+      true
     );
     if (liveAgent.connected && res.userMessage) {
       liveAgent.speakShortStatus(res.userMessage);
     }
-  }, [appendActionLog, bridgeStatus.connected, launchAutonomousTask, liveAgent]);
+  }, [bridgeStatus.connected, launchAutonomousTask, liveAgent]);
 
   const handleDismissAutonomous = useCallback(() => {
     if (autonomousRunningRef.current) {
@@ -666,6 +721,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         controlMode: currentSettings.controlMode,
         requireSaveConfirm: currentSettings.requireSaveConfirm,
         continuousLoop: Boolean(opts?.continuousLoop),
+        invoiceCompanyVat: opts?.continuousLoop ? ditta.partitaIva : undefined,
         pendingSaveTarget: null,
         stepCount: 0,
         maxSteps: opts?.maxSteps ?? (opts?.continuousLoop ? 120 : 60),
@@ -682,21 +738,14 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         liveAgent.speakShortStatus(res.userMessage);
       }
     },
-    [bridgeStatus.connected, launchAutonomousTask, liveAgent]
+    [bridgeStatus.connected, ditta.partitaIva, launchAutonomousTask, liveAgent]
   );
 
   const handleStartContinuousAdeCycle = useCallback(async () => {
     if (!bridgeStatus.connected || autonomousRunningRef.current) return;
-    // Credentials never go into the goal text: the AI only learns WHICH ones exist and types them
-    // with type_secret, so password and PIN stay out of prompts, checkpoints and logs.
-    const credSummary = adeCredentials?.codiceUtente
-      ? `Credenziali AdE salvate nell app (metodo ${adeCredentials.authMethod.toUpperCase()}): per il login usa type_secret con ade_user e ade_password${adeCredentials.pin ? ' e ade_pin' : ''}; su OTP/CAPTCHA/SPID fermati con needs_user_confirmation.${adeCredentials.codiceFiscaleDelegante ? ` CF Delegante="${adeCredentials.codiceFiscaleDelegante}".` : ''}`
-      : 'Nessuna credenziale Fisconline/Entratel salvata: se il portale chiede il login fermati subito con needs_user_confirmation per far accedere l’utente.';
-    const goal =
-      'Ciclo continuo Agenzia delle Entrate ↔ Buffetti e-Bridge: apri/controlla AdE, accedi (pausa su OTP/PIN), cerca e apri/scarica ogni fattura, affianca e confronta tutti i dati fiscali e imposte con e-Bridge, correggi gli errori in e-Bridge, salva secondo modalità attiva e passa automaticamente alla fattura successiva fino al termine o a ESC.';
-    const details = `Ditta attiva: ${ditta.ragioneSociale} (P.IVA ${ditta.partitaIva}, Codice e-Bridge ${ditta.codiceDittaEBridge}, Regime IVA ${ditta.regimeIva}). ${credSummary} Modalità salvataggio: ${settingsRef.current.requireSaveConfirm ? 'CHIEDI CONFERMA (posiziona mouse con hover su Salva senza premere e attendi OK)' : 'PIENO CONTROLLO AUTONOMO (clicca Salva, verifica e passa subito alla prossima fattura in ciclo continuo)'}.`;
+    const { goal, details } = invoiceBatchContext();
     await startAutonomousGoal(goal, details, { continuousLoop: true, maxSteps: 140 });
-  }, [adeCredentials, bridgeStatus.connected, ditta, startAutonomousGoal]);
+  }, [bridgeStatus.connected, invoiceBatchContext, startAutonomousGoal]);
 
   // OUTSIDE-THE-BOX SAFETY NET: Direct Voice-Command Auto-Dispatcher!
   // If Gemini Live ever hesitates, refuses ("non posso"), or fails internally ("errore di sistema")
@@ -741,13 +790,22 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
 
     autoRouteTimerRef.current = window.setTimeout(async () => {
       autoRouteTimerRef.current = null;
-      if (autonomousRunningRef.current) return;
+      if (autonomousRunningRef.current || directDesktopActionRef.current) return;
       if (lastToolCallAtRef.current >= armedAt - 1500) return;
       if (dedupeKey === lastAutoRoutedUserKeyRef.current) return;
 
       lastAutoRoutedUserKeyRef.current = dedupeKey;
 
       try {
+        if (isInvoiceBatchOrder(userText)) {
+          await handleStartContinuousAdeCycle();
+          return;
+        }
+        if (parseAppOrder(userText).length) {
+          handledAppOrderRef.current = latestUser.id;
+          await startAutonomousGoal(userText, 'Apertura app in sequenza.');
+          return;
+        }
         const resp = await fetch(resolveApiUrl('/api/route-voice-command'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -778,6 +836,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
             toolName: 'voice_router',
             label: `Router Diretto AI: avvio esecuzione autonoma HD ("${route.goal.slice(0, 62)}")`,
           });
+          if (isInvoiceBatchOrder(route.goal)) return await handleStartContinuousAdeCycle();
           await startAutonomousGoal(route.goal, 'Avviato automaticamente da comando vocale.');
         } else if (route.intent === 'resume') {
           appendActionLog({
@@ -833,6 +892,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
     appendActionLog,
     bridgeStatus.connected,
     handleManualResumeAutonomous,
+    handleStartContinuousAdeCycle,
     isScreenSharing,
     liveAgent.transcripts,
     startAutonomousGoal,
@@ -931,6 +991,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
 
   useEffect(() => {
     return () => {
+      autonomousSignalRef.current = 'stop';
       if (frameTimerRef.current) window.clearInterval(frameTimerRef.current);
       if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
       setDesktopBlueBorder(false).catch(() => {});
@@ -1876,8 +1937,85 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
           </div>
         )}
 
+        {/* Mini-lista compatta live in alto: scaletta degli step pianificati e spuntati in tempo reale */}
+        {autonomousCp && Array.isArray(autonomousCp.taskPlan) && autonomousCp.taskPlan.length > 0 && (() => {
+          const steps = autonomousCp.taskPlan!;
+          const doneCount = steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
+          const visibleSteps = expandStepList ? steps : steps.slice(0, 6);
+          const hasHidden = steps.length > 6;
+          return (
+            <div className="border-t border-slate-200/80 dark:border-slate-800/80 px-4 py-2 bg-slate-50/75 dark:bg-slate-950/35">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <div className="flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                  <ListOrdered className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  <span className="font-semibold text-slate-800 dark:text-slate-100">
+                    Scaletta step
+                  </span>
+                  <span aria-hidden="true" className="text-slate-400">·</span>
+                  <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {doneCount}/{steps.length} completati
+                  </span>
+                </div>
+                {hasHidden && (
+                  <button
+                    type="button"
+                    onClick={() => setExpandStepList((v) => !v)}
+                    className="flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap shrink-0"
+                  >
+                    {expandStepList ? (
+                      <>
+                        Mostra meno <ChevronUp className="h-3 w-3" />
+                      </>
+                    ) : (
+                      <>
+                        Tutti ({steps.length}) <ChevronDown className="h-3 w-3" />
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+
+              <ol className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px]">
+                {visibleSteps.map((st, idx) => (
+                  <li
+                    key={st.id || idx}
+                    title={st.note || st.title}
+                    className={`flex items-center gap-1.5 min-w-0 max-w-full ${
+                      st.status === 'done'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : st.status === 'active'
+                        ? 'text-indigo-700 dark:text-indigo-300 font-semibold'
+                        : st.status === 'failed'
+                        ? 'text-red-600 dark:text-red-400 font-medium'
+                        : st.status === 'skipped'
+                        ? 'text-slate-400 dark:text-slate-500 line-through'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {st.status === 'done' ? (
+                      <Check className="h-3.5 w-3.5 shrink-0" />
+                    ) : st.status === 'active' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    ) : st.status === 'failed' ? (
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    ) : st.status === 'skipped' ? (
+                      <SkipForward className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <Circle className="h-3 w-3 shrink-0 opacity-60" />
+                    )}
+                    <span className="font-mono tabular-nums text-[10.5px] opacity-75 shrink-0">
+                      {idx + 1}.
+                    </span>
+                    <span className="truncate max-w-[260px]">{st.title}</span>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          );
+        })()}
+
         {/* Coda multi-fattura/file: visibile solo quando l'agente sta lavorando un batch (2+ elementi) */}
-        {autonomousCp && Array.isArray(autonomousCp.queueState) && autonomousCp.queueState.length > 1 && (
+        {autonomousCp && Array.isArray(autonomousCp.queueState) && autonomousCp.queueState.length > 0 && (
           <div className="border-t border-slate-100 dark:border-slate-800/80 px-4 py-2.5 bg-slate-50/60 dark:bg-slate-950/25">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
               <ListOrdered className="h-3.5 w-3.5" />
@@ -1906,7 +2044,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                   ) : q.status === 'failed' ? (
                     <AlertCircle className="h-3 w-3 shrink-0" />
                   ) : null}
-                  <span className="truncate">{q.name}</span>
+                  <span title={q.note} className="truncate">{q.name}{q.status === 'failed' && q.note ? ` · ${q.note}` : ''}</span>
                 </span>
               ))}
             </div>
@@ -2336,164 +2474,19 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         </div>
       </div>
 
-      {/* Adaptive Visual Learning Memory Viewer Modal */}
+      {/* Categorized, Editable & Self-Correcting Skill & UI Memory Modal */}
       {showMemoryModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 backdrop-blur-[2px] p-4">
-          <div className="w-full max-w-2xl max-h-[82vh] flex flex-col rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400">
-                  <Brain className="h-5 w-5" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Memoria Visiva & Operativa Appresa
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Più usi l’app, più l’AI ricorda tasti, campi e flussi (adattati automaticamente alla finestra).
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowMemoryModal(false)}
-                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-3 divide-x divide-slate-100 dark:divide-slate-800 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-center">
-              <div className="py-2.5 px-3">
-                <div className="text-base font-bold font-mono text-slate-900 dark:text-slate-100">
-                  {learningStats.appsCount}
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">App / Siti conosciuti</div>
-              </div>
-              <div className="py-2.5 px-3">
-                <div className="text-base font-bold font-mono text-indigo-600 dark:text-indigo-400">
-                  {learningStats.totalItems}
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Tasti e regole appresi</div>
-              </div>
-              <div className="py-2.5 px-3">
-                <div className="text-base font-bold font-mono text-emerald-600 dark:text-emerald-400">
-                  {learningStats.totalHits}
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Conferme verificate</div>
-              </div>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-5 space-y-4">
-              {learnedProfiles.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center">
-                  <Brain className="h-8 w-8 mx-auto text-slate-300 dark:text-slate-600 mb-2" />
-                  <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-                    La memoria è pronta ad apprendere
-                  </p>
-                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                    Appena usi l’AI su Agenzia delle Entrate, Buffetti e-Bridge, Chrome, YouTube o Windows, memorizzerà automaticamente ogni tasto, campo e scorciatoia verificati e li sincronizzerà nel tuo account.
-                  </p>
-                </div>
-              ) : (
-                learnedProfiles.map((profile) => (
-                  <div
-                    key={profile.appKey}
-                    className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden"
-                  >
-                    <div className="flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                          {profile.displayName}
-                        </span>
-                        <span className="rounded bg-slate-200/80 dark:bg-slate-700 px-1.5 py-0.5 text-[10px] font-mono text-slate-600 dark:text-slate-300">
-                          {profile.items.length} elementi
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          uiLearningMemory.deleteAppProfile(profile.appKey);
-                          onDeleteLearnedApp?.(profile.appKey);
-                          if (bridgeStatus.connected) {
-                            postBridgeAction('/ui/forget-location', {
-                              appKey: profile.appKey,
-                              label: '',
-                            }).catch(() => {});
-                          }
-                        }}
-                        title="Dimentica questa app"
-                        className="flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-slate-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                        Svuota
-                      </button>
-                    </div>
-                    <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                      {profile.items.map((item) => (
-                        <div
-                          key={item.id}
-                          className="flex items-start justify-between gap-3 px-3.5 py-2.5 text-xs hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-medium text-slate-900 dark:text-slate-100">
-                                {item.label}
-                              </span>
-                              <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300">
-                                {item.kind === 'button'
-                                  ? 'Pulsante'
-                                  : item.kind === 'field'
-                                  ? 'Campo'
-                                  : item.kind === 'tab'
-                                  ? 'Scheda'
-                                  : item.kind === 'menu'
-                                  ? 'Menu'
-                                  : item.kind === 'shortcut'
-                                  ? 'Scorciatoia'
-                                  : 'Flusso'}
-                              </span>
-                              {typeof item.x === 'number' && typeof item.y === 'number' && (
-                                <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                                  ({item.x},{item.y})
-                                  {typeof item.relX === 'number' ? ' · adattivo' : ''}
-                                </span>
-                              )}
-                              <span className="font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
-                                {item.confidence}% · {item.hits} usi
-                              </span>
-                            </div>
-                            {item.note && (
-                              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                                {item.note}
-                              </p>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              uiLearningMemory.deleteItem(profile.appKey, item.id);
-                              if (bridgeStatus.connected) {
-                                postBridgeAction('/ui/forget-location', {
-                                  appKey: profile.appKey,
-                                  label: item.label,
-                                }).catch(() => {});
-                              }
-                            }}
-                            title="Rimuovi elemento"
-                            className="rounded p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 shrink-0"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        </div>
+        <MemoryInspectorModal
+          profiles={learnedProfiles}
+          stats={learningStats}
+          autoEvents={memoryAutoEvents}
+          bridgeConnected={bridgeStatus.connected}
+          onClose={() => setShowMemoryModal(false)}
+          onDeleteApp={(appKey) => onDeleteLearnedApp?.(appKey)}
+          onForgetBridgeLocation={(appKey, label) => {
+            postBridgeAction('/ui/forget-location', { appKey, label }).catch(() => {});
+          }}
+        />
       )}
     </div>
   );

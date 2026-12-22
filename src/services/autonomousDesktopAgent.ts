@@ -1,5 +1,9 @@
+import { recoverRdpSession } from './rdpRecovery';
+import { openDesktopApps, parseAppOrder } from './desktopAppSequence';
+import { browserRecipe } from '../utils/browserRecipes';
+import { compareXmlInvoice, invoiceQueuePage, mergeInvoiceQueue, type XmlInvoiceHeader } from '../utils/invoiceWorkflow';
 import { ControlMode, RdpSpeed } from '../types/invoice';
-import { AgentQueueItem, ForegroundControlBox, ForegroundWindowRect } from '../utils/agentSkills';
+import { AgentQueueItem, AgentTaskStep, ForegroundControlBox, ForegroundWindowRect } from '../utils/agentSkills';
 import { formatFieldMapForModel, valuesMatch, type WindowFieldMap } from '../utils/fieldMap';
 import { CropBoundsNorm, mapCropLocalToGlobal } from '../utils/microZoomMath';
 import { resolveApiUrl } from './apiConfig';
@@ -54,8 +58,6 @@ export function resolveControlTarget(
   const wanted = String(act.targetId).trim().toLowerCase();
   const ctrl = controls.find((c) => String(c.id).toLowerCase() === wanted);
   if (!ctrl) {
-    // Ids are only valid for the screenshot they came with; fall back to x,y if the model gave them.
-    if (typeof act.x === 'number' && typeof act.y === 'number') return { action: act };
     return { action: act, error: `Controllo "${act.targetId}" non presente nella lista di questo step: usa x,y dallo screenshot.` };
   }
   if (ctrl.enabled === false) {
@@ -68,9 +70,28 @@ export function resolveControlTarget(
       y: ctrl.y,
       // The OS rect is already exact, so the extra Micro-Zoom vision round-trip is pure latency.
       type: act.type === 'zoom_click' ? 'click' : act.type,
-      label: act.label || ctrl.text || ctrl.className,
+      label: isIrreversibleLabel(ctrl.text) ? ctrl.text : act.label || ctrl.text || ctrl.className,
     },
   };
+}
+
+type WindowSnapshot = { hwnd?: number; title?: string; processName?: string; rect?: ForegroundWindowRect };
+
+function sameWindow(before?: WindowSnapshot, now?: WindowSnapshot) {
+  return Boolean(before && now && before.title === now.title && before.processName === now.processName &&
+    before.hwnd === now.hwnd && JSON.stringify(before.rect) === JSON.stringify(now.rect));
+}
+
+/** The two visible window titles identify this workstation. Ambiguity is left to the visual planner. */
+function nextLayoutAction(windows: Array<{ title: string; app: string }>, attempted: Set<string>): AgentActionItem | undefined {
+  const sources = windows.filter(w => /^(chrome|msedge|firefox)\.exe$/i.test(w.app) && /agenzia.*entrate|fatture e corrispettivi/i.test(w.title));
+  const remote = windows.filter(w => w.app.toLowerCase() === 'mstsc.exe');
+  if (sources.length !== 1 || remote.length !== 1) return;
+  for (const [win, side] of [[sources[0], 'snap_left'], [remote[0], 'snap_right']] as const) {
+    if (!win.title || attempted.has(win.title)) continue;
+    attempted.add(win.title);
+    return { type: 'manage_window', windowAction: side, target: win.title, label: 'Affianca ' + win.title };
+  }
 }
 
 /** Actions that only read: if one of these fails the screen is untouched, so the batch may go on. */
@@ -79,6 +100,7 @@ const READ_ONLY_ACTION_TYPES = new Set([
   'list_local_files',
   'read_local_file',
   'read_window_fields',
+  'compare_invoice_xml',
   'excel_com_read',
   'wait',
   'wait_until_settled',
@@ -109,12 +131,16 @@ export interface AutonomousTaskCheckpoint {
   pauseReason: string;
   updatedAt: string;
   queueState?: AgentQueueItem[];
+  taskPlan?: AgentTaskStep[];
   stuckCount?: number;
   episodicMemory?: string[];
   lastReadBack?: string;
   lastFileContent?: string;
   activeSkills?: string[];
   continuousLoop?: boolean;
+  invoiceCompanyVat?: string;
+  pendingInvoiceWrite?: { id: string; label: string };
+  mustRereadRdpInvoice?: boolean;
   pendingSaveTarget?: { x: number; y: number; label: string } | null;
 }
 
@@ -125,6 +151,9 @@ export interface AgentActionItem {
     | 'read_window_fields'
     | 'compare_invoice'
     | 'fill_fields'
+    | 'compare_invoice_xml'
+    | 'browser_search'
+    | 'youtube_fullscreen'
     | 'type_secret'
     | 'excel_com_read'
     | 'excel_com_write'
@@ -189,6 +218,8 @@ export interface AgentActionItem {
   folder?: string;
   pattern?: string;
   filePath?: string;
+  bodyNumber?: number;
+  writesInvoice?: boolean;
   sheetName?: string;
   updates?: Array<{ cell: string; value: string }>;
   save?: boolean;
@@ -216,9 +247,12 @@ export interface AgentStepApiResponse {
   progressSummary: string;
   scratchpad: string;
   queueState?: AgentQueueItem[];
+  taskPlan?: AgentTaskStep[];
   activeSkills?: string[];
   learnedInsights?: AiLearnedInsightInput[];
   finalAuditPassed: boolean;
+  sourceEndEvidence?: string;
+  verifiedAbsentId?: string;
   userMessage: string;
   actions: AgentActionItem[];
   /** Which AI provider actually answered this step ('gemini' normally, 'claude' only on automatic fallback). */
@@ -232,6 +266,7 @@ export interface AutonomousRunCallbacks {
   shouldStopOrPause: () => 'none' | 'pause' | 'stop';
   /** Saved credentials, typed by type_secret on the client only: never put in the prompt or logs. */
   getSecret?: (name: AgentSecretName) => string;
+  approvedSaveOnce?: boolean;
   getRequireSaveConfirm?: () => boolean;
   onCheckpointUpdate: (checkpoint: AutonomousTaskCheckpoint) => void;
   onActionLog: (entry: { ok: boolean; toolName: string; label: string }) => void;
@@ -319,13 +354,17 @@ export function loadSavedAutonomousCheckpoint(): AutonomousTaskCheckpoint | null
       status: (parsed.status as AutonomousTaskStatus) || 'paused',
       pauseReason: String(parsed.pauseReason || ''),
       updatedAt: String(parsed.updatedAt || new Date().toISOString()),
-      queueState: Array.isArray(parsed.queueState) ? parsed.queueState.slice(0, 40) : [],
+      queueState: Array.isArray(parsed.queueState) ? parsed.queueState : [],
       stuckCount: Number(parsed.stuckCount || 0),
       episodicMemory: Array.isArray(parsed.episodicMemory) ? parsed.episodicMemory.slice(-8) : [],
       lastReadBack: String(parsed.lastReadBack || ''),
       lastFileContent: String(parsed.lastFileContent || ''),
       activeSkills: Array.isArray(parsed.activeSkills) ? parsed.activeSkills : [],
+      taskPlan: Array.isArray(parsed.taskPlan) ? parsed.taskPlan : undefined,
       continuousLoop: Boolean(parsed.continuousLoop),
+      invoiceCompanyVat: typeof parsed.invoiceCompanyVat === 'string' ? parsed.invoiceCompanyVat : undefined,
+      mustRereadRdpInvoice: parsed.mustRereadRdpInvoice === true,
+      pendingInvoiceWrite: typeof parsed.pendingInvoiceWrite?.id === 'string' ? parsed.pendingInvoiceWrite : undefined,
       pendingSaveTarget:
         parsed.pendingSaveTarget &&
         typeof parsed.pendingSaveTarget.x === 'number' &&
@@ -340,6 +379,32 @@ export function loadSavedAutonomousCheckpoint(): AutonomousTaskCheckpoint | null
   } catch {
     return null;
   }
+}
+
+function parseScratchpadTaskPlan(scratchpad: string | undefined): AgentTaskStep[] | undefined {
+  if (!scratchpad) return undefined;
+  const match = scratchpad.match(/\[PIANO\]\s*([^|\n]+)/i);
+  if (!match) return undefined;
+  const segment = match[1].trim();
+  const re = /(\d+)\.\s*([✓✔→✗✘]|->)?\s*([^0-9]+?)(?=(?:\s+\d+\.|$))/g;
+  const steps: AgentTaskStep[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(segment)) !== null) {
+    const idx = m[1];
+    const marker = (m[2] || '').trim();
+    const title = (m[3] || '').trim().replace(/[;,]+$/, '').trim();
+    if (!title) continue;
+    const status: AgentTaskStep['status'] =
+      marker === '✓' || marker === '✔'
+        ? 'done'
+        : marker === '→' || marker === '->'
+        ? 'active'
+        : marker === '✗' || marker === '✘'
+        ? 'failed'
+        : 'pending';
+    steps.push({ id: `s${idx}`, title, status });
+  }
+  return steps.length > 0 ? steps : undefined;
 }
 
 export function saveAutonomousCheckpoint(cp: AutonomousTaskCheckpoint | null): void {
@@ -625,6 +690,7 @@ interface ActionExecutionResult {
   ok: boolean;
   detail: string;
   usedUnicode?: boolean;
+  visuallyLocated?: boolean;
   readBackText?: string;
   fileContentText?: string;
   hoveredTarget?: { x: number; y: number; label: string };
@@ -634,30 +700,6 @@ interface ActionExecutionResult {
   settledInfo?: { settled: boolean; sawChange: boolean; waitedMs: number; interrupted: boolean };
 }
 
-/** The AdE credentials may be typed only on the AdE site. Returns the reason when they must not. */
-async function secretTargetError(deps: AutonomousEngineDeps): Promise<string> {
-  const res = await deps.getBridgeJson('/browser/url', 2500);
-  if (typeof res.url === 'string' && res.url) {
-    return isAdeUrl(res.url) ? '' : 'BLOCCATO: la pagina davanti non è agenziaentrate.gov.it. Le credenziali AdE si scrivono solo lì.';
-  }
-  // Address bar not readable (or an older Windows app): fall back to the title of the front window.
-  const win = await deps.getBridgeJson('/windows', 1800);
-  const fg = (win.foreground || {}) as { title?: string; isBrowser?: boolean };
-  return fg.isBrowser && /agenzia.*entrate|fatture e corrispettivi|entratel|fisconline/i.test(String(fg.title || ''))
-    ? ''
-    : 'BLOCCATO: non vedo la pagina di accesso dell Agenzia delle Entrate in primo piano. Portala davanti e riprova.';
-}
-
-export function isAdeUrl(url: string): boolean {
-  try {
-    // Browsers hide the scheme in the address bar.
-    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`);
-    return u.protocol === 'https:' && /(^|\.)agenziaentrate\.gov\.it$/.test(u.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
-
 async function executeSingleAgentAction(
   action: AgentActionItem,
   speedMode: RdpSpeed,
@@ -665,10 +707,15 @@ async function executeSingleAgentAction(
   callbacks: AutonomousRunCallbacks,
   deps: AutonomousEngineDeps,
   trustedHints: LearnedPromptHint[] = [],
-  lastFormMap?: WindowFieldMap
+  lastFormMap?: WindowFieldMap,
+  invoiceCompanyVat?: string
 ): Promise<ActionExecutionResult> {
   const timings = getSpeedTimings(speedMode);
   const label = action.label || action.type;
+  if (['click','click_and_type','zoom_click','zoom_set_cell','hover','type_secret','remember_location'].includes(action.type) &&
+      ![action.x, action.y].every(n => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1000)) {
+    return { ok: false, detail: 'Coordinate assenti o fuori schermo: rileggi il bersaglio.' };
+  }
 
   if (action.type === 'list_local_files') {
     const res = await deps.postBridgeAction(
@@ -697,18 +744,35 @@ async function executeSingleAgentAction(
     return { ok: false, detail: `Errore elenco file: ${res.error || 'aggiorna App Windows v2.10.0'}` };
   }
 
-  if (action.type === 'read_local_file') {
+  if (action.type === 'read_local_file' || action.type === 'compare_invoice_xml') {
     const filePath = String(action.filePath || action.target || '').trim();
     const res = await deps.postBridgeAction(
       '/files/read',
       {
         filePath,
+        bodyNumber: action.bodyNumber,
         sheetName: action.sheetName || '',
         maxRows: 120,
       },
       7000
     );
     if (res.ok) {
+      if (action.type === 'compare_invoice_xml') {
+        const source = res.fattura as XmlInvoiceHeader | undefined;
+        if (!source || !Array.isArray(source.riepiloghiIVA)) return { ok: false, detail: 'Il file non contiene una fattura XML leggibile.' };
+        if (invoiceCompanyVat && ![source.cedentePartitaIVA, source.cessionarioPartitaIVA].includes(invoiceCompanyVat)) {
+          return { ok: false, detail: 'La partita IVA della ditta attiva non corrisponde a cedente o cessionario del file.' };
+        }
+        const target = await deps.getBridgeJson('/windows/fields', 4000);
+        let map = target as unknown as WindowFieldMap;
+        if (!map.ok || (!map.remote && !/e[- ]?bridge|buffetti/i.test(map.title || ''))) {
+          return { ok: false, detail: 'Porta in primo piano la scheda fattura e-Bridge.' };
+        }
+        if (map.remote) map = await readRemoteWindowFieldsByVision(map, 'Leggi le etichette e i valori visibili della fattura in e-Bridge, compresi P.IVA cedente, numero, data e castelletto IVA.');
+        if (!map.ok || !map.fields?.length) return { ok: false, detail: map.error || 'Campi e-Bridge illeggibili.' };
+        const report = compareXmlInvoice(source, map.fields);
+        return { ok: true, detail: 'Confronto XML con la maschera ' + (map.remote ? 'RDP' : 'Windows'), fileContentText: report };
+      }
       const preview = String(res.preview || '');
       const header = `FILE LETTO (${String(res.format || '')}): ${String(res.file || filePath)}${
         res.sheet ? ` [Foglio: ${String(res.sheet)}]` : ''
@@ -758,6 +822,7 @@ async function executeSingleAgentAction(
       numero: action.numero ? String(action.numero) : undefined,
       direction: action.invoiceDirection === 'passiva' || action.invoiceDirection === 'attiva' ? action.invoiceDirection : undefined,
       fix: action.fix !== false,
+      companyVat: invoiceCompanyVat,
       speed: speedMode,
     });
     return { ok: res.ok, detail: res.detail, fileContentText: res.text, formMap: res.map };
@@ -832,9 +897,11 @@ async function executeSingleAgentAction(
     }
     let filled = 0;
     for (const item of fields.slice(0, 20)) {
+      if (callbacks.shouldStopOrPause() !== 'none') return { ok: false, detail: 'Compilazione interrotta.' };
       const tabsBefore = Math.max(0, Math.min(12, Number(item.tabsBefore || 0)));
       if (tabsBefore > 0) {
-        await deps.postBridgeAction('/action/keys', { keys: ['tab'], repeat: tabsBefore, speed: speedMode });
+        const move = await deps.postBridgeAction('/action/keys', { keys: ['tab'], repeat: tabsBefore, speed: speedMode });
+        if (!move.ok) return { ok: false, detail: 'Spostamento Tab non riuscito; rileggi la maschera.' };
         await deps.sleep(timings.betweenActionsMs);
       }
       const ck = item.confirmKey || 'tab';
@@ -851,7 +918,8 @@ async function executeSingleAgentAction(
         return { ok: false, detail: `Tab-Fill fermato al campo ${filled + 1}: ${tRes.error || ''}` };
       }
       if (ck === 'down') {
-        await deps.postBridgeAction('/action/keys', { keys: ['down'], repeat: 1, speed: speedMode });
+        const move = await deps.postBridgeAction('/action/keys', { keys: ['down'], repeat: 1, speed: speedMode });
+        if (!move.ok) return { ok: false, detail: 'Riga successiva non verificata; rileggi la maschera.' };
       }
       filled++;
       await deps.sleep(timings.betweenActionsMs);
@@ -968,41 +1036,21 @@ async function executeSingleAgentAction(
   }
 
   if (action.type === 'remember_location') {
-    const res = await deps.postBridgeAction(
-      '/ui/remember-location',
-      {
-        label: String(action.label || ''),
-        x: Number(action.x ?? -1),
-        y: Number(action.y ?? -1),
-        note: String(action.note || ''),
-      },
-      4000
-    );
-    return {
-      ok: Boolean(res.ok),
-      detail: res.ok
-        ? `Posizione "${action.label || ''}" salvata in libreria permanente`
-        : `Errore memorizzazione posizione: ${res.error || ''}`,
-    };
+    return { ok: true, detail: 'Annotazione visiva da verificare al prossimo utilizzo.' };
   }
 
   if (action.type === 'open_app') {
-    const appName = String(action.target || '').trim();
-    const res = await deps.postBridgeAction('/apps/open', { appName });
-    if (res.ok) {
-      await deps.sleep(speedMode === 'safe' ? 500 : 320);
-      return { ok: true, detail: `Aperto "${appName}"` };
-    }
-    return { ok: false, detail: `Impossibile aprire "${appName}": ${res.error || ''}` };
+    return openDesktopApps(action.target || '', deps, () => callbacks.shouldStopOrPause() !== 'none');
   }
 
   if (action.type === 'zoom_click') {
     const coarseX = Number(action.x ?? 500);
     const coarseY = Number(action.y ?? 500);
-    const trusted = findTrustedHintNear(label, coarseX, coarseY, trustedHints);
+    const trusted = !isIrreversibleLabel(label) && findTrustedHintNear(label, coarseX, coarseY, trustedHints);
     const refined = trusted
       ? { x: trusted.x as number, y: trusted.y as number, zoomed: false, confidence: trusted.confidence / 100 }
       : await resolveMicroZoomCoords(coarseX, coarseY, label, deps);
+    if ((!trusted && !refined.zoomed) || callbacks.shouldStopOrPause() !== 'none') return { ok: false, detail: 'Bersaglio non confermato sul ritaglio corrente.' };
     callbacks.onTargetLocated?.({
       x: refined.x,
       y: refined.y,
@@ -1022,6 +1070,7 @@ async function executeSingleAgentAction(
       detail: cRes.ok
         ? `${trusted ? 'Memoria (no re-scan) ' : refined.zoomed ? 'Micro-Zoom 4x ' : ''}${action.tripleClick ? 'Triplo ' : ''}Click (${refined.x},${refined.y}) — ${label}`
         : `Errore Micro-Zoom click: ${cRes.error || ''}`,
+      visuallyLocated: refined.zoomed,
       resolvedCoords: { x: refined.x, y: refined.y },
     };
   }
@@ -1033,6 +1082,7 @@ async function executeSingleAgentAction(
 
     if (action.type === 'zoom_set_cell' && typeof targetX === 'number' && typeof targetY === 'number') {
       const refined = await resolveMicroZoomCoords(targetX, targetY, label, deps);
+      if (!refined.zoomed || callbacks.shouldStopOrPause() !== 'none') return { ok: false, detail: 'Cella non confermata nel ritaglio corrente.' };
       targetX = refined.x;
       targetY = refined.y;
       zoomedUsed = refined.zoomed;
@@ -1104,22 +1154,12 @@ async function executeSingleAgentAction(
     if (typeof action.x !== 'number' || typeof action.y !== 'number') {
       return { ok: false, detail: 'type_secret senza campo: indica targetId o x,y del campo.' };
     }
-    const blocked = await secretTargetError(deps);
-    if (blocked) return { ok: false, detail: blocked };
     callbacks.onTargetLocated?.({ x: action.x, y: action.y, label, ok: true });
-    const cRes = await deps.postBridgeAction('/action/click', { x: action.x, y: action.y, speed: speedMode });
-    if (!cRes.ok) return { ok: false, detail: `Errore click campo ${name}: ${cRes.error || ''}` };
-    await deps.sleep(timings.clickSettleMs);
-    const tRes = await deps.postBridgeAction('/action/type', {
-      text: secretValue,
-      replaceExisting: true,
-      pressTabAfter: false,
-      pressEnter: Boolean(action.pressEnter),
-      speed: speedMode,
-      useUnicode: true,
-      excelSafe: true,
+    const result = await deps.postBridgeAction('/action/type-ade-credential', {
+      name, text: secretValue, x: action.x, y: action.y, pressEnter: Boolean(action.pressEnter),
     });
-    return { ok: tRes.ok, detail: tRes.ok ? `Inserito ${name} (••••)` : `Errore scrittura ${name}: ${tRes.error || ''}` };
+    return { ok: result.ok, detail: result.ok ? `Inserito ${name} (••••)` :
+      'Credenziale non inserita. Verifica il portale in Chrome o Edge o completa il login sul PC.' };
   }
 
   if (action.type === 'click_and_type') {
@@ -1174,7 +1214,7 @@ async function executeSingleAgentAction(
     const coarseX = Number(action.x ?? 500);
     const coarseY = Number(action.y ?? 500);
     const shouldZoomHover = /salva|save|registra|conferma|icona|menu|pulsant|tasto/i.test(label);
-    const refined = shouldZoomHover
+    const refined = shouldZoomHover && !action.targetId
       ? await resolveMicroZoomCoords(coarseX, coarseY, label, deps)
       : { x: coarseX, y: coarseY, zoomed: false };
     callbacks.onTargetLocated?.({
@@ -1195,7 +1235,7 @@ async function executeSingleAgentAction(
         : mRes.status === 404
         ? `Bersaglio individuato a (${refined.x},${refined.y}) — aggiorna l'App Windows per il puntamento automatico del cursore`
         : `Errore spostamento mouse: ${mRes.error || ''}`,
-      hoveredTarget: { x: refined.x, y: refined.y, label },
+      hoveredTarget: mRes.ok && (refined.zoomed || action.targetId) && /salva|save|registra/i.test(label) ? { x: refined.x, y: refined.y, label } : undefined,
       resolvedCoords: { x: refined.x, y: refined.y },
     };
   }
@@ -1351,6 +1391,7 @@ export async function runAutonomousDesktopLoop(
   };
 
   let pendingUserNote = userNote.trim();
+  let approvedSaveOnce = Boolean(callbacks.approvedSaveOnce && initialCheckpoint.pendingSaveTarget);
   let stepsInThisBurst = 0;
   /** Step number a hover last parked the cursor on a Salva-like button, to expire stale ones. */
   let pendingSaveTargetStep = cp.pendingSaveTarget ? cp.stepCount : -1;
@@ -1379,9 +1420,28 @@ export async function runAutonomousDesktopLoop(
   // Lower Ponte e-Bridge behind target windows (without minimizing WebView2)
   await deps.postBridgeAction('/windows/lower-self', {}, 1500).catch(() => {});
 
+  const requestedApps = !cp.continuousLoop ? parseAppOrder(cp.goal) : [];
+  if (requestedApps.length) {
+    const opened = await openDesktopApps(requestedApps, deps, () => callbacks.shouldStopOrPause() !== 'none', (message, ok) => {
+      commit({ progressSummary: message });
+      callbacks.onActionLog({ ok, toolName: 'open_app', label: message });
+    });
+    const frame = await deps.fetchScreenshot(false, 2200);
+    if (frame) callbacks.onFrame?.(frame);
+    const status = opened.ok ? 'completed' : callbacks.shouldStopOrPause() === 'none' ? 'blocked' : 'paused';
+    commit({ status, stepCount: cp.stepCount + opened.outcomes.length, progressSummary: opened.detail,
+      pauseReason: opened.ok ? '' : opened.detail });
+    return { ok: opened.ok, status, stepsExecuted: opened.outcomes.length, summary: opened.detail, userMessage: opened.detail, checkpoint: { ...cp } };
+  }
+
   const timings = getSpeedTimings(cp.speedMode);
 
-  while (cp.stepCount < cp.maxSteps) {
+  let repeatedIdlePlans = 0;
+  let previousIdleFrame: string | null = null;
+  let previousIdleQueue = '';
+  const layoutAttempted = new Set<string>();
+  while (cp.continuousLoop || cp.stepCount < cp.maxSteps) {
+    if (cp.continuousLoop && cp.stepCount >= cp.maxSteps) cp.maxSteps = cp.stepCount + 50;
     // 1. Check user Pause / Stop signal BEFORE planning next step
     const signal = callbacks.shouldStopOrPause();
     if (signal === 'pause' || signal === 'stop') {
@@ -1484,7 +1544,28 @@ export async function runAutonomousDesktopLoop(
           })
         : undefined;
 
-    const foregroundControls: ForegroundControlBox[] = Array.isArray(ctrlRes.controls)
+    if (foregroundWindow?.processName?.toLowerCase() === 'mstsc.exe') {
+      const recovery = await recoverRdpSession(deps, () => callbacks.shouldStopOrPause() !== 'none',
+        () => commit({ progressSummary: 'Desktop remoto scollegato. Verifico la riconnessione…' }));
+      if (recovery === 'interrupted') continue;
+      if (recovery === 'blocked') {
+        const msg = 'Desktop remoto richiede un intervento. Coda salvata, riprendi dopo la riconnessione.';
+        commit({ status: 'awaiting_confirm', pauseReason: msg, progressSummary: msg, pendingSaveTarget: null, mustRereadRdpInvoice: Boolean(cp.continuousLoop) });
+        return { ok:false, status:'awaiting_confirm', stepsExecuted:stepsInThisBurst, summary:msg, userMessage:msg, checkpoint:{ ...cp } };
+      }
+      if (recovery === 'reobserve') {
+        pendingUserNote = 'Il dialogo RDP è scomparso. Verifica che la sessione, la ditta e la fattura siano quelle attese. Rileggi la maschera e verifica l’eventuale registrazione pendente prima di agire.';
+        approvedSaveOnce = false;
+        cp.pendingSaveTarget = null;
+        cp.lastReadBack = '';
+        cp.lastFileContent = '';
+        commit({ progressSummary: 'Rilettura Desktop remoto dopo il tentativo di riconnessione.', mustRereadRdpInvoice: Boolean(cp.continuousLoop) });
+        continue;
+      }
+    }
+
+    const controlWindow = (ctrlRes as { foreground?: WindowSnapshot }).foreground;
+    const foregroundControls: ForegroundControlBox[] = (!controlWindow || sameWindow(foregroundWindow, controlWindow)) && Array.isArray(ctrlRes.controls)
       ? (ctrlRes.controls as ForegroundControlBox[]).slice(0, 40)
       : [];
     const rememberedHints: Array<{
@@ -1531,7 +1612,11 @@ export async function runAutonomousDesktopLoop(
     // so give the HTTP socket 70s to never prematurely abort a valid in-flight plan.
     const timeoutMs = 70000;
 
-    const stepResp = await deps.requestAgentStep(
+    const layout = cp.continuousLoop && !pendingUserNote ? nextLayoutAction(openWindows, layoutAttempted) : undefined;
+    const stepResp = layout ? { ok: true, data: {
+      status: 'continue', actions: [layout], progressSummary: layout.label, scratchpad: cp.scratchpad,
+      finalAuditPassed: false, thought: '', userMessage: '',
+    } as AgentStepApiResponse } : await deps.requestAgentStep(
       {
         imageBase64: griddedImg,
         mimeType: 'image/jpeg',
@@ -1541,14 +1626,16 @@ export async function runAutonomousDesktopLoop(
         maxSteps: cp.maxSteps,
         speedMode: cp.speedMode,
         controlMode: cp.controlMode,
-        requireSaveConfirm: cp.requireSaveConfirm,
+        requireSaveConfirm: cp.requireSaveConfirm && !approvedSaveOnce,
         scratchpad: cp.scratchpad,
         openWindows,
         foregroundWindow,
         foregroundControls,
         rememberedHints,
         learnedKnowledge,
-        queueState: cp.queueState || [],
+        continuousLoop: Boolean(cp.continuousLoop),
+        pendingInvoiceWrite: cp.pendingInvoiceWrite,
+        queueState: cp.continuousLoop ? invoiceQueuePage(cp.queueState || []) : cp.queueState || [],
         stuckCount: consecutiveNoChange,
         episodicMemory: cp.episodicMemory || [],
         lastReadBack: cp.lastReadBack || '',
@@ -1557,7 +1644,8 @@ export async function runAutonomousDesktopLoop(
         cursorPos,
         recentHistory: cp.recentHistory.slice(-10),
         lastStepFeedback: cp.lastStepFeedback,
-        userNote: pendingUserNote,
+        userNote: [pendingUserNote, cp.mustRereadRdpInvoice &&
+          'Dopo la disconnessione porta RDP in primo piano e rileggi la scheda con read_window_fields o compare_invoice_xml, prima di scrivere o registrare.'].filter(Boolean).join(' '),
         secretsAvailable: AGENT_SECRET_NAMES.filter((n) => Boolean(callbacks.getSecret?.(n))),
       },
       timeoutMs
@@ -1588,7 +1676,29 @@ export async function runAutonomousDesktopLoop(
     }
 
     const plan = stepResp.data;
+    const needsCurrentWindow = (plan.actions || []).some(a => !READ_ONLY_ACTION_TYPES.has(a.type) &&
+      a.type !== 'manage_window' && a.type !== 'open_app');
+    if (needsCurrentWindow) {
+      const [current, fresh] = await Promise.all([
+        deps.getBridgeJson('/windows', 1800),
+        cp.continuousLoop ? deps.fetchScreenshot(true, 4500, { maxSide: timings.maxSide, quality: timings.quality }) : null,
+      ]);
+      const sceneChanged = cp.continuousLoop && (!fresh || (await deps.computeDiff(hdImg, fresh)).changed);
+      if (!current.ok || !sameWindow(foregroundWindow, current.foreground as WindowSnapshot) || sceneChanged) {
+        cp.lastStepFeedback = 'La schermata è cambiata durante la pianificazione. Rileggi finestra e bersaglio.';
+        if (++consecutiveFailures >= 4) {
+          commit({ status: 'paused', pauseReason: cp.lastStepFeedback });
+          return { ok: false, status: 'paused', stepsExecuted: stepsInThisBurst, summary: cp.lastStepFeedback,
+            userMessage: cp.lastStepFeedback, checkpoint: { ...cp } };
+        }
+        commit();
+        continue;
+      }
+    }
+    if (callbacks.shouldStopOrPause() !== 'none') continue;
     consecutiveFailures = 0;
+    const approvedThisStep = approvedSaveOnce;
+    approvedSaveOnce = false;
     pendingUserNote = '';
 
     // Persist updated scratchpad, queueState, activeSkills & progress immediately
@@ -1597,7 +1707,22 @@ export async function runAutonomousDesktopLoop(
     if (plan.scratchpad) cp.scratchpad = plan.scratchpad;
     if (plan.progressSummary) cp.progressSummary = plan.progressSummary;
     if (Array.isArray(plan.queueState) && plan.queueState.length > 0) {
-      cp.queueState = plan.queueState;
+      cp.queueState = cp.continuousLoop ? mergeInvoiceQueue(cp.queueState || [], plan.queueState) : plan.queueState;
+    }
+    if (cp.pendingInvoiceWrite) {
+      const row = cp.queueState?.find(q => q.id === cp.pendingInvoiceWrite?.id);
+      if (row?.note && (row.status === 'done' || row.status === 'failed') ||
+        (plan.verifiedAbsentId === cp.pendingInvoiceWrite.id && plan.actions?.length === 0)) {
+        cp.pendingInvoiceWrite = undefined;
+      }
+    }
+    if (Array.isArray(plan.taskPlan) && plan.taskPlan.length > 0) {
+      cp.taskPlan = plan.taskPlan;
+    } else if (plan.scratchpad) {
+      const derivedPlan = parseScratchpadTaskPlan(plan.scratchpad);
+      if (derivedPlan && derivedPlan.length > 0) {
+        cp.taskPlan = derivedPlan;
+      }
     }
     if (Array.isArray(plan.activeSkills) && plan.activeSkills.length > 0) {
       cp.activeSkills = plan.activeSkills;
@@ -1629,18 +1754,37 @@ export async function runAutonomousDesktopLoop(
     const pendingInQueue = (cp.queueState || []).filter(
       (q) => q.status === 'pending' || q.status === 'active'
     );
-    if (plan.status === 'done' && pendingInQueue.length > 0) {
-      const nextItem = pendingInQueue[0];
-      cp.lastStepFeedback = `CODA MULTI-FILE NON TERMINATA: resta ancora "${nextItem.name}" (${pendingInQueue.length} file rimanenti). Apri subito "${nextItem.name}" e continua autonomamente!`;
-      commit({
-        progressSummary: `File completato — passo automaticamente a "${nextItem.name}"`,
-      });
-      callbacks.onActionLog({
-        ok: true,
-        toolName: 'queue_orchestrator',
-        label: `Avvio automatico file successivo in coda: ${nextItem.name}`,
-      });
-      continue;
+    if (cp.continuousLoop) {
+      // A repeated static wait/empty plan must not spend API calls forever. Changed frames reset the watchdog.
+      const idle = (plan.actions || []).length === 0;
+      const queueSignature = idle ? JSON.stringify(cp.queueState) : '';
+      const idleFrameUnchanged = idle && previousIdleFrame &&
+        (hdImg === previousIdleFrame || !(await deps.computeDiff(previousIdleFrame, hdImg)).changed);
+      repeatedIdlePlans = idleFrameUnchanged && queueSignature === previousIdleQueue ? repeatedIdlePlans + 1 : 0;
+      previousIdleFrame = idle ? hdImg : null;
+      previousIdleQueue = queueSignature;
+      if (repeatedIdlePlans >= 5) {
+        const msg = 'La stessa schermata non offre altri passaggi verificabili. Coda salvata.';
+        commit({ status: 'blocked', pauseReason: msg });
+        return { ok: false, status: 'blocked', stepsExecuted: stepsInThisBurst, summary: msg, userMessage: msg, checkpoint: { ...cp } };
+      }
+    }
+    if (plan.status === 'done') {
+      const missing = cp.pendingInvoiceWrite ? 'Verifica l’esito della registrazione in sospeso.' : pendingInQueue[0] ? 'Resta in coda: ' + pendingInQueue[0].name
+        : !plan.finalAuditPassed || plan.actions?.length ? 'Verifica il risultato sullo schermo in uno step senza azioni.'
+        : cp.continuousLoop && !plan.sourceEndEvidence?.trim() ? 'Verifica la fine dell’elenco della fonte e indica sourceEndEvidence.'
+        : '';
+      if (missing) {
+        cp.lastStepFeedback = missing;
+        commit({ progressSummary: missing });
+        continue;
+      }
+      const failed = (cp.queueState || []).filter(q => q.status === 'failed');
+      if (cp.continuousLoop && failed.length) {
+        const msg = 'Elenco esaurito. Documenti da verificare: ' + failed.map(q => q.name).join(', ');
+        commit({ status: 'blocked', pauseReason: msg, progressSummary: msg });
+        return { ok: false, status: 'blocked', stepsExecuted: stepsInThisBurst, summary: msg, userMessage: msg, checkpoint: { ...cp } };
+      }
     }
 
     // 5. Handle terminal or pause statuses returned by the Brain
@@ -1661,11 +1805,14 @@ export async function runAutonomousDesktopLoop(
     if (plan.status === 'needs_user_confirmation') {
       // Execute any hover action returned alongside needs_user_confirmation so the cursor
       // physically points at the "Salva" button WITHOUT clicking it!
+      cp.pendingSaveTarget = null;
       const prePauseHovers = Array.isArray(plan.actions)
         ? plan.actions.filter((a) => a.type === 'hover')
         : [];
       for (const hAct of prePauseHovers) {
-        const hRes = await executeSingleAgentAction(hAct, cp.speedMode, hdImg, callbacks, deps);
+        const resolved = resolveControlTarget(hAct, foregroundControls);
+        if (resolved.error) continue;
+        const hRes = await executeSingleAgentAction(resolved.action, cp.speedMode, hdImg, callbacks, deps);
         if (hRes.hoveredTarget) {
           cp.pendingSaveTarget = hRes.hoveredTarget;
           pendingSaveTargetStep = cp.stepCount;
@@ -1731,8 +1878,13 @@ export async function runAutonomousDesktopLoop(
     }
 
     // 6. Execute planned atomic action(s) on Windows
-    const actions = Array.isArray(plan.actions) ? plan.actions : [];
+    const planned = Array.isArray(plan.actions) ? plan.actions : [];
+    // Window layouts, navigation and observations invalidate the remainder of an old plan.
+    // compare_invoice brings the form to the front and reads it fresh, so it may follow any action (e.g. the download click).
+    const boundary = planned.findIndex((a, i) => planned[i + 1]?.type !== 'compare_invoice' && (['compare_invoice','fill_fields','open_app','manage_window','browser_search','youtube_fullscreen','read_window_fields','compare_invoice_xml','read_local_file','wait_until_settled','key_sequence','scroll','zoom_click','click'].includes(a.type) || a.pressEnter || a.type === 'press_keys' && /enter|escape|f[1-9]|alt/i.test((a.keys || []).join(' '))));
+    const actions = boundary < 0 ? planned : planned.slice(0, boundary + 1);
     if (actions.length === 0) {
+      commit();
       await deps.sleep(350);
       continue;
     }
@@ -1756,6 +1908,7 @@ export async function runAutonomousDesktopLoop(
     const executedUiTargets: Array<{
       label: string;
       kind: 'button' | 'field';
+      grounded: boolean;
       x: number;
       y: number;
     }> = [];
@@ -1780,7 +1933,22 @@ export async function runAutonomousDesktopLoop(
         };
       }
 
-      const resolved = resolveControlTarget(actions[i], foregroundControls);
+      let controls = foregroundControls;
+      let requested = actions[i];
+      if (requested.targetId) {
+        const latest = await deps.getBridgeJson('/windows/controls', 1800);
+        const snapshot = latest.foreground as WindowSnapshot | undefined;
+        controls = latest.ok && Array.isArray(latest.controls) && (!snapshot || sameWindow(foregroundWindow, snapshot))
+          ? latest.controls as ForegroundControlBox[] : [];
+        const original = foregroundControls.find(c => c.id.toLowerCase() === requested.targetId?.toLowerCase());
+        const matches = original ? controls.filter(c => c.className === original.className && c.text === original.text) : [];
+        // IDs are enumeration positions, so they can be reassigned. Disambiguate repeated labels by geometry.
+        const match = matches.length === 1 && original?.text ? matches[0]
+          : matches.find(c => c.id === original?.id && c.x === original?.x && c.y === original?.y);
+        controls = match ? [match] : [];
+        if (match) requested = { ...requested, targetId: match.id };
+      }
+      const resolved = resolveControlTarget(requested, controls);
       const act = resolved.action;
       if (
         act.type !== 'wait' &&
@@ -1808,10 +1976,50 @@ export async function runAutonomousDesktopLoop(
         lastClickAction = act;
       }
 
+      const write = act.writesInvoice === true || (['click','zoom_click','press_keys','key_sequence'].includes(act.type) &&
+        (/salva|registra(?:zione)?\b|contabilizza|importa(?:zione)?\b/i.test(act.label) || act.keys?.join('+').toLowerCase() === 'ctrl+s'));
+      if (cp.continuousLoop && write && (callbacks.getRequireSaveConfirm?.() ?? cp.requireSaveConfirm) && !approvedThisStep) {
+        cp.lastStepFeedback = 'Serve conferma. Individua Salva/Registra, esegui hover e chiedi conferma.';
+        stepDetails.push(cp.lastStepFeedback);
+        allOk = false;
+        break;
+      }
+      if (approvedThisStep && (!write || actions.length !== 1)) {
+        stepDetails.push('Conferma scaduta: ricontrolla la fattura e richiedi conferma.');
+        allOk = false;
+        break;
+      }
+      const recipe = (act.type === 'browser_search' || act.type === 'youtube_fullscreen')
+        ? browserRecipe(act, foregroundWindow, foregroundControls) : undefined;
+      if (callbacks.shouldStopOrPause() !== 'none') break;
+      const editsField = ['type_text', 'fill_fields', 'click_and_type', 'tab_fill', 'zoom_set_cell', 'excel_set_cell', 'excel_com_write'].includes(act.type);
+      if (cp.mustRereadRdpInvoice && (write || editsField)) {
+        stepDetails.push('Rileggi la scheda dopo la riconnessione prima di modificare o registrare.');
+        allOk = false;
+        break;
+      }
+      if (cp.continuousLoop && write && !resolved.error) {
+        const active = cp.queueState?.filter(q => q.status === 'active') || [];
+        if (cp.pendingInvoiceWrite || active.length !== 1) {
+          stepDetails.push(cp.pendingInvoiceWrite ? 'Registrazione già tentata. Cerca il documento e verifica l’esito prima di riprovare.'
+            : 'Identifica una sola fattura attiva prima di registrare.');
+          allOk = false;
+          break;
+        }
+        // Persist intent BEFORE dispatch: a lost response or a restart is an unknown outcome.
+        commit({ pendingInvoiceWrite: { id: active[0].id, label: act.label } });
+      }
       const res: ActionExecutionResult = resolved.error
         ? { ok: false, detail: resolved.error }
-        : await executeSingleAgentAction(act, cp.speedMode, hdImg, callbacks, deps, learnedKnowledge.hints, lastFormMap);
+        : recipe && !recipe.action ? { ok: Boolean(recipe.ok), detail: recipe.detail || '' }
+        : await executeSingleAgentAction(recipe?.action || act, cp.speedMode, hdImg, callbacks, deps, learnedKnowledge.hints, lastFormMap, cp.invoiceCompanyVat);
       if (!res.ok) allOk = false;
+      if (res.ok && foregroundWindow?.processName?.toLowerCase() === 'mstsc.exe' &&
+          (act.type === 'compare_invoice_xml' || act.type === 'read_window_fields' && res.detail.includes('[RDP]'))) {
+        cp.mustRereadRdpInvoice = false;
+      }
+      // compare_invoice re-reads the RDP form itself before it types anything.
+      if (act.type === 'compare_invoice' && res.formMap?.source === 'vision') cp.mustRereadRdpInvoice = false;
       if (res.ok && act.type === 'remember_location' && typeof act.x === 'number' && typeof act.y === 'number') {
         uiLearningMemory.learnElement({
           foreground: foregroundWindow,
@@ -1821,7 +2029,7 @@ export async function runAutonomousDesktopLoop(
           y: act.y,
           note: act.note || '',
           source: 'ai_vision',
-          verifiedHit: true,
+          verifiedHit: false,
         });
       }
       if (
@@ -1834,6 +2042,7 @@ export async function runAutonomousDesktopLoop(
         executedUiTargets.push({
           label: act.label,
           kind: act.type === 'click_and_type' ? 'field' : 'button',
+          grounded: Boolean(act.targetId || res.visuallyLocated),
           x: res.resolvedCoords.x,
           y: res.resolvedCoords.y,
         });
@@ -1873,7 +2082,7 @@ export async function runAutonomousDesktopLoop(
         };
       }
 
-      if (!res.ok && i < actions.length - 1 && !READ_ONLY_ACTION_TYPES.has(act.type)) {
+      if (!res.ok && i < actions.length - 1 && (!READ_ONLY_ACTION_TYPES.has(act.type) || cp.continuousLoop)) {
         // A failed action that was supposed to change something leaves the screen in an unknown
         // state: the rest of the batch would run blind, typing into the wrong field or clicking
         // Salva on the wrong record. A failed read changes nothing, so it does not stop the batch.
@@ -1887,6 +2096,7 @@ export async function runAutonomousDesktopLoop(
         break;
       }
 
+      if (cp.continuousLoop && write) break;
       if (i < actions.length - 1) {
         await deps.sleep(timings.betweenActionsMs);
       }
@@ -1911,6 +2121,7 @@ export async function runAutonomousDesktopLoop(
     let diff = await deps.computeDiff(hdImg, afterImg);
 
     if (
+      allOk && callbacks.shouldStopOrPause() === 'none' && !cp.continuousLoop &&
       !diff.changed &&
       actions.length === 1 &&
       lastClickAction &&
@@ -1954,6 +2165,7 @@ export async function runAutonomousDesktopLoop(
         `NESSUN RE-CLICK AUTOMATICO su "${lastClickAction.label}" (azione non annullabile): verifica allo step successivo.`
       );
     } else if (
+      allOk && callbacks.shouldStopOrPause() === 'none' && !cp.continuousLoop &&
       !diff.changed &&
       actions.length === 1 &&
       lastTypingAction &&
@@ -1995,7 +2207,7 @@ export async function runAutonomousDesktopLoop(
       // Automatic Reinforcement Learning: every verified UI target that caused a real screen change is learned & sharpened!
       // afterImg must exist: computeDiff reports changed=true when a screenshot is missing, and a
       // failed capture is not proof that the click landed — learning from it poisons the memory.
-      if (afterImg && diff.changed && foregroundWindow && executedUiTargets.length > 0) {
+      if (afterImg && diff.changePercent > 0 && diff.changed && allOk && actions.length === 1 && foregroundWindow && executedUiTargets.length === 1 && executedUiTargets[0].grounded) {
         let reinforced = 0;
         for (const t of executedUiTargets) {
           const okLearn = uiLearningMemory.learnElement({
@@ -2012,7 +2224,7 @@ export async function runAutonomousDesktopLoop(
             deps
               .postBridgeAction(
                 '/ui/remember-location',
-                { label: t.label, x: t.x, y: t.y, note: '', verified: true },
+                { label: t.label, x: t.x, y: t.y, note: '', verified: true, expectedAppKey: (ctrlRes as { appKey?: string }).appKey },
                 1800
               )
               .catch(() => {});
@@ -2039,15 +2251,14 @@ export async function runAutonomousDesktopLoop(
 
     // Continuous multi-invoice batch loop: seamlessly extend step budget while work remains!
     const stillHasQueueWork =
-      Boolean(cp.continuousLoop) ||
-      (cp.queueState || []).some((q) => q.status === 'pending' || q.status === 'active');
+      !cp.continuousLoop && (cp.queueState || []).some((q) => q.status === 'pending' || q.status === 'active');
     if (stillHasQueueWork && cp.stepCount >= cp.maxSteps - 3 && cp.stepCount < 400) {
       cp.maxSteps = Math.min(400, cp.maxSteps + 50);
     }
 
     commit();
 
-    if (!allOk && consecutiveNoChange >= 4) {
+    if ((!allOk && consecutiveNoChange >= 4) || (cp.continuousLoop && consecutiveNoChange >= 8)) {
       const msg = 'Lo schermo non risponde agli ultimi tentativi: mi sono fermato al punto salvato.';
       commit({ status: 'paused', pauseReason: msg });
       return {

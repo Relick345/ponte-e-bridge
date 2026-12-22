@@ -135,9 +135,9 @@ async function run(sc: Scenario, strategy: 'prima' | 'adesso') {
 
   const post = async (path: string, p: Record<string, any>) => {
     if (path === '/windows/manage') {
-      if (sc.focusDenied) return { ok: true, isForeground: false };
+      if (sc.focusDenied) return { ok: true, verifiedForeground: false };
       await page.evaluate(() => { document.getElementById('rdp')!.style.zIndex = '3'; });
-      return { ok: true, isForeground: true };
+      return { ok: true, verifiedForeground: true };
     }
     if (path === '/files/read') return { ok: true, format: 'fatturapa_xml', file: 'f.xml', fattura: FATTURA, fatture: [FATTURA], preview: JSON.stringify(FATTURA) };
     if (path === '/files/list') return { ok: true, files: [{ name: 'IT01234567890_00104.xml.p7m', path: 'C:/f.p7m', ageSeconds: 3 }] };
@@ -174,10 +174,11 @@ async function run(sc: Scenario, strategy: 'prima' | 'adesso') {
   let saved = false;
   const oldPlanner = (content: string) => {
     if (saved) return plan('done', []);
-    // Best case for the old way: file and form read in the same step, window already brought forward.
-    if (planner === 1) return plan('continue', [act({ type: 'read_local_file', filePath: 'f.xml' }), act({ type: 'manage_window', windowAction: 'focus', target: 'e-Bridge' }), read]);
+    // read_window_fields brings the window forward by itself, so no separate focus step is charged to the old way.
+    if (planner === 1) return plan('continue', [act({ type: 'read_local_file', filePath: 'f.xml' })]);
+    if (planner === 2) return plan('continue', [read]);
     const form = formOf(content);
-    if (!form.length || form.find((f) => f.label === 'Numero documento')?.value !== GOOD['Numero documento'] || planner > 7) return plan('blocked', []);
+    if (!form.length || form.find((f) => f.label === 'Numero documento')?.value !== GOOD['Numero documento'] || planner > 8) return plan('blocked', []);
     const bad = form.filter((f) => f.value !== GOOD[f.label]);
     if (!bad.length) {
       saved = true;
@@ -186,7 +187,8 @@ async function run(sc: Scenario, strategy: 'prima' | 'adesso') {
     return plan('continue', [...bad.map((f) => act({ type: 'click_and_type', label: f.label, x: f.x, y: f.y, text: GOOD[f.label], pressTabAfter: true })), read]);
   };
   const newPlanner = (feedback: string) => {
-    if (planner === 1) return plan('continue', [act({ type: 'compare_invoice', filePath: 'ultimo', numero: '104/2026', target: 'e-Bridge' }), save]);
+    if (planner === 1) return plan('continue', [act({ type: 'compare_invoice', filePath: 'ultimo', numero: '104/2026', target: 'e-Bridge' })]);
+    if (planner === 2 && !/ERR:/.test(feedback)) return plan('continue', [save]);
     return /ERR:/.test(feedback) ? plan('blocked', []) : plan('done', []);
   };
 

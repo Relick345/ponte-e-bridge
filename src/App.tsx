@@ -63,6 +63,7 @@ import {
 } from './utils/anomalyEngine';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthGateView, DesktopGoogleAuthHandoff } from './components/AuthGateView';
+import { FramelessResizeHandles } from './components/FramelessResizeHandles';
 import { LiveBlueBorderOverlay } from './components/LiveBlueBorderOverlay';
 import { LiveScreenCompareView } from './components/LiveScreenCompareView';
 import { RemoteDesktopTestLabView } from './components/RemoteDesktopTestLabView';
@@ -613,6 +614,7 @@ function PonteAppShell() {
   if (!authReady) {
     return (
       <div className="h-screen flex flex-col bg-slate-50 dark:bg-slate-950 overflow-hidden">
+        <FramelessResizeHandles enabled={isFramelessDesktop} />
         {isFramelessDesktop && (
           <div
             onDoubleClick={() => controlDesktopWindow('toggle_maximize')}
@@ -671,13 +673,16 @@ function PonteAppShell() {
   // Auth Gate when signed out
   if (!user) {
     return (
-      <AuthGateView
-        theme={settings.theme}
-        isFramelessDesktop={isFramelessDesktop}
-        onToggleTheme={() =>
-          handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
-        }
-      />
+      <>
+        <FramelessResizeHandles enabled={isFramelessDesktop} />
+        <AuthGateView
+          theme={settings.theme}
+          isFramelessDesktop={isFramelessDesktop}
+          onToggleTheme={() =>
+            handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
+          }
+        />
+      </>
     );
   }
 
@@ -687,31 +692,34 @@ function PonteAppShell() {
 
   if (shouldPromptPasswordLink) {
     return (
-      <AuthGateView
-        theme={settings.theme}
-        isFramelessDesktop={isFramelessDesktop}
-        onToggleTheme={() =>
-          handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
-        }
-        pendingPasswordLinkUser={user}
-        onSkipPasswordLink={() => {
-          setSkipPwdLinkForUid(user.uid);
-          try {
-            localStorage.setItem(STORAGE_KEYS.skippedPwdPrompt, JSON.stringify(user.uid));
-          } catch {
-            // ignore
+      <>
+        <FramelessResizeHandles enabled={isFramelessDesktop} />
+        <AuthGateView
+          theme={settings.theme}
+          isFramelessDesktop={isFramelessDesktop}
+          onToggleTheme={() =>
+            handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
           }
-        }}
-        onPasswordLinked={async () => {
-          setSkipPwdLinkForUid(user.uid);
-          try {
-            localStorage.setItem(STORAGE_KEYS.skippedPwdPrompt, JSON.stringify(user.uid));
-          } catch {
-            // ignore
-          }
-          await handleRefreshUser();
-        }}
-      />
+          pendingPasswordLinkUser={user}
+          onSkipPasswordLink={() => {
+            setSkipPwdLinkForUid(user.uid);
+            try {
+              localStorage.setItem(STORAGE_KEYS.skippedPwdPrompt, JSON.stringify(user.uid));
+            } catch {
+              // ignore
+            }
+          }}
+          onPasswordLinked={async () => {
+            setSkipPwdLinkForUid(user.uid);
+            try {
+              localStorage.setItem(STORAGE_KEYS.skippedPwdPrompt, JSON.stringify(user.uid));
+            } catch {
+              // ignore
+            }
+            await handleRefreshUser();
+          }}
+        />
+      </>
     );
   }
 
@@ -725,6 +733,7 @@ function PonteAppShell() {
 
   return (
     <div className="h-screen w-full overflow-hidden flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      <FramelessResizeHandles enabled={isFramelessDesktop} />
       {/* Global Full-Screen Luminous Blue Active Border Overlay */}
       <LiveBlueBorderOverlay
         active={liveOverlay.active}
@@ -753,13 +762,13 @@ function PonteAppShell() {
         }}
       />
 
-      {/* Clean 5-Section Fixed Sidebar */}
-      <aside className="h-full w-56 xl:w-64 shrink-0 border-r border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col overflow-hidden no-print">
+      {/* Clean 5-Section Fixed Sidebar (collapses smoothly to sleek icon rail on narrow windows <768px) */}
+      <aside className="h-full w-16 md:w-56 xl:w-64 shrink-0 border-r border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col overflow-hidden no-print transition-[width] duration-150">
         <div
           onDoubleClick={() => {
             if (isFramelessDesktop) controlDesktopWindow('toggle_maximize');
           }}
-          className={`h-14 shrink-0 flex items-center gap-2.5 px-4 border-b border-slate-200/90 dark:border-slate-800 select-none ${
+          className={`h-14 shrink-0 flex items-center justify-center md:justify-start gap-2.5 px-2 md:px-4 border-b border-slate-200/90 dark:border-slate-800 select-none ${
             isFramelessDesktop ? 'pywebview-drag-region' : ''
           }`}
         >
@@ -769,14 +778,14 @@ function PonteAppShell() {
             referrerPolicy="no-referrer"
             className="h-7 w-7 rounded-lg shrink-0 ring-1 ring-black/5 dark:ring-white/10"
           />
-          <span className="font-display text-[15px] font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
+          <span className="hidden md:inline font-display text-[15px] font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
             Ponte e-Bridge
           </span>
         </div>
 
         <div className="flex-1 min-h-0 overflow-y-auto">
-          {/* Active Ditta Selector */}
-          <div className="p-4 border-b border-slate-200 dark:border-slate-800">
+          {/* Active Ditta Selector (hidden in compact rail mode) */}
+          <div className="hidden md:block p-4 border-b border-slate-200 dark:border-slate-800">
             <div className="flex items-center justify-between mb-1.5">
               <label
                 htmlFor="ditta-select"
@@ -815,7 +824,7 @@ function PonteAppShell() {
           </div>
 
           {/* 5 Primary Navigation Links */}
-          <nav className="p-3 space-y-1">
+          <nav className="p-2 md:p-3 space-y-1">
             {(
               [
                 ['live_ai', 'Assistente AI Live', MonitorCheck, 0],
@@ -828,8 +837,10 @@ function PonteAppShell() {
               <button
                 key={key}
                 type="button"
+                title={label}
+                aria-label={label}
                 onClick={() => setSection(key)}
-                className={`w-full flex items-center justify-between rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
+                className={`w-full flex items-center justify-center md:justify-between rounded-md px-2 md:px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap relative ${
                   section === key
                     ? 'bg-[#0F2942]/10 dark:bg-sky-500/15 text-[#0F2942] dark:text-sky-300'
                     : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
@@ -837,10 +848,10 @@ function PonteAppShell() {
               >
                 <span className="flex items-center gap-2.5">
                   <Icon className="h-4 w-4 shrink-0" />
-                  {label}
+                  <span className="hidden md:inline">{label}</span>
                 </span>
                 {badgeCount > 0 && (
-                  <span className="font-mono text-xs font-semibold tabular-nums text-red-700 dark:text-red-400">
+                  <span className="hidden md:inline font-mono text-xs font-semibold tabular-nums text-red-700 dark:text-red-400">
                     {badgeCount}
                   </span>
                 )}
@@ -850,8 +861,23 @@ function PonteAppShell() {
         </div>
 
         {/* Account & Light/Dark Footer (always pinned at bottom-left) */}
-        <div className="shrink-0 border-t border-slate-200 dark:border-slate-800 p-4 space-y-3 bg-white dark:bg-slate-900">
-          <div className="flex items-center justify-between">
+        <div className="shrink-0 border-t border-slate-200 dark:border-slate-800 p-2 md:p-4 space-y-2 md:space-y-3 bg-white dark:bg-slate-900">
+          {/* Compact Theme Toggle for narrow windows (<768px) */}
+          <div className="flex md:hidden justify-center">
+            <button
+              type="button"
+              title={settings.theme === 'dark' ? 'Passa a tema chiaro' : 'Passa a tema scuro'}
+              aria-label="Cambia tema"
+              onClick={() =>
+                handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
+              }
+              className="flex h-9 w-9 items-center justify-center rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+            >
+              {settings.theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+          </div>
+
+          <div className="hidden md:flex items-center justify-between">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Tema</span>
             <div className="inline-flex items-center rounded-md bg-slate-100 dark:bg-slate-800 p-0.5">
               <button
@@ -884,7 +910,8 @@ function PonteAppShell() {
           <button
             type="button"
             onClick={() => setSection('settings')}
-            className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors"
+            title={`${user.displayName || 'Account Studio'} — v${installedVersion}`}
+            className="hidden md:block w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors"
           >
             <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
               {user.displayName || 'Account Studio'}

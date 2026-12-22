@@ -551,6 +551,7 @@ class DesktopBridgeApi:
         self.overlay_proc = None
         self.stop_event = threading.Event()
         self.action_lock = threading.Lock()
+        self._uia_thread = threading.local()
         self.update_lock = threading.Lock()
         self.auth_lock = threading.Lock()
         self.pending_auth = None
@@ -1544,26 +1545,30 @@ class DesktopBridgeApi:
             return 0
 
     def _ensure_uia(self):
-        """Inizializza una sola volta (singleton di processo) il motore UI Automation via comtypes,
-        cosi le chiamate successive sono quasi gratuite. Ritorna (automation, walker) o (None, None)."""
-        if getattr(self, "_uia_init_done", False):
-            return getattr(self, "_uia_automation", None), getattr(self, "_uia_walker", None)
-        self._uia_init_done = True
-        self._uia_automation = None
-        self._uia_walker = None
-        try:
-            import comtypes.client
+        """COM objects belong to the thread/apartment that created them."""
+        state = self._uia_thread
+        if not hasattr(state, "automation"):
+            state.automation, state.walker = None, None
+            try:
+                import comtypes.client
+                comtypes.CoInitialize()
+                state.initialized = True
+                comtypes.client.GetModule("UIAutomationCore.dll")
+                from comtypes.gen import UIAutomationClient as UIA
 
-            comtypes.client.GetModule("UIAutomationCore.dll")
-            from comtypes.gen import UIAutomationClient as UIA  # type: ignore
+                state.automation = comtypes.client.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation)
+                state.walker = state.automation.ControlViewWalker
+                state.module = UIA
+            except Exception as exc:
+                log_diag(f"UI Automation non disponibile sul thread: {exc}")
+        return state.automation, state.walker
 
-            automation = comtypes.client.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation)
-            self._uia_automation = automation
-            self._uia_walker = automation.ControlViewWalker
-            self._uia_module = UIA
-        except Exception as exc:
-            log_diag(f"UI Automation (comtypes) non disponibile, uso solo EnumChildWindows: {exc}")
-        return self._uia_automation, self._uia_walker
+    def _release_thread_uia(self):
+        initialized = getattr(self._uia_thread, "initialized", False)
+        self._uia_thread.__dict__.clear()
+        if initialized:
+            import comtypes
+            comtypes.CoUninitialize()
 
     def _uia_add_item(self, controls, seen_keys, ctrl_type_id, raw_name, offscreen, rect, enabled, value_fn, mon_l, mon_t, screen_w, screen_h) -> None:
         """Filtra un elemento UIA e lo aggiunge (coordinate centro 0..1000). Condiviso da walker e cache."""
@@ -1609,7 +1614,7 @@ class DesktopBridgeApi:
         """Via rapida: UNA sola chiamata cross-process (FindAllBuildCache) porta tutte le proprieta' in
         cache, invece di 5-6 chiamate COM per OGNI elemento del walker. Su Chrome/AdE e' molte volte piu'
         veloce. Qualsiasi errore -> eccezione, e il chiamante torna al walker classico."""
-        automation = self._uia_automation
+        automation = self._uia_thread.automation
         cache = automation.CreateCacheRequest()
         # BoundingRectangle, ControlType, Name, IsEnabled, IsOffscreen (+ Value.Value)
         for prop_id in (30001, 30003, 30005, 30010, 30022):
@@ -1668,25 +1673,6 @@ class DesktopBridgeApi:
         for n, c in enumerate(kept):
             c["id"] = f"u{n + 1}"
         return kept
-
-    def browser_url(self) -> dict:
-        """Indirizzo scritto nella barra di Chrome/Edge/Firefox in primo piano (via UIA, nessun tasto premuto)."""
-        try:
-            fg = self._get_foreground_info()
-            if not fg.get("isBrowser"):
-                return {"ok": False, "error": "In primo piano non c'e' un browser.", "isBrowser": False}
-            automation, _walker = self._ensure_uia()
-            root = automation.ElementFromHandle(int(fg.get("hwnd") or 0)) if automation is not None else None
-            if root is not None:
-                # ClassName della barra in Chrome/Edge/Brave, AutomationId in Firefox.
-                for prop_id, wanted in ((30012, "OmniboxViewViews"), (30011, "urlbar-input")):
-                    el = root.FindFirst(4, automation.CreatePropertyCondition(prop_id, wanted))
-                    val = self._uia_value(el) if el else ""
-                    if val:
-                        return {"ok": True, "url": val, "isBrowser": True}
-            return {"ok": False, "error": "Barra degli indirizzi non leggibile.", "isBrowser": True}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc), "isBrowser": True}
 
     def _uia_controls(self, fg_hwnd: int, mon_l: int, mon_t: int, screen_w: int, screen_h: int, max_controls: int, time_budget_s: float = 1.1, read_values: bool = False, visited_budget: int = 500) -> list:
         """Cammina l'albero UI Automation reale della finestra in primo piano: UNICO modo affidabile
@@ -1819,7 +1805,7 @@ class DesktopBridgeApi:
     def _uia_value(self, node) -> str:
         """Valore di un campo UI Automation (ValuePattern): input web di Chrome/Edge, WPF, WinUI."""
         try:
-            uia_mod = getattr(self, "_uia_module", None)
+            uia_mod = getattr(self._uia_thread, "module", None)
             if uia_mod is None or node is None:
                 return ""
             if bool(getattr(node, "CurrentIsPassword", False)):
@@ -1908,6 +1894,8 @@ class DesktopBridgeApi:
                 return dict(empty, ok=False, error="Nessuna finestra da leggere.")
             t_low = title.lower()
             if proc == "mstsc.exe" or "desktop remoto" in t_low or "remote desktop" in t_low:
+                if hwnd != int(fg.get("hwnd") or 0):
+                    return dict(empty, ok=False, error="Porta la finestra Remote Desktop in primo piano e rileggila.")
                 return dict(
                     empty,
                     ok=True,
@@ -2046,7 +2034,7 @@ class DesktopBridgeApi:
                 if self._is_editable_class(cls_buf.value):
                     return {"ok": True, "value": self._read_hwnd_text(hwnd, 400), "source": "win32"}
             automation, _walker = self._ensure_uia()
-            uia_mod = getattr(self, "_uia_module", None)
+            uia_mod = getattr(self._uia_thread, "module", None)
             if automation is not None and uia_mod is not None:
                 elem = automation.ElementFromPoint(uia_mod.tagPOINT(int(px), int(py)))
                 if elem is not None:
@@ -2517,7 +2505,7 @@ class DesktopBridgeApi:
         haystack = f"{title} {proc} {cls.lower()}"
         return all(tok in haystack for tok in tokens)
 
-    def _bring_to_front(self, hwnd: int) -> bool:
+    def _force_foreground_window(self, hwnd: int) -> bool:
         """Porta una finestra davanti e CONTROLLA che ci sia. Windows puo' rifiutare SetForegroundWindow in
         silenzio (foreground lock): allora ci si aggancia al thread della finestra attiva e si riprova."""
         user32 = ctypes.windll.user32
@@ -2541,7 +2529,7 @@ class DesktopBridgeApi:
             time.sleep(0.06)
             return int(user32.GetForegroundWindow() or 0) == hwnd
         except Exception as exc:
-            log_diag(f"_bring_to_front: {exc}")
+            log_diag(f"_force_foreground_window: {exc}")
             return False
         finally:
             if attached:
@@ -2607,7 +2595,8 @@ class DesktopBridgeApi:
         else:
             # "e-Bridge" dentro Remote Desktop: la finestra giusta e' mstsc. Mai per "close": chiuderebbe la sessione.
             ebridge = self._ebridge_window(tgt, other_wins) if act != "close" else None
-            matched = [ebridge] if ebridge else [w for w in other_wins if self._matches_window_target(w, tgt)]
+            exact = [w for w in other_wins if str(w.get("title") or "").lower() == t_low]
+            matched = [ebridge] if ebridge else exact or [w for w in other_wins if self._matches_window_target(w, tgt)]
 
         if not include_minimized:
             matched = [w for w in matched if not w.get("minimized")]
@@ -2688,7 +2677,7 @@ class DesktopBridgeApi:
                 try:
                     hwnd = int(w["hwnd"])
                     user32.ShowWindow(hwnd, SW_MAXIMIZE)
-                    user32.SetForegroundWindow(hwnd)
+                    self._force_foreground_window(hwnd)
                 except Exception:
                     pass
             return {
@@ -2705,7 +2694,7 @@ class DesktopBridgeApi:
                 "action": "focus",
                 "actedCount": 1,
                 "titles": [selected[0]["title"]],
-                "isForeground": self._bring_to_front(hwnd),
+                "verifiedForeground": self._force_foreground_window(hwnd),
             }
 
         if act in ("snap_left", "snap_right"):
@@ -2713,9 +2702,7 @@ class DesktopBridgeApi:
 
             hwnd = int(selected[0]["hwnd"])
             try:
-                if user32.IsIconic(hwnd):
-                    user32.ShowWindow(hwnd, SW_RESTORE)
-                user32.SetForegroundWindow(hwnd)
+                self._force_foreground_window(hwnd)
 
                 class _MonitorInfo(ctypes.Structure):
                     _fields_ = [
@@ -2759,10 +2746,116 @@ class DesktopBridgeApi:
 
         return {"ok": False, "error": f"Azione finestra non supportata: {act}"}
 
+    def _app_name_key(self, name: str) -> str:
+        import unicodedata
+        folded = unicodedata.normalize("NFKD", str(name).casefold())
+        return "".join(ch for ch in folded if ch.isalnum())
+
+    def _app_windows(self, name: str) -> list:
+        key = self._app_name_key(name)
+        identities = {
+            "discord": ("discord", "discordcanary", "discordptb"),
+            "chatgpt": ("chatgpt",),
+            "bionic": ("bionic", "bionicreading"),
+            "bionicreading": ("bionic", "bionicreading"),
+            "chrome": ("chrome", "googlechrome", "chromeexe"),
+            "googlechrome": ("chrome", "googlechrome", "chromeexe"),
+            "edge": ("edge", "microsoftedge", "msedge"),
+            "desktopremoto": ("mstsc", "desktopremoto", "remotedesktop"),
+            "remotedesktop": ("mstsc", "desktopremoto", "remotedesktop"),
+            "connessionedesktopremoto": ("mstsc", "desktopremoto", "remotedesktop"),
+            "ebridge": ("ebridge", "buffettiebridge"),
+            "buffettiebridge": ("ebridge", "buffettiebridge"),
+            "esplorafile": ("esplorafile",),
+            "blocconote": ("notepad", "blocconote"),
+            "calcolatrice": ("calculatorapp", "calc", "calcolatrice"),
+            "agenziadelleentrate": ("agenziadelleentrate", "fattureecorrispettivi"),
+        }
+        accepted = identities.get(key, (key,))
+        matches = []
+        for win in self.list_user_windows():
+            if win.get("isSelf"):
+                continue
+            proc = self._app_name_key(str(win.get("processName", "")).removesuffix(".exe"))
+            title = re.split(r"\\s+[-–—|]\\s+", str(win.get("title", "")))
+            title_keys = [self._app_name_key(part) for part in title]
+            if key and (proc in accepted or any(t in accepted for t in title_keys)
+                        or key == "esplorafile" and win.get("className") in ("CabinetWClass", "ExploreWClass")):
+                matches.append(win)
+        return matches
+
+    def _installed_app_id(self, name: str):
+        """Use the Windows Start catalog with exact names. The PowerShell script is fixed."""
+        key = self._app_name_key(name)
+        candidates = {"bionic": {"bionic", "bionicreading"}, "ebridge": {"ebridge", "buffettiebridge"},
+                      "buffettiebridge": {"ebridge", "buffettiebridge"}}.get(key, {key})
+        now = time.monotonic()
+        catalog, expires = getattr(self, "_start_catalog", ([], 0))
+        if now >= expires:
+            script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress"
+            output = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                                    capture_output=True, encoding="utf-8-sig", timeout=5,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
+            data = json.loads(output.stdout or "[]")
+            catalog = data if isinstance(data, list) else [data]
+            self._start_catalog = (catalog, now + 60)
+        exact = [entry for entry in catalog if self._app_name_key(entry.get("Name", "")) == key]
+        matches = exact or [entry for entry in catalog if self._app_name_key(entry.get("Name", "")) in candidates]
+        app_ids = {entry.get("AppID") for entry in matches if entry.get("AppID")}
+        if len(app_ids) == 1:
+            return next(iter(app_ids))
+        return None
+
+    def _rdp_connection_dialog(self):
+        fg = self._get_foreground_info()
+        hwnd = int(fg.get("hwnd") or 0)
+        if not hwnd or fg.get("processName") != "mstsc.exe":
+            return "idle", None
+        user32 = ctypes.windll.user32
+        class_name = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, class_name, 128)
+        if class_name.value != "#32770":
+            return "idle", None
+        mon_l, mon_t, width, height = self._get_primary_monitor_rect()
+        controls = self._win32_child_controls(hwnd, mon_l, mon_t, width, height, 45)
+        message = " ".join(c["text"].lower() for c in controls if c["className"].lower() == "static")
+        title = str(fg.get("title", "")).lower()
+        if re.search(r"password|credential|credenzial|certificat|identit|trust|attendibilit|smart card", title + " " + message):
+            return "manual", None
+        if re.search(r"reconnecting|trying to reconnect|attempt.*reconnect|riconnessione in corso|tentativo.*riconnession", message):
+            return "waiting", None
+        if not re.search(r"disconnected|lost.*connection|connection.*lost|ended|can't connect|cannot connect|disconness|conness.*interrott|sessione.*terminat|impossibile.*connett", message):
+            return "idle", None
+        retry_labels = {"riprova", "riconnetti", "riconnettersi", "retry", "reconnect", "try again", "tenta di nuovo"}
+        buttons = [c for c in controls if c["enabled"] and c["className"].lower() == "button"
+                   and c["text"].replace("&", "").strip().lower() in retry_labels]
+        return "disconnected", buttons[0] if len(buttons) == 1 else None
+
+    def recover_rdp_connection(self):
+        with self.action_lock:
+            state, retry = self._rdp_connection_dialog()
+            if state != "disconnected" or not retry:
+                return {"ok": True, "state": state, "retried": False}
+            fg = self._get_foreground_info()
+            px, py = self._norm_to_px(retry["x"], retry["y"])
+            if fg.get("processName") != "mstsc.exe" or self._get_root_hwnd_at(px, py) != fg.get("hwnd"):
+                return {"ok": True, "state": "disconnected", "retried": False}
+            pyautogui.click(px, py)
+            return {"ok": True, "state": "waiting", "retried": True}
+
     def open_direct_app(self, app_name: str) -> dict:
-        """Avvia istantaneamente (<50ms) le app Windows piu comuni senza dover aprire il Menu Start."""
+        """Focus an existing app or launch one exact entry without typing in Windows Search."""
         raw = str(app_name or "").strip()
-        low = raw.lower()
+        if not raw or len(raw) > 80:
+            return {"ok": False, "error": "Indica il nome di una sola app."}
+        low = raw.casefold()
+        for found in self._app_windows(raw):
+            if found.get("minimized"):
+                ctypes.windll.user32.ShowWindow(found["hwnd"], 9)
+            ctypes.windll.user32.SetForegroundWindow(found["hwnd"])
+            if self._get_foreground_info().get("hwnd") == found.get("hwnd"):
+                return {"ok": True, "verified": True, "appName": raw}
+            return {"ok": True, "windowQuery": raw, "appName": raw}
         direct_map = {
             "esplora file": ["explorer.exe"],
             "esplora risorse": ["explorer.exe"],
@@ -2825,19 +2918,18 @@ class DesktopBridgeApi:
             "area riservata agenzia": ["cmd", "/c", "start", "", "https://iampe.agenziaentrate.gov.it/sam/UI/Login?realm=/agenziaentrate"],
         }
         cmd = direct_map.get(low)
-        if not cmd:
-            for k, v in direct_map.items():
-                if k in low and len(k) >= 4:
-                    cmd = v
-                    break
-        if not cmd:
-            return {"ok": False, "useStartMenuFallback": True}
         try:
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if cmd[0] == "cmd" else 0
-            subprocess.Popen(cmd, creationflags=creation_flags)
-            return {"ok": True, "launchedDirectly": True, "appName": raw}
+            if cmd:
+                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if cmd[0] == "cmd" else 0
+                subprocess.Popen(cmd, creationflags=creation_flags)
+            else:
+                app_id = self._installed_app_id(raw)
+                if not app_id:
+                    return {"ok": False, "error": "Nessuna app univoca nel catalogo Start. Usa il nome esatto."}
+                os.startfile("shell:AppsFolder\\\\" + app_id)
+            return {"ok": True, "launchedDirectly": True, "appName": raw, "windowQuery": raw}
         except Exception as exc:
-            return {"ok": False, "useStartMenuFallback": True, "error": str(exc)}
+            return {"ok": False, "error": str(exc)}
 
     def execute_keys(self, keys: list, repeat: int = 1, speed: str = "") -> dict:
         with self.action_lock:
@@ -2944,6 +3036,68 @@ class DesktopBridgeApi:
                 return {"ok": False, "error": "Arresto d'emergenza attivo."}
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
+
+    def type_ade_credential(self, name, value, x, y, press_enter=False):
+        """Check the browser address bar and the focused form control locally before typing."""
+        denied = {"ok": False, "error": "Portale HTTPS AdE o campo credenziale non verificabile: verifica il login sul PC."}
+        if name not in ("ade_user", "ade_password", "ade_pin") or not value:
+            return denied
+        with self.action_lock:
+            try:
+                fg = self._get_foreground_info()
+                hwnd = fg.get("hwnd")
+                if not hwnd or fg.get("processName") not in ("chrome.exe", "msedge.exe"):
+                    return denied
+                automation, walker = self._ensure_uia()
+                if automation is None:
+                    return denied
+                px, py = self._norm_to_px(x, y)
+                if self._get_root_hwnd_at(px, py) != hwnd:
+                    return denied
+                pyautogui.hotkey("ctrl", "l")
+                time.sleep(0.1)
+                try:
+                    address = automation.GetFocusedElement()
+                    if str(address.CurrentClassName) != "OmniboxViewViews" and str(address.CurrentAutomationId) != "addressEditBox":
+                        return denied
+                    pattern = address.GetCurrentPattern(10002).QueryInterface(self._uia_thread.module.IUIAutomationValuePattern)
+                    url = urllib.parse.urlsplit(str(pattern.CurrentValue or ""))
+                    host = (url.hostname or "").lower()
+                    if url.scheme != "https" or url.username or url.password or url.port not in (443, None) or not (host == "agenziaentrate.gov.it" or host.endswith(".agenziaentrate.gov.it")):
+                        return denied
+                finally:
+                    if self._get_foreground_info().get("hwnd") == hwnd:
+                        pyautogui.press("escape")
+                if self._get_foreground_info().get("hwnd") != hwnd or self._get_root_hwnd_at(px, py) != hwnd:
+                    return denied
+                pyautogui.click(px, py)
+                time.sleep(0.08)
+                field = automation.GetFocusedElement()
+                if int(field.CurrentControlType) != 50004:
+                    return denied
+                if name != "ade_user" and not field.CurrentIsPassword:
+                    return denied
+                rect = field.CurrentBoundingRectangle
+                if not (rect.left <= px < rect.right and rect.top <= py < rect.bottom):
+                    return denied
+                ancestor = field
+                for _ in range(32):
+                    ancestor = walker.GetParentElement(ancestor)
+                    if not ancestor:
+                        return denied
+                    if int(ancestor.CurrentControlType) == 50030:  # web document, excludes the address bar
+                        break
+                else:
+                    return denied
+                if self._get_foreground_info().get("hwnd") != hwnd:
+                    return denied
+                pyautogui.hotkey("ctrl", "a")
+                self._send_unicode_text(str(value), char_delay=0)
+                if press_enter:
+                    pyautogui.press("enter")
+                return {"ok": True}
+            except Exception:
+                return denied
 
     def execute_type(
         self,
@@ -3459,16 +3613,12 @@ class DesktopBridgeApi:
                 "preview": "\\n".join(rows_preview)[:6000],
             }
 
-    def _parse_xml_fatturapa(self, path: str) -> dict:
+    def _parse_xml_fatturapa(self, path: str, body_number: int = 0) -> dict:
         """Estrae i campi chiave di una FatturaPA (.xml) o di un file XML generico con precisione 100%!"""
-        raw_bytes = open(path, "rb").read()
-        try:
-            text_xml = raw_bytes.decode("utf-8")
-        except Exception:
-            text_xml = raw_bytes.decode("cp1252", errors="replace")
-        return self._parse_xml_fatturapa_text(text_xml, path)
+        with open(path, "rb") as stream:
+            return self._parse_xml_fatturapa_text(stream.read(), path, body_number)
 
-    def _parse_p7m_fatturapa(self, path: str) -> dict:
+    def _parse_p7m_fatturapa(self, path: str, body_number: int = 0) -> dict:
         """Estrae il payload XML reale da una busta CAdES-BES (.xml.p7m) firmata digitalmente
         e la interpreta come FatturaPA, cosi l'agente legge anche le fatture firmate dai
         commercialisti senza doverle prima convertire manualmente in .xml!"""
@@ -3483,14 +3633,14 @@ class DesktopBridgeApi:
                 "ok": False,
                 "error": "Payload XML FatturaPA non individuato nella busta .p7m (file non firmato CAdES o corrotto).",
             }
-        result = self._parse_xml_fatturapa_text(text_xml, path)
+        result = self._parse_xml_fatturapa_text(text_xml, path, body_number)
         if isinstance(result, dict) and result.get("ok"):
             result["format"] = f"{result.get('format', 'xml')}_p7m"
             result["extractedFromP7m"] = True
         return result
 
-    def _parse_xml_fatturapa_text(self, text_xml: str, path: str) -> dict:
-        root = ET.fromstring(text_xml.encode("utf-8"))
+    def _parse_xml_fatturapa_text(self, text_xml: str, path: str, body_number: int = 0) -> dict:
+        root = ET.fromstring(text_xml)
 
         def _local(tag: str) -> str:
             return tag.split("}", 1)[-1] if "}" in tag else tag
@@ -3552,8 +3702,21 @@ class DesktopBridgeApi:
                 }
             )
 
+        if body_number and not 1 <= body_number <= len(fatture):
+            return {"ok": False, "error": "Numero corpo FatturaPA fuori intervallo."}
+        if body_number:
+            fatture = [fatture[body_number - 1]]
+        if len(fatture) > 1:
+            # L'elenco completo serve a compare_invoice, che sceglie la fattura dal numero.
+            return {
+                "ok": False,
+                "error": f"File con {len(fatture)} documenti. Leggi ogni corpo con bodyNumber da 1 a {len(fatture)}.",
+                "file": os.path.basename(path),
+                "path": path,
+                "fatture": fatture,
+            }
         if fatture:
-            shown = fatture[0] if len(fatture) == 1 else fatture
+            shown = fatture[0]
             return {
                 "ok": True,
                 "format": "fatturapa_xml",
@@ -3578,7 +3741,7 @@ class DesktopBridgeApi:
             "preview": "\\n".join(flat)[:6000],
         }
 
-    def read_local_file(self, file_path: str = "", sheet_name: str = "", max_rows: int = 120) -> dict:
+    def read_local_file(self, file_path: str = "", sheet_name: str = "", max_rows: int = 120, body_number: int = 0) -> dict:
         """Legge file reali (.xlsx, .xml FatturaPA, .csv, .txt, .json) dal disco locale Windows con precisione 100%."""
         try:
             raw = str(file_path or "").strip()
@@ -3600,9 +3763,9 @@ class DesktopBridgeApi:
             if ext == ".xlsx":
                 return self._parse_xlsx_native(candidate, sheet_name=sheet_name, max_rows=int(max_rows or 120))
             if ext == ".xml":
-                return self._parse_xml_fatturapa(candidate)
+                return self._parse_xml_fatturapa(candidate, body_number)
             if ext == ".p7m":
-                return self._parse_p7m_fatturapa(candidate)
+                return self._parse_p7m_fatturapa(candidate, body_number)
             if ext in (".csv", ".tsv", ".txt", ".json", ".log", ".ini"):
                 raw_bytes = open(candidate, "rb").read(250_000)
                 try:
@@ -3743,6 +3906,12 @@ def _resolve_active_webapp_dir() -> str:
 
 def start_local_http_servers(api: DesktopBridgeApi) -> list:
     class LocalStandaloneHandler(BaseHTTPRequestHandler):
+        def finish(self):
+            try:
+                super().finish()
+            finally:
+                api._release_thread_uia()
+
         def log_message(self, format, *args):
             return
 
@@ -3896,8 +4065,15 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                 self._send_json(200 if res.get("ok") else 500, res)
                 return
 
-            if route == "/browser/url":
-                self._send_json(200, api.browser_url())
+            if route == "/rdp/connection":
+                state, retry = api._rdp_connection_dialog()
+                self._send_json(200, {"ok": True, "state": state, "canRetry": retry is not None})
+                return
+
+            if route == "/apps/visible":
+                qs = urllib.parse.parse_qs(parsed.query)
+                matches = api._app_windows(str((qs.get("name") or [""])[0]))
+                self._send_json(200, {"ok": True, "visible": any(not w.get("minimized") for w in matches)})
                 return
 
             if route == "/windows/fields":
@@ -4004,10 +4180,15 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     include_minimized=bool(body.get("includeMinimized", True)),
                 )
                 self._send_json(200, res)
+            elif route == "/rdp/recover":
+                self._send_json(200, api.recover_rdp_connection())
             elif route == "/apps/open":
                 res = api.open_direct_app(str(body.get("appName") or ""))
                 self._send_json(200, res)
             elif route == "/ui/remember-location":
+                if body.get("expectedAppKey") and api._derive_context_key_from_fg(api._get_foreground_info()) != body["expectedAppKey"]:
+                    self._send_json(409, {"ok": False, "error": "Finestra cambiata"})
+                    return
                 res = api.remember_location(
                     label=str(body.get("label") or ""),
                     x=int(body.get("x", -1)),
@@ -4052,6 +4233,9 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     str(body.get("speed") or ""),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/action/type-ade-credential":
+                res = api.type_ade_credential(body.get("name"), body.get("text"), body.get("x"), body.get("y"), bool(body.get("pressEnter")))
+                self._send_json(200 if res.get("ok") else 409, res)
             elif route == "/action/type":
                 res = api.execute_type(
                     body.get("text", ""),
@@ -4124,6 +4308,7 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
             elif route == "/files/read":
                 res = api.read_local_file(
                     file_path=str(body.get("filePath") or body.get("path") or ""),
+                    body_number=int(body.get("bodyNumber") or 0),
                     sheet_name=str(body.get("sheetName") or ""),
                     max_rows=int(body.get("maxRows", 120)),
                 )

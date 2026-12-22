@@ -6,11 +6,20 @@ import {
   setPersistence,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
+
+const firebaseConfig = {
+  apiKey: 'AIzaSyAyJKLDSshN0xLXM4TsQoxdkN4ZUIhTXUg',
+  authDomain: 'ponte-e-bridge.firebaseapp.com',
+  projectId: 'ponte-e-bridge',
+  storageBucket: 'ponte-e-bridge.firebasestorage.app',
+  messagingSenderId: '246082569374',
+  appId: '1:246082569374:web:2b72f1fe8cd46703dce78f',
+  measurementId: 'G-WP2SDDWS64',
+};
 
 const app = initializeApp(firebaseConfig);
 
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = getFirestore(app);
 export const auth = getAuth(app);
 auth.languageCode = 'it';
 export const googleProvider = new GoogleAuthProvider();

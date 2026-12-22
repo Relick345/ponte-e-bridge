@@ -45,7 +45,7 @@ export async function readFormInFront(io: FormIo, target: string, hint = ''): Pr
     const focus = await io.postBridgeAction('/windows/manage', { action: 'focus', target, includeMinimized: true }, 2500);
     if (!focus.ok) return fail(`Finestra "${target}" non trovata: ${focus.error || ''}`);
     // A covered Remote Desktop window would be read (and clicked) through whatever covers it.
-    if (focus.isForeground === false) return fail(`Windows non ha portato "${target}" in primo piano: clicca sulla sua barra del titolo e riprova.`);
+    if (focus.verifiedForeground === false) return fail(`Windows non ha portato "${target}" in primo piano: clicca sulla sua barra del titolo e riprova.`);
     await io.sleep(140);
   }
   const res = await io.getBridgeJson(`/windows/fields${target ? `?title=${encodeURIComponent(target)}` : ''}`, 5000);
@@ -140,6 +140,8 @@ export interface CompareOptions {
   /** Picks one invoice of a multi-invoice file, and rejects the wrong file. */
   numero?: string;
   direction?: 'passiva' | 'attiva';
+  /** VAT number of the active client company: the invoice must be theirs. */
+  companyVat?: string;
   /** Type the safe corrections and verify them. Never saves. */
   fix: boolean;
   speed: string;
@@ -170,9 +172,8 @@ async function loadInvoice(io: FormIo, opts: CompareOptions): Promise<{ raw?: Re
     note = `file ${newest.name}`;
   }
   const res = await io.postBridgeAction('/files/read', { filePath, sheetName: '', maxRows: 120 }, 7000);
-  if (!res.ok) return { error: `File "${filePath}" non leggibile: ${res.error || ''}` };
   const all = (Array.isArray(res.fatture) && res.fatture.length ? res.fatture : [res.fattura]).filter(Boolean) as Array<Record<string, unknown>>;
-  if (!all.length) return { error: `"${filePath}" non è una FatturaPA.` };
+  if (!all.length) return { error: `File "${filePath}" non leggibile come FatturaPA: ${res.error || ''}` };
   if (opts.numero) {
     const hit = all.find((f) => invoiceNumbersCompare(String(opts.numero), String(f.numero || '')) !== 'diverso');
     if (!hit) return { error: `Nel file c è la fattura ${all.map((f) => f.numero).join(', ')}, non la ${opts.numero}: file sbagliato.` };
@@ -187,6 +188,10 @@ export async function compareInvoice(io: FormIo, opts: CompareOptions): Promise<
   const loaded = await loadInvoice(io, opts);
   if (!loaded.raw) return { ok: false, detail: loaded.error || 'Fattura non leggibile', text: loaded.error || '' };
   const inv = expectedFromFattura(loaded.raw);
+  if (opts.companyVat && ![inv.cedente.piva, inv.cessionario.piva].includes(opts.companyVat)) {
+    const error = 'La partita IVA della ditta attiva non è né del cedente né del cessionario: fattura di un altra ditta, niente scritto.';
+    return { ok: false, detail: error, text: error };
+  }
   let map = await readFormInFront(io, opts.target);
   if (!map.ok) return { ok: false, detail: `e-Bridge non leggibile: ${map.error || ''}`, text: map.error || '' };
   if (!map.fields.length) return { ok: false, detail: 'Nessun campo visibile nella maschera e-Bridge.', text: 'Apri la maschera della fattura e riprova.', map };

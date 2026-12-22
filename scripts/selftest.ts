@@ -11,6 +11,7 @@
  *
  * Run with: npm run selftest
  */
+import { checkInvoiceWorkflow } from './invoiceWorkflowChecks.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,7 +21,7 @@ import { analyzeInvoiceAnomalies, inferNaturaIva } from '../src/utils/anomalyEng
 import type { ParsedInvoice, VatSummaryLine } from '../src/types/invoice.ts';
 import { buildAppDesktopPy, buildLauncherBootPy } from '../src/utils/desktopRuntimeSource.ts';
 import { selectActiveSkillPlugins } from '../src/utils/agentSkills.ts';
-import { isAdeUrl, isIrreversibleLabel, resolveControlTarget } from '../src/services/autonomousDesktopAgent.ts';
+import { isIrreversibleLabel, resolveControlTarget } from '../src/services/autonomousDesktopAgent.ts';
 import { findFieldByLabel, parseLooseNumber, valuesMatch } from '../src/utils/fieldMap.ts';
 import { runAutonomousDesktopLoop } from '../src/services/autonomousDesktopAgent.ts';
 import { compareInvoice, fillFields, type FormIo } from '../src/services/formRunner.ts';
@@ -172,6 +173,7 @@ check('EnumChildWindows resta il percorso veloce per le app classiche', generate
 check('Estrazione .p7m presente nel runtime Python', generatedPy.includes('_extract_xml_from_p7m') && generatedPy.includes('_parse_p7m_fatturapa'));
 check('Scrittura Excel COM preserva gli zeri iniziali (NumberFormat testo)', generatedPy.includes("NumberFormat = '@'"));
 check('Nessun handler di route duplicato nel router do_POST', (generatedPy.match(/elif route == "\/files\/read":/g) || []).length === 1);
+check('Attivazione finestra primo piano Win32 verificata (_force_foreground_window + AttachThreadInput)', generatedPy.includes('def _force_foreground_window') && generatedPy.includes('AttachThreadInput') && generatedPy.includes('verifiedForeground'));
 
 const generatedLauncher = buildLauncherBootPy();
 check('launcher_boot.py generato correttamente', generatedLauncher.includes('app_desktop.py') && generatedLauncher.length > 500);
@@ -185,6 +187,12 @@ check('Skill Excel attivata per un obiettivo su Excel Desktop', skillSelectionEx
 
 const skillSelectionRdp = selectActiveSkillPlugins({ goal: 'Inserisci i dati in Buffetti e-Bridge via Remote Desktop' });
 check('Skill e-Bridge/RDP attivata per un obiettivo su Remote Desktop', skillSelectionRdp.activeSkillIds.includes('skill_buffetti_ebridge_contabilita'));
+check(
+  'Protocollo universale primo piano + memoria auto-correttiva sempre attivi',
+  skillSelectionRdp.promptBlock.includes('PROTOCOLLO UNIVERSALE') &&
+    skillSelectionRdp.promptBlock.includes('op:"fix"') &&
+    skillSelectionRdp.promptBlock.includes('op:"forget"')
+);
 check('Il prompt composto non contiene mai un rifiuto pre-scritto', !skillSelectionRdp.promptBlock.toLowerCase().includes('non posso'));
 
 // Substring false positives: "attiva" used to match iva, "scadenza" matched the accounting
@@ -299,7 +307,7 @@ for (const label of ['Cerca ditta', 'Pagina successiva', 'Registro IVA', 'Consul
   check('targetId trovato -> centro controllo e zoom_click diventa click',
     !hit.error && hit.action.x === 412 && hit.action.y === 805 && hit.action.type === 'click' && hit.action.label === 'Salva');
   const keep = resolveControlTarget({ type: 'click', label: 'x', targetId: 'c9', x: 10, y: 20 } as never, ctrls);
-  check('targetId assente ma x,y presenti -> azione invariata', !keep.error && keep.action.x === 10 && keep.action.y === 20);
+  check('targetId scaduto -> rileggi il controllo prima di cliccare', Boolean(keep.error));
   const miss = resolveControlTarget({ type: 'click', label: 'x', targetId: 'c9' } as never, ctrls);
   check('targetId assente senza x,y -> errore, nessun click alla cieca', Boolean(miss.error));
   const off = resolveControlTarget({ type: 'click', label: 'x', targetId: 'c2' } as never, ctrls);
@@ -400,7 +408,7 @@ await (async () => {
           ? { ok: true, controls: [{ id: 'u1', className: 'Edit', text: 'Password', x: 300, y: 400, w: 50, h: 10, enabled: true }] }
           : { ok: true, windows: [], foreground: { title: 'Agenzia Entrate - Chrome', processName: 'chrome.exe', isBrowser: true } },
       postBridgeAction: async (path: string, payload: Record<string, unknown>) => {
-        if (path === '/action/type') typed.push(String(payload.text));
+        if (path === '/action/type-ade-credential') typed.push(String(payload.text));
         return { ok: true };
       },
       renderGrid: async (d: string) => d,
@@ -456,7 +464,7 @@ await (async () => {
   const io: FormIo = {
     getBridgeJson: async () => ({ ok: true, fields: form.map((x) => ({ ...x })), texts: [], buttons: [], remote: false }),
     postBridgeAction: async (path, p) => {
-      if (path === '/windows/manage') return { ok: true, isForeground: front };
+      if (path === '/windows/manage') return { ok: true, verifiedForeground: front };
       if (path === '/files/list') return { ok: true, files: [{ name: 'IT1_metaDato.xml', path: 'm', ageSeconds: 1 }, { name: 'a.xml.p7m', path: 'a', ageSeconds: 9000 }] };
       if (path === '/files/read') return { ok: true, fattura, fatture: [fattura] };
       if (path === '/action/click') at = form.findIndex((x) => x.y === p.y);
@@ -475,13 +483,12 @@ await (async () => {
   check('fix:false non scrive', !(await compareInvoice(io, { ...base, fix: false })).ok && typed.length === 0);
   const done = await compareInvoice(io, base);
   check('corregge un campo solo e riverifica', done.ok && typed.join() === '220,00' && /RIVERIFICATA/.test(done.text), done.text);
+  check('fattura di un altra ditta: rifiuta', !(await compareInvoice(io, { ...base, companyVat: '55555555555' })).ok);
   check('numero richiesto diverso dal file: rifiuta', !(await compareInvoice(io, { ...base, numero: '999' })).ok);
   const n = typed.length;
   const amb = await fillFields(io, { target: '', speed: 'fast', items: [{ label: 'Totale documento', value: '1' }, { label: 'Imposta', value: '2' }] });
   check('fill_fields: un campo ambiguo blocca tutto il gruppo', !amb.ok && typed.length === n);
 
-  check('URL AdE riconosciuti', isAdeUrl('ivaservizi.agenziaentrate.gov.it/portale/') && isAdeUrl('https://iampe.agenziaentrate.gov.it/sam?x=1'));
-  check('URL finti rifiutati', ['agenziaentrate.gov.it.evil.com', 'evil.com/agenziaentrate.gov.it', 'https://agenziaentrate.gov.it:x@evil.com', 'finta-agenziaentrate.gov.it', 'http://agenziaentrate.gov.it', ''].every((u) => !isAdeUrl(u)));
 })();
 
 // Il ponte Windows generato, eseguito davvero con Win32 e tastiera finti.
@@ -500,7 +507,7 @@ await (async () => {
     check('il ponte Windows generato si carica e risponde', proc.status === 0, proc.stderr?.slice(-500));
     const r = JSON.parse(proc.stdout.trim().split('\n').pop() || '{}');
     check('fattura .p7m letta da /files/read', r.p7m?.ok && r.p7m.fattura.numero === '7' && r.p7m.fattura.cedenteDenominazione === 'Anna Rossi', JSON.stringify(r.p7m)?.slice(0, 200));
-    check('file con 2 fatture: importi separati', r.lotto?.fatture?.length === 2 && r.lotto.fatture[1].riepiloghiIVA.length === 1 && r.lotto.fatture[1].riepiloghiIVA[0].imponibile === '900.00');
+    check('file con 2 fatture: importi separati', r.lotto?.ok === false && r.lotto?.fatture?.length === 2 && r.lotto.fatture[1].riepiloghiIVA.length === 1 && r.lotto.fatture[1].riepiloghiIVA[0].imponibile === '900.00');
     check('"e-Bridge" = finestra RDP, non una scheda di Chrome', r.windows?.rdp_not_browser_tab === 'SRV01 - Connessione' && r.windows.local_first === 'Buffetti e-Bridge' && r.windows.other_query === null);
     check('"chiudi e-Bridge" non chiude la sessione remota', r.close_ebridge_keeps_rdp === true);
     check('50 preferiti di Chrome non cacciano i campi della pagina', r.rank?.n === 45 && r.rank.names.length === 3 && r.rank.ids === 45);
@@ -512,6 +519,9 @@ await (async () => {
 }
 
 // ---------------------------------------------------------------------------------------
+section('Flusso fatture e browser');
+await checkInvoiceWorkflow(check, generatedPy);
+
 section('5. Compilazione Python (py_compile) senza warning');
 // ---------------------------------------------------------------------------------------
 

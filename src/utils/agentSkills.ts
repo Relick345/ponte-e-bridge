@@ -25,6 +25,13 @@ export interface AgentQueueItem {
   note?: string;
 }
 
+export interface AgentTaskStep {
+  id: string;
+  title: string;
+  status: 'pending' | 'active' | 'done' | 'failed' | 'skipped';
+  note?: string;
+}
+
 export interface SkillSelectionContext {
   goal: string;
   details?: string;
@@ -147,6 +154,7 @@ const SKILL_AGENZIA_ENTRATE_PORTALE: AgentSkillPlugin = {
 SALTI (chiudono lo step): invio login, invio ricerca/filtri, apertura dettaglio, cambio pagina tabella, passaggio AdE <-> e-Bridge. Più filtri sulla stessa schermata = uno step.
 1. ACCESSO: key_sequence Ctrl+L -> https://ivaservizi.agenziaentrate.gov.it/portale/ -> Enter (Cassetto/F24: telematici.agenziaentrate.gov.it).
    - Tab "Entratel / Fisconline", poi in UN batch: type_secret("ade_user", targetId Nome utente) + type_secret("ade_password") (+ "ade_pin" se c'è il campo e la credenziale) + click "Accedi". MAI credenziali con type_text, MAI inventarle.
+   - Login automatico: Chrome o Edge sul dominio HTTPS ufficiale; se il Ponte rifiuta il campo, lascia che l’utente completi il login.
    - OTP / CAPTCHA / SPID / CIE: status="needs_user_confirmation".
    - Sessione scaduta (avviso o ritorno al login): rifai il login.
    - Delega: "Me stesso" o "Incaricato/Intermediario" -> CF/P.IVA della ditta attiva -> "Scegli" -> wait_until_settled.
@@ -249,6 +257,7 @@ const SKILL_BROWSER_AND_GOOGLE_SUITE: AgentSkillPlugin = {
   * Navigazione & strumenti: Alt+Left indietro, Alt+Right avanti, F5 ricarica, Ctrl+F trova nella pagina (Invio/Shift+Invio scorre, Esc chiude), Ctrl+J Download, Ctrl+H Cronologia, Ctrl+P stampa/salva PDF, F11 schermo intero browser, Ctrl++ / Ctrl+- / Ctrl+0 zoom.
   * Input web: clicca dentro l'input (zoom_click o tripleClick:true per sostituire in sicurezza); MAI Ctrl+A sulla pagina intera!
 - YOUTUBE (TASTI PLAYER ISTANTANEI — 100% PRECISI!):
+  * Ricerca: browser_search(target:"youtube",text:query). Sul nuovo elenco apri il primo video organico richiesto, saltando inserzioni; verifica titolo e player nel nuovo screenshot. youtube_fullscreen usa il controllo del player, anche se il focus era nella ricerca. Verifica il risultato prima di done.
   * F = schermo intero (NO click cieco sull'iconcina! Assicurati solo che il focus non sia nella barra Cerca).
   * K o Space = play/pausa; M = muto; T = teatro; I = miniplayer; C = sottotitoli; < / > (Shift+, / Shift+.) = velocità riproduzione.
   * J = -10s, L = +10s, Left/Right = ±5s, Up/Down = volume, 0..9 = salta allo 0..90%, / = barra Cerca YouTube, Shift+N = prossimo video, Shift+P = precedente.
