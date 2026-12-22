@@ -304,6 +304,9 @@ os.makedirs(WEBVIEW_PROFILE_DIR, exist_ok=True)
 
 BRIDGE_HOST = "127.0.0.1"
 BRIDGE_PORT = 47821
+LOCAL_HOSTNAMES = ("localhost", "127.0.0.1")
+# Siti web autorizzati a comandare il bridge, oltre all'app locale e al server configurato (api_server_url).
+ALLOWED_WEB_ORIGINS = ("https://relick345.github.io",)
 MAX_UPDATE_BYTES = 60 * 1024 * 1024  # 60 MB
 
 SPEED_DELAYS = {
@@ -3828,8 +3831,57 @@ def _resolve_active_webapp_dir() -> str:
     return os.path.realpath(LIVE_WEBAPP_DIR)
 
 
+def _url_origin(url: str) -> str:
+    """Origine di un URL nella forma inviata dai browser (schema://host[:porta]), "" se non valida."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+        scheme, host, port = parts.scheme, parts.hostname, parts.port
+    except ValueError:
+        return ""
+    if scheme not in ("http", "https") or not host:
+        return ""
+    if ":" in host:
+        host = f"[{host}]"
+    if port is None or port == (443 if scheme == "https" else 80):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def _is_allowed_origin(origin: str, api_server_url: str) -> bool:
+    if not origin or _url_origin(origin) != origin:
+        return False
+    if origin in ALLOWED_WEB_ORIGINS or origin == _url_origin(api_server_url):
+        return True
+    parts = urllib.parse.urlsplit(origin)
+    return parts.scheme == "http" and parts.hostname in LOCAL_HOSTNAMES
+
+
+def _is_local_host_header(host: str) -> bool:
+    try:
+        return urllib.parse.urlsplit(f"//{host or ''}").hostname in LOCAL_HOSTNAMES
+    except ValueError:
+        return False
+
+
 def start_local_http_servers(api: DesktopBridgeApi) -> list:
     class LocalStandaloneHandler(BaseHTTPRequestHandler):
+        cors_origin = ""
+
+        def parse_request(self):
+            """Controllo unico per tutti i metodi e le route: solo l'app puo comandare il PC, non un sito qualsiasi.
+            Host locale obbligatorio (contro il DNS rebinding); senza Origin = client nativo o GET della stessa app."""
+            if not super().parse_request():
+                return False
+            origin = self.headers.get("Origin")
+            if _is_local_host_header(self.headers.get("Host")):
+                if origin is None:
+                    return True
+                if _is_allowed_origin(origin, api.cfg.get("api_server_url")):
+                    self.cors_origin = origin
+                    return True
+            self._send_json(403, {"ok": False, "error": "Origine non autorizzata"})
+            return False
+
         def finish(self):
             try:
                 super().finish()
@@ -3840,10 +3892,12 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
             return
 
         def _send_cors_headers(self):
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.send_header("Access-Control-Allow-Private-Network", "true")
+            if self.cors_origin:
+                self.send_header("Access-Control-Allow-Origin", self.cors_origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Vary", "Origin")
             self.send_header("Cache-Control", "no-store")
 
         def _send_json(self, code: int, payload: dict):

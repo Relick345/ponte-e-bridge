@@ -12,6 +12,7 @@
  * Run with: npm run selftest
  */
 import { checkInvoiceWorkflow } from './invoiceWorkflowChecks.ts';
+import { checkBridgeOrigins } from './bridgeOriginChecks.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -430,6 +431,9 @@ await (async () => {
 // ---------------------------------------------------------------------------------------
 section('Flusso fatture e browser');
 await checkInvoiceWorkflow(check, generatedPy);
+
+section('Origini accettate dal bridge locale');
+checkBridgeOrigins(check, generatedPy);
 
 section('5. Compilazione Python (py_compile) senza warning');
 // ---------------------------------------------------------------------------------------
