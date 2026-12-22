@@ -12,6 +12,7 @@
  * Run with: npm run selftest
  */
 import { checkInvoiceWorkflow } from './invoiceWorkflowChecks.ts';
+import { checkEbridge } from './ebridgeChecks.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -560,6 +561,8 @@ await (async () => {
     check('click nel campo: svuota e scrive', pg.type_field?.ok && pg.type_field.keys.join(' ') === 'ctrl+a backspace unicode:Rossi', JSON.stringify(pg.type_field));
     check('rilettura senza campo attivo: mai Ctrl+A', pg.read_missed && !selectsAll(pg.read_missed), JSON.stringify(pg.read_missed));
     check('Ctrl+A chiesto dall AI: bloccato sulla pagina, permesso nel campo', pg.keys_missed?.ok === false && !selectsAll(pg.keys_missed) && selectsAll(pg.keys_field) && pg.sequence_missed?.keys.length === 0);
+    check('caselle: trovate, e spuntata solo la seconda', r.boxes?.ok && r.boxes.boxes.map((b: { on: boolean }) => b.on).join() === 'false,true', JSON.stringify(r.boxes));
+    check('testo a fette: parola sul bordo una volta sola, sotto il limite di Windows', r.text?.words?.length === 1 && r.text.words[0].x === 1100 && r.text.words[0].y === 100 && r.text.tiles.flat().every((n: number) => n <= 2600), JSON.stringify(r.text));
     check('la scheda "Ponte FatturaPA" in Chrome non è scambiata per l app', r.self?.studio_tab === false && r.self.pages_tab === false && r.self.app_mode === true && r.self.exe === true, JSON.stringify(r.self));
     check('secondo tentativo in RDP: appunti', r.rdp_paste?.join(' ') === 'end shift+home backspace copy:100,00 ctrl+v tab', JSON.stringify(r.rdp_paste));
   } finally {
@@ -570,6 +573,7 @@ await (async () => {
 // ---------------------------------------------------------------------------------------
 section('Flusso fatture e browser');
 await checkInvoiceWorkflow(check, generatedPy);
+await checkEbridge(check);
 
 section('5. Compilazione Python (py_compile) senza warning');
 // ---------------------------------------------------------------------------------------

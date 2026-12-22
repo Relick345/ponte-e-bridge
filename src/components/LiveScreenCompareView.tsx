@@ -78,6 +78,7 @@ import { MemoryInspectorModal } from './MemoryInspectorModal';
 import { isInvoiceBatchOrder } from '../utils/invoiceWorkflow';
 
 import { parseAppOrder } from '../services/desktopAppSequence';
+import { parseEbridgeOrder } from '../utils/ebridgeMap';
 
 interface LiveScreenCompareViewProps {
   ditta: DittaProfile;
@@ -227,6 +228,8 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   const directDesktopActionRef = useRef(false);
   const latestAppOrderRef = useRef<{ id: string; names: string[] } | null>(null);
   const handledAppOrderRef = useRef('');
+  /** Last thing said, when it is an e-Bridge order: the exact words beat the paraphrase of the voice model. */
+  const latestEbridgeOrderRef = useRef('');
   const lastToolCallAtRef = useRef<number>(0);
   const lastAutoRoutedUserKeyRef = useRef<string>('');
   const autoRouteTimerRef = useRef<number | null>(null);
@@ -472,11 +475,11 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         const currentSettings = settingsRef.current;
 
         if (call.name === 'run_autonomous_task') {
-          const goal = String(call.args?.goal || 'Completa operazione richiesta sullo schermo').trim();
+          const goal = latestEbridgeOrderRef.current || String(call.args?.goal || 'Completa operazione richiesta sullo schermo').trim();
           const details = String(call.args?.details || '').trim();
           const requestedMaxSteps = Math.max(10, Math.min(100, Number(call.args?.maxSteps || 60)));
 
-          const batch = isInvoiceBatchOrder(goal) ? invoiceBatchContext() : null;
+          const batch = !parseEbridgeOrder(goal) && isInvoiceBatchOrder(goal) ? invoiceBatchContext() : null;
           const newCp: AutonomousTaskCheckpoint = {
             taskId: `task_${Date.now()}`,
             goal: batch?.goal || goal,
@@ -610,6 +613,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   const appOrder = latestUserTurn ? parseAppOrder(latestUserTurn.text) : [];
   latestAppOrderRef.current = latestUserTurn && appOrder.length > 0
     ? { id: latestUserTurn.id, names: appOrder } : null;
+  latestEbridgeOrderRef.current = latestUserTurn && parseEbridgeOrder(latestUserTurn.text) ? latestUserTurn.text : '';
 
   const { disconnect: disconnectLive, startPtt, stopPtt } = liveAgent;
 
@@ -797,6 +801,10 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
       lastAutoRoutedUserKeyRef.current = dedupeKey;
 
       try {
+        if (parseEbridgeOrder(userText)) {
+          await startAutonomousGoal(userText, 'Automazione e-Bridge.');
+          return;
+        }
         if (isInvoiceBatchOrder(userText)) {
           await handleStartContinuousAdeCycle();
           return;
@@ -1395,6 +1403,19 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
 
   const micIsOpen = liveAgent.isPttActive || continuousMic;
 
+  const scalettaButton = (
+    <button
+      type="button"
+      disabled={autonomousCp?.status === 'running'}
+      onClick={() => startAutonomousGoal('Fai la scaletta di oggi', 'Automazione e-Bridge.')}
+      title="e-Bridge: chiede le fatture ad AdE, poi le sistema e le registra una azienda alla volta"
+      className="flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 px-3 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+    >
+      <ListOrdered className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+      Scaletta di oggi
+    </button>
+  );
+
   return (
     <div className={`space-y-5 min-w-0 ${isScreenSharing ? 'pb-16' : ''}`}>
       {/* Clean Header + 3 Speed/Precision Modes + Layout Switcher */}
@@ -1635,6 +1656,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                     Avvia Ciclo AdE ↔ e-Bridge
                   </button>
                 )}
+                {bridgeStatus.connected && scalettaButton}
               </>
             ) : (
               <>
@@ -1753,6 +1775,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                     Ciclo AdE ↔ e-Bridge
                   </button>
                 )}
+                {bridgeStatus.connected && scalettaButton}
 
                 <button
                   type="button"

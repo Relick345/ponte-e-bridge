@@ -1,10 +1,10 @@
 // Single source of truth for Ponte e-Bridge AI app & Windows .exe OTA release version.
 // Increment APP_VERSION whenever you publish a new build so installed Windows .exe clients
 // detect and apply the 1-click update automatically.
-export const APP_VERSION = '2.28.0';
+export const APP_VERSION = '2.29.0';
 export const APP_RELEASE_DATE = '2026-12-22';
 export const APP_RELEASE_NOTES =
-  'Corretto: la pagina diventava tutta selezionata e i clic finivano nel punto sbagliato. Una scheda Chrome con “Ponte FatturaPA” nel titolo non è più scambiata per l’app. Ctrl+A solo dentro un campo attivo. I clic si agganciano ai campi veri di Windows; in Remote Desktop il punto è ricontrollato da vicino. Se il campo è mancato non scrive.';
+  'Nuovo: automazione e-Bridge per le fatture di vendita, senza AI. Di’ “fai la scaletta”: richieste ad AdE, poi causali, date, codici IVA, conti e registrazione, una azienda alla volta. Serve il file Ponte_Aziende.xlsx sul Desktop. Chiede conferma prima di ogni pulsante che registra e si ferma sui casi dubbi. Legge lo schermo con il lettore di Windows: niente esce dal PC.';
 
 export function compareSemver(a: string, b: string): number {
   const pa = a.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);

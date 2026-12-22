@@ -1,3 +1,5 @@
+import { mapPrompt } from './ebridgeMap';
+
 export interface ForegroundWindowRect {
   left: number;
   top: number;
@@ -188,6 +190,14 @@ SALTI (chiudono lo step): apertura/cambio maschera, F2 che apre una tabella, Sal
 5. POPUP: "Squadratura" -> imponibile+imposta vs contropartita e totale (bollo, arrotondamenti, sconti). "Fornitore non presente" -> cerca per P.IVA o chiedi. "Documento già registrato" -> non duplicare. "Codice IVA non coerente con Natura" -> F2 e scegli il codice giusto.
 6. RDP: useUnicode=true, click_and_type svuota da solo il campo remoto, scroll con x>550 se affiancato a destra. Toolbar (Nuovo, Modifica, Salva, Fattura successiva, Esci): salva il percorso/posizione in learnedInsights.
 7. SALVA: requireSaveConfirm=true -> NON cliccare, hover su Salva + needs_user_confirmation con le correzioni. requireSaveConfirm=false -> zoom_click Salva, wait_until_settled, nessun popup di errore, "done" in queueState, fattura successiva.`,
+};
+
+const SKILL_EBRIDGE_MAPPA_VENDITE: AgentSkillPlugin = {
+  id: 'skill_ebridge_mappa_vendite',
+  name: 'Mappa e-Bridge: fatture di vendita',
+  priority: 95,
+  match: (h) => /(e[- ]?bridge|buff?ett?i)/i.test(h) && /(fatture? (attiv|di vendita)|parcell|note? di credito|richieste massive|acquisi|var\.? ?multipla|filiale)/i.test(h),
+  prompt: mapPrompt(),
 };
 
 const SKILL_ADE_CHROME_EBRIDGE_RDP_PAIR: AgentSkillPlugin = {
@@ -392,6 +402,7 @@ export const ENTERPRISE_SKILL_REGISTRY: AgentSkillPlugin[] = [
   SKILL_ADE_CHROME_EBRIDGE_RDP_PAIR,
   SKILL_AGENZIA_ENTRATE_PORTALE,
   SKILL_BUFFETTI_EBRIDGE_CONTABILITA,
+  SKILL_EBRIDGE_MAPPA_VENDITE,
   SKILL_FISCALE_FATTURAPA_ITALIA,
   SKILL_UNIVERSAL_APP_CONVENTIONS,
   SKILL_BROWSER_AND_GOOGLE_SUITE,
@@ -460,7 +471,7 @@ export function selectActiveSkillPlugins(ctx: SkillSelectionContext): {
     const onRdp = fgProc === 'mstsc.exe' || /desktop remoto|remote desktop|e-?bridge/.test(fgTitle);
     const onBrowser = /^(chrome|msedge|firefox|brave|opera)\.exe$/.test(fgProc);
     const keep = onRdp
-      ? ['skill_ade_chrome_ebridge_rdp_pair', 'skill_buffetti_ebridge_contabilita', 'skill_fiscale_fatturapa_italia']
+      ? ['skill_ade_chrome_ebridge_rdp_pair', 'skill_buffetti_ebridge_contabilita', 'skill_ebridge_mappa_vendite', 'skill_fiscale_fatturapa_italia']
       : onBrowser
       ? ['skill_ade_chrome_ebridge_rdp_pair', 'skill_agenzia_entrate_portale', 'skill_fiscale_fatturapa_italia']
       : null;

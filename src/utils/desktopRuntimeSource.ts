@@ -312,6 +312,58 @@ SPEED_DELAYS = {
     "fast": 0.06,
 }
 
+# Legge un percorso per riga da stdin e risponde con una riga JSON: [[testo,x,y,w,h],...] oppure {"error":...}.
+OCR_WORKER_PS1 = """
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+try {
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+  $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -like 'IAsyncOperation?1'
+  } | Select-Object -First 1
+  function Wait-Op($op, $type) {
+    $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op))
+    $null = $task.Wait(10000)
+    $task.Result
+  }
+  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+  if ($null -eq $engine) { throw 'manca la lingua per il riconoscimento testo in Windows' }
+  [Console]::Out.WriteLine('READY ' + $engine.RecognizerLanguage.LanguageTag + ' ' + [Windows.Media.Ocr.OcrEngine]::MaxImageDimension)
+} catch {
+  [Console]::Out.WriteLine('ERROR ' + ($_.Exception.Message -replace '[^ -~]+', ' '))
+  exit 1
+}
+while ($null -ne ($path = [Console]::In.ReadLine())) {
+  $stream = $null
+  try {
+    $file = Wait-Op ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile])
+    $stream = Wait-Op ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $decoder = Wait-Op ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bitmap = Wait-Op ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $result = Wait-Op ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    $words = New-Object System.Collections.ArrayList
+    foreach ($line in $result.Lines) {
+      foreach ($word in $line.Words) {
+        $r = $word.BoundingRect
+        $null = $words.Add(@($word.Text, [int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height))
+      }
+    }
+    $json = ConvertTo-Json -InputObject $words -Compress -Depth 4
+  } catch {
+    $json = ConvertTo-Json -InputObject @{ error = $_.Exception.Message } -Compress
+  } finally {
+    if ($null -ne $stream) { $stream.Dispose() }
+  }
+  [Console]::Out.WriteLine($json)
+}
+"""
+
 KEY_ALIASES = {
     "control": "ctrl",
     "return": "enter",
@@ -551,6 +603,8 @@ class DesktopBridgeApi:
         self.overlay_proc = None
         self.stop_event = threading.Event()
         self.action_lock = threading.Lock()
+        self.ocr_lock = threading.Lock()
+        self._ocr_proc = None
         self._uia_thread = threading.local()
         self.update_lock = threading.Lock()
         self.auth_lock = threading.Lock()
@@ -2054,6 +2108,163 @@ class DesktopBridgeApi:
                     "height": round((box[3] - box[1]) / float(oh) * 1000.0, 2),
                 },
             }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def _ocr_command(self) -> list:
+        """Lettore di testo gia' dentro Windows 10/11 (Windows.Media.Ocr), tenuto acceso in un solo processo:
+        nessuna AI, nessun pacchetto da installare, l'immagine non lascia il PC."""
+        script = os.path.join(APP_DATA_DIR, "ocr_worker.ps1")
+        with open(script, "w", encoding="utf-8-sig") as f:
+            f.write(OCR_WORKER_PS1)
+        return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script]
+
+    def _ocr_readline(self, proc, timeout_s: float) -> str:
+        box = []
+        t = threading.Thread(target=lambda: box.append(proc.stdout.readline()), daemon=True)
+        t.start()
+        t.join(timeout_s)
+        if not box or not box[0]:
+            proc.kill()
+            self._ocr_proc = None
+            raise RuntimeError("Il lettore di testo di Windows non risponde.")
+        return box[0].decode("utf-8", errors="replace").strip()
+
+    def _ocr_image(self, img) -> list:
+        """Testo di un'immagine come righe di parole [testo, x, y, w, h] nei pixel dell'immagine."""
+        proc = self._ocr_proc
+        if proc is None or proc.poll() is not None:
+            proc = subprocess.Popen(
+                self._ocr_command(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self._ocr_proc = proc
+            hello = self._ocr_readline(proc, 20.0)
+            if not hello.startswith("READY"):
+                proc.kill()
+                self._ocr_proc = None
+                raise RuntimeError("Lettore di testo di Windows non disponibile: " + hello[:200])
+        path = os.path.join(APP_DATA_DIR, "ocr_frame.bmp")
+        try:
+            img.save(path, format="BMP")
+            proc.stdin.write((path + "\\n").encode("utf-8"))
+            proc.stdin.flush()
+            res = json.loads(self._ocr_readline(proc, 12.0))
+        finally:
+            # Lo schermo contiene dati dei clienti: il file vive solo il tempo della lettura.
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        if isinstance(res, dict):
+            raise RuntimeError(str(res.get("error") or "lettura fallita"))
+        return res
+
+    def read_screen_text(self, title_query: str = "") -> dict:
+        """Tutte le parole visibili in una finestra (anche dentro Remote Desktop) con la posizione in pixel dello
+        schermo e il colore di sfondo: e' cosi' che l'automazione riconosce la schermata e i semafori."""
+        with self.ocr_lock:
+            try:
+                rect = None
+                if title_query:
+                    wins = [w for w in self.list_user_windows() if not w.get("isSelf")]
+                    match = self._ebridge_window(title_query, wins)
+                    if match is None:
+                        return {"ok": False, "error": f"Nessuna finestra '{title_query}' aperta."}
+                    if int(match.get("hwnd") or 0) != int(self._get_foreground_info().get("hwnd") or 0):
+                        return {"ok": False, "notForeground": True, "error": f"'{title_query}' non e' in primo piano."}
+                    rect = self._hwnd_rect_norm(int(match.get("hwnd") or 0))
+                img = self._grab_primary()
+                sw, sh = img.size
+                left, top, right, bottom = 0, 0, sw, sh
+                if rect:
+                    left, top = int(rect["left"] * sw / 1000), int(rect["top"] * sh / 1000)
+                    right = min(sw, int((rect["left"] + rect["width"]) * sw / 1000))
+                    bottom = min(sh, int((rect["top"] + rect["height"]) * sh / 1000))
+                # Caratteri piccoli: ingrandimento 2x, a fette verticali sovrapposte (il lettore ha un lato massimo).
+                words = []
+                step, overlap = 1050, 220
+                x0 = left
+                while True:
+                    x1 = min(right, x0 + step + overlap)
+                    tile = img.crop((x0, top, x1, bottom))
+                    # 2560: alcuni Windows rifiutano immagini oltre 2600 pixel di lato.
+                    k = min(2.0, 2560.0 / max(tile.size))
+                    tile = tile.resize((int(tile.size[0] * k), int(tile.size[1] * k)), Image.Resampling.LANCZOS)
+                    lo = x0 + (overlap / 2 if x0 > left else -1)
+                    hi = x1 - overlap / 2 if x1 < right else right + 1
+                    for text, x, y, w, h in self._ocr_image(tile):
+                        wx, wy, ww, wh = x0 + x / k, top + y / k, w / k, h / k
+                        if lo <= wx + ww / 2 < hi:
+                            words.append({"t": text, "x": round(wx), "y": round(wy), "w": round(ww), "h": round(wh)})
+                    if x1 >= right:
+                        break
+                    x0 += step
+                for wd in words:
+                    wd["c"] = self._main_color(img, wd["x"] - 2, wd["y"] - 2, wd["x"] + wd["w"] + 2, wd["y"] + wd["h"] + 2)
+                return {"ok": True, "words": words, "width": sw, "height": sh}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+    def _grab_primary(self):
+        with mss.mss() as sct:
+            shot = sct.grab(sct.monitors[1])
+            return Image.frombytes("RGB", shot.size, shot.rgb)
+
+    @staticmethod
+    def _main_color(img, x0, y0, x1, y1) -> list:
+        """Colore piu' frequente di un rettangolo = lo sfondo dietro al testo."""
+        w, h = img.size
+        box = (max(0, int(x0)), max(0, int(y0)), min(w, int(x1)), min(h, int(y1)))
+        if box[2] <= box[0] or box[3] <= box[1]:
+            return [255, 255, 255]
+        crop = img.crop(box)
+        return list(max(crop.getcolors(crop.size[0] * crop.size[1]))[1])
+
+    @staticmethod
+    def _find_boxes(img, x0, y0, x1, y1) -> list:
+        """Caselle di spunta (quadratini scuri) in un rettangolo di pixel: centro e se sono spuntate."""
+        w, h = img.size
+        x0, y0, x1, y1 = max(0, int(x0)), max(0, int(y0)), min(w, int(x1)), min(h, int(y1))
+        if x1 - x0 < 9 or y1 - y0 < 9:
+            return []
+        gray = img.crop((x0, y0, x1, y1)).convert("L")
+        gw, gh = gray.size
+        raw = gray.tobytes()
+        dark = [[v < 120 for v in raw[r * gw:(r + 1) * gw]] for r in range(gh)]
+        found = []
+        for y in range(gh - 8):
+            x = 0
+            while x < gw:
+                if not dark[y][x]:
+                    x += 1
+                    continue
+                end = x
+                while end < gw and dark[y][end]:
+                    end += 1
+                size = end - x
+                if 9 <= size <= 22 and not any(abs(b[0] - x) < size and abs(b[1] - y) < size for b in found):
+                    for low in range(min(gh - 1, y + size + 1), y + size - 4, -1):
+                        sides = [dark[r][x] or dark[r][min(gw - 1, x + 1)] for r in range(y, low + 1)]
+                        sides2 = [dark[r][end - 1] or dark[r][end - 2] for r in range(y, low + 1)]
+                        if sum(dark[low][x:end]) >= size * 0.85 and sum(sides) >= len(sides) * 0.85 and sum(sides2) >= len(sides2) * 0.85:
+                            inner = [dark[r][c] for r in range(y + 3, low - 2) for c in range(x + 3, end - 3)]
+                            found.append((x, y, size, bool(inner) and sum(inner) >= len(inner) * 0.12))
+                            break
+                x = end
+        return [{"x": x0 + bx + s // 2, "y": y0 + by + s // 2, "on": on} for bx, by, s, on in found]
+
+    def read_check_boxes(self, x: int, y: int, w: int, h: int, color_x: int = 0) -> dict:
+        """Caselle di un elenco, subito (niente lettura del testo). color_x = colonna dove leggere il colore della riga."""
+        try:
+            img = self._grab_primary()
+            boxes = self._find_boxes(img, x, y, x + w, y + h)
+            for b in boxes:
+                b["c"] = self._main_color(img, color_x - 6, b["y"] - 6, color_x + 6, b["y"] + 6)
+            return {"ok": True, "boxes": boxes}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -4305,6 +4516,13 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     body.get("left", 0), body.get("top", 0), body.get("width", 1000), body.get("height", 1000)
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/screen/text":
+                self._send_json(200, api.read_screen_text(str(body.get("title") or "")))
+            elif route == "/screen/boxes":
+                res = api.read_check_boxes(
+                    int(body.get("x", 0)), int(body.get("y", 0)), int(body.get("w", 0)), int(body.get("h", 0)), int(body.get("colorX", 0))
+                )
+                self._send_json(200, res)
             elif route == "/screen/crop":
                 res = api.capture_screen_crop(
                     body.get("x", 500),

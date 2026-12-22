@@ -1,5 +1,7 @@
 import { recoverRdpSession } from './rdpRecovery';
 import { openDesktopApps, parseAppOrder } from './desktopAppSequence';
+import { parseEbridgeOrder } from '../utils/ebridgeMap';
+import { readCompanies, runEbridgeOrder } from './ebridgeRunner';
 import { browserRecipe } from '../utils/browserRecipes';
 import { compareXmlInvoice, invoiceQueuePage, mergeInvoiceQueue, type XmlInvoiceHeader } from '../utils/invoiceWorkflow';
 import { ControlMode, RdpSpeed } from '../types/invoice';
@@ -1488,6 +1490,37 @@ export async function runAutonomousDesktopLoop(
     commit({ status, stepCount: cp.stepCount + opened.outcomes.length, progressSummary: opened.detail,
       pauseReason: opened.ok ? '' : opened.detail });
     return { ok: opened.ok, status, stepsExecuted: opened.outcomes.length, summary: opened.detail, userMessage: opened.detail, checkpoint: { ...cp } };
+  }
+
+  const ebridgeOrder = !cp.continuousLoop ? parseEbridgeOrder(cp.goal) : null;
+  if (ebridgeOrder) {
+    let actions = 0;
+    const io = {
+      sleep: deps.sleep,
+      shouldStop: () => callbacks.shouldStopOrPause() !== 'none',
+      postBridgeAction: (path: string, payload: Record<string, unknown>, timeoutMs?: number) => {
+        if (path.startsWith('/action/')) actions++;
+        return deps.postBridgeAction(path, payload, timeoutMs);
+      },
+    };
+    const result = await runEbridgeOrder({ ...io, readCompanies: () => readCompanies(io) }, {
+      order: ebridgeOrder,
+      speed: cp.speedMode,
+      confirm: () => callbacks.getRequireSaveConfirm?.() ?? cp.requireSaveConfirm,
+      approvedOnce: approvedSaveOnce,
+      today: new Date(),
+      queue: cp.queueState || [],
+      onQueue: (queueState) => commit({ queueState, pendingSaveTarget: null }),
+      log: (message, ok = true) => callbacks.onActionLog({ ok, toolName: 'ebridge', label: message }),
+    });
+    const ok = result.status === 'completed';
+    const asks = result.status === 'awaiting_confirm';
+    callbacks.onActionLog({ ok: ok || asks, toolName: 'ebridge', label: result.message });
+    commit({
+      status: result.status, stepCount: cp.stepCount + actions, progressSummary: result.message, pauseReason: ok ? '' : result.message,
+      pendingSaveTarget: asks && result.target ? { x: result.target.cx, y: result.target.cy, label: 'Conferma' } : null,
+    });
+    return { ok: ok || asks, status: result.status, stepsExecuted: actions, summary: result.message, userMessage: result.message, checkpoint: { ...cp } };
   }
 
   const timings = getSpeedTimings(cp.speedMode);

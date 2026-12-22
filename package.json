@@ -11,7 +11,8 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "selftest": "tsx scripts/selftest.ts",
-    "bench": "tsx scripts/bench.ts"
+    "bench": "tsx scripts/bench.ts",
+    "mappa": "tsx scripts/writeMap.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.23.0",

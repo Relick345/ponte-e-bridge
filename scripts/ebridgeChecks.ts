@@ -1,0 +1,279 @@
+// Drives the e-Bridge automation against a small fake e-Bridge: same windows and same layout as the real one, invented companies.
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { companiesFromCells, findHoles, runEbridgeOrder, sameCompany, type Company, type RunnerOptions } from '../src/services/ebridgeRunner.ts';
+import { runAutonomousDesktopLoop, type AutonomousTaskCheckpoint } from '../src/services/autonomousDesktopAgent.ts';
+import { MAPPA, mapFiles, parseEbridgeOrder } from '../src/utils/ebridgeMap.ts';
+import { isInvoiceBatchOrder } from '../src/utils/invoiceWorkflow.ts';
+import { findText, semaphore, type ScreenWord } from '../src/utils/screenText.ts';
+
+type Invoice = { n: string; doc: string; reg: string; causale: number; nota?: boolean; vendita?: boolean; testo?: string };
+type Ditta = { codice: string; nome: string; fatture: Invoice[]; iva: string; cassa: string; conto: string; contoCassa: string };
+const BLUE = [173, 223, 255], WHITE = [255, 255, 255], RED = [255, 170, 160], YELLOW = [255, 255, 178], GREEN = [170, 255, 200];
+
+class FakeEbridge {
+  words: ScreenWord[] = []; hot: Array<{ x: number; y: number; w: number; h: number; go: (double: boolean) => void }> = [];
+  boxes: Array<{ x: number; y: number; on: boolean; c: number[] }> = [];
+  screen = 'contabilita'; menu = 0; popup: null | { text: string; yes?: () => void } = null;
+  focus = ''; field: Record<string, string> = {}; clock = 0; log: string[] = []; typedOver = '';
+  list = Array.from({ length: 40 }, (_, i) => ({ codice: String(300 + i * 7), nome: `DITTA PROVA ${String.fromCharCode(65 + (i % 26))}${i}`, piva: String(10000000000 + i * 1234567), on: false }));
+  cur = -1; top = 0; busy = 0;
+  open?: Ditta; bulk = false; ticks: boolean[] = []; mod = { causale: false, data: false, scelta: '' }; row = -1; pick = ''; k = 0; filter = '';
+  done: string[] = []; sent = 0;
+  constructor(readonly ditte: Ditta[]) {}
+
+  put(text: string, x: number, y: number, go?: (double: boolean) => void, c = WHITE, grow = 6) {
+    let at = x;
+    for (const t of text.split(' ')) { this.words.push({ t, x: at, y: y - 6, w: t.length * 7, h: 12, c }); at += t.length * 7 + 6; }
+    if (go) this.hot.push({ x: x - grow, y: y - 11, w: at - x + grow, h: 22, go });
+  }
+  spot(x: number, y: number, w: number, h: number, go: (double: boolean) => void) { this.hot.push({ x, y, w, h, go }); }
+
+  invoices() {
+    const list = this.open!.fatture;
+    return this.field.sort ? [...list].sort((a, b) => Number(!!b.nota) - Number(!!a.nota)) : list;
+  }
+  light(d: Ditta) {
+    if (d.fatture.some((f) => f.nota && f.causale !== 8) || d.iva !== '22' || (d.cassa && d.cassa !== '22')) return RED;
+    return d.conto && (!d.cassa || d.contoCassa) ? GREEN : YELLOW;
+  }
+
+  render() {
+    this.words = []; this.hot = []; this.boxes = [];
+    if (this.busy > 0) { this.busy--; this.put('ATTENDERE PREGO !!', 800, 500); return; }
+    const s = this.screen;
+    if (s === 'contabilita' || s === 'gestione') {
+      this.put('Attività periodiche', 300, 40); this.put('Gestione Contabile', 480, 40); this.put('Collegamenti', 760, 40, () => { this.menu = 1; });
+      if (this.menu) this.put('Acquisizione da file XML', 760, 70, () => { this.menu = 2; });
+      if (this.menu > 1) {
+        this.put('Censimenti massivi FE/COR', 1000, 70);
+        this.put('Richieste massive FE/COR', 1000, 92, () => { this.menu = 0; this.screen = 'gestione'; });
+        this.put('Acquisizione Fatture Attive', 1000, 114, () => { this.menu = 0; this.screen = 'acquisizione'; });
+        this.put('Acquisizione Fatture Passive', 1000, 136, () => this.log.push('SBAGLIATO passive'));
+      }
+      if (s === 'gestione') { this.put('Gestione richieste massive', 30, 110); this.put('Inserimento richieste', 57, 159, () => { this.screen = 'pianificazione'; }); }
+    } else if (s === 'pianificazione' || s === 'selezione') {
+      this.put('Pianificazione richieste', 392, 169);
+      if (s === 'pianificazione') {
+        this.put('Dati Intermediario', 584, 229); this.put('Intermediario', 583, 258);
+        this.spot(590, 268, 60, 22, () => { this.focus = 'intermediario'; });
+        this.put('Manuale', 394, 292, () => { this.field.manuale = '1'; });
+        this.put('Fatture attive', 398, 330, () => { this.field.attive = '1'; }); this.put('Fatture messe a disposizione', 950, 330);
+        for (const [i, x] of [385, 661, 936].entries()) { this.put('Dal', x, 392); this.put('Al', x + 121, 392); if (!i) { this.spot(x, 404, 90, 24, () => { this.focus = 'dal'; }); this.spot(x + 121, 404, 90, 24, () => { this.focus = 'al'; }); } }
+        if (this.field.dal) this.put(this.field.dal.replace(/^(..)(..)/, '$1/$2/'), 391, 415);
+        if (this.field.al) this.put(this.field.al, 510, 415);
+        this.put('Data Documento', 409, 460); this.put('Aggiungi aziende', 376, 613, () => { this.screen = 'selezione'; });
+        this.put('Conferma', 1396, 890, () => { this.sent = this.list.filter((r) => r.on).length; this.screen = 'gestione'; this.busy = 6; }); this.put('Annulla', 1491, 890);
+      } else {
+        this.put('Selezione aziende', 382, 218); this.put('Seleziona tutte', 373, 414, () => this.log.push('SBAGLIATO seleziona tutte')); this.put('Deseleziona tutte', 490, 414);
+        this.put('Codi...', 400, 446); this.put('Ragione sociale', 454, 446); this.put('Nome', 815, 446); this.put('Partita IVA', 980, 446);
+        this.list.slice(this.top, this.top + 13).forEach((r, i) => {
+          const y = 476 + i * 25, c = this.top + i === this.cur ? BLUE : WHITE;
+          this.put(r.codice, 396, y); this.put(r.nome, 446, y); this.put(r.piva, 976, y); this.boxes.push({ x: 375, y, on: r.on, c });
+          this.spot(390, y - 11, 800, 22, () => { this.cur = this.top + i; }); this.spot(368, y - 8, 14, 16, () => { r.on = !r.on; });
+        });
+        this.put('Num. aziende : 40', 358, 825); this.put(`Numero aziende selezionate : ${this.list.filter((r) => r.on).length}`, 519, 825);
+        this.put('Conferma', 1050, 825, () => { this.screen = 'pianificazione'; }); this.put('Conferma', 1396, 890, () => this.log.push('SBAGLIATO conferma di sotto'));
+      }
+    } else if (s === 'prima-nota') {
+      const f = this.open!.fatture[this.k];
+      this.put('Immissione prima nota', 312, 101); this.put(`Elenco XML Fatture attive azienda : ${this.open!.codice} - ${this.open!.nome}`, 567, 46);
+      this.put('Data registrazione', 286, 175); this.put(f.reg.replace(/\//g, ''), 294, 195); this.put('Data documento', 286, 242); this.put(f.doc, 290, 264);
+      this.put('N° documento', 737, 242); this.put(f.n, 739, 264); this.put('Protocollo', 946, 242); this.put(String(this.k + 1), 1031, 264);
+      this.put('Totale documento', 1204, 314); this.put('Differenza', 1202, 360); this.put('0,00', 1309, 381); this.put('Registrazione contabile', 300, 660); this.put('Documento XML', 520, 660);
+      this.put(`Descrizione: ${f.testo || 'Prestazione professionale resa nel mese di ottobre come da accordi'}`, 300, 720); this.put('Imposta bollo', 900, 800);
+      this.put('Saldo conto', 760, 938);
+      this.put('Conferma', 1240, 938, () => { this.done.push(`${this.open!.codice}/${f.n}`); if (++this.k >= this.open!.fatture.length) { this.open!.fatture = []; this.screen = 'acquisizione'; } }, YELLOW);
+    } else {
+      this.put('Acquisizione fatture attive da file XML', 300, 20); this.put('Elenca per denominazione', 28, 180); this.put('Elenco aziende', 36, 209); this.put('Nascondi selezione aziende', 374, 47);
+      this.ditte.forEach((d, i) => this.put(`${d.codice} - ${d.nome}`, 36, 229 + i * 20, (double) => { if (!double) return; if (d.fatture.length || !d.iva) { this.open = d; this.bulk = false; this.ticks = d.fatture.map(() => false); this.field.sort = ''; } else this.popup = { text: 'Messaggi di controllo contabilizzati' }; }));
+      const d = this.open, dx = this.bulk ? 37 : 0;
+      if (d) this.put(`Elenco XML Fatture attive azienda : ${d.codice} - ${d.nome}`, 900, 47);
+      this.put('Var.multipla XML', 374, 80, () => { this.bulk = !this.bulk; }); this.put('Dati registr.', 394, 110, () => { this.screen = 'dati'; this.mod = { causale: false, data: false, scelta: '' }; this.field.codice = ''; });
+      this.put('Cod.IVA/Conti', 652, 110, () => { this.screen = 'iva'; });
+      this.put('Ripristina dati', 786, 110, () => { this.popup = { text: 'Attenzione verranno ripristinate tutte le associazioni', yes: () => { this.invoices().forEach((f, i) => { if (this.ticks[i]) f.causale = f.nota ? 8 : 1; }); this.ticks.fill(false); } }; });
+      this.put('Seleziona', 345, 140, () => { this.ticks.fill(true); }); this.put('Deseleziona', 411, 140); this.put(`N. File : ${d?.fatture.length || 0}`, 1700, 140);
+      this.put('Incluso', 348 + dx, 165); this.put('Data Invio', 534 + dx, 165); this.put('Data Registrazione', 636 + dx, 165); this.put('Causale', 952 + dx, 165, () => { this.field.sort = '1'; });
+      this.put('Tipo documento', 1230 + dx, 165); this.put('Data Docum...', 1362 + dx, 165); this.put('Num. Documento', 1464 + dx, 165); this.put('Tot. Docu', 1600 + dx, 165);
+      if (d) this.invoices().forEach((f, i) => {
+        const y = 193 + i * 25;
+        if (this.bulk) { this.boxes.push({ x: 355, y, on: this.ticks[i], c: WHITE }); this.spot(348, y - 8, 14, 16, () => { this.ticks[i] = !this.ticks[i]; }); }
+        this.put(f.doc, 531 + dx, y); this.put(f.reg, 728 + dx, y);
+        this.put({ 1: '0001 - EMESSA PARCELLA', 2: '0002 - PARCELLA CON INCASSO', 8: '0008 - NOTA CREDITO A CLIENTE', 5: '0005 - FATTURA DI VENDITA' }[f.causale]!, 970 + dx, y);
+        this.put(f.nota ? 'TD04-Nota di credito' : f.vendita ? 'TD01-Fattura' : 'TD06-Parcella', 1224 + dx, y); this.put(f.doc, 1382 + dx, y); this.put(f.n, 1500 + dx, y);
+      });
+      this.put('Dettaglio', 370, 590);
+      if (d) this.put('Acquisisci XML >>', 1744, 590, () => { this.log.push(`acquisisci ${d.codice}`); this.popup = { text: 'La progressione dei documenti non è sequenziale', yes: () => { this.screen = 'prima-nota'; this.k = 0; } }; }, this.light(d));
+      if (s === 'dati') this.renderDati(d!); else if (s !== 'acquisizione') this.renderIva(d!);
+    }
+    if (this.popup) {
+      this.hot = []; const p = this.popup;
+      this.put(p.text, 700, 480);
+      if (p.yes) { this.put('Si vuole proseguire?', 700, 510); this.put('Sì', 900, 510, () => { this.popup = null; p.yes!(); }); this.put('No', 960, 510, () => { this.log.push('risposto No'); this.popup = null; }); }
+      else this.put('Chiudi', 900, 600, () => { this.popup = null; });
+    }
+  }
+
+  renderDati(d: Ditta) {
+    this.words = this.words.filter((w) => w.y > 700 || w.x < 340); this.hot = [];
+    this.put('Impostazione dati registrazioni', 524, 277); this.put('Modifica data registrazione', 564, 352, () => { this.mod.data = true; }); this.put('Impostazione data registrazione', 552, 376);
+    this.put(this.mod.scelta || 'Uguale alla data invio', 560, 399); this.put('Data di registrazione', 956, 376); this.spot(925, 388, 20, 22, () => { this.field.combo = '1'; });
+    if (this.field.combo) { this.put('Uguale alla data del documento', 560, 420, () => { this.mod.scelta = 'Uguale alla data del documento'; this.field.combo = ''; }); }
+    this.put('Modifica causale', 775, 443, () => { this.mod.causale = true; }); this.put('Codice', 754, 469); this.put('Causale', 822, 469); this.spot(750, 482, 60, 22, () => { this.focus = 'codice'; });
+    if (this.field.codice) { this.put(this.field.codice, 760, 493); this.put('PARCELLA CON INCASSO', 825, 493); }
+    this.put('Annulla', 1338, 775, () => { this.screen = 'acquisizione'; });
+    this.put('Conferma', 1253, 775, () => {
+      this.invoices().forEach((f, i) => { if (!this.ticks[i]) return; if (this.mod.causale && this.field.codice) f.causale = Number(this.field.codice); if (this.mod.data && /documento/.test(this.mod.scelta)) f.reg = f.doc; });
+      this.ticks.fill(false); this.screen = 'acquisizione'; this.busy = 1; void d;
+    });
+  }
+
+  renderIva(d: Ditta) {
+    this.words = this.words.filter((w) => w.y > 780 || w.x < 340); this.hot = [];
+    this.put('Associazione massiva codici IVA e Conti', 366, 167);
+    for (const [t, x] of [['Aliquota', 356], ['Descrizione/Rif.Norm..', 421], ['Natura', 578], ['Cod. IVA', 760], ['Descrizione codice IVA', 836], ['Conto', 1016], ['Descrizione conto', 1130]] as const) this.put(t, x, 256);
+    const rows = [{ cassa: false, iva: d.iva, conto: d.conto }, ...(d.cassa ? [{ cassa: true, iva: d.cassa, conto: d.contoCassa }] : [])];
+    rows.forEach((r, i) => {
+      const y = 280 + i * 25;
+      this.put('22,00', 376, y); if (r.cassa) this.put('Cassa previdenza', 416, y); this.put(r.iva, 806, y); this.put('ALIQUOTA 22%', 836, y);
+      if (r.conto) { const [n, name] = r.conto.split('|'); this.put(n.replace(/\//g, ' / '), 1035, y); this.put(name.slice(0, 18) + '...', 1130, y); }
+      this.spot(736, y - 10, 16, 20, () => { this.row = i; this.screen = 'lista-iva'; this.filter = ''; this.focus = 'ricerca'; }); this.spot(992, y - 10, 16, 20, () => { this.row = i; this.screen = 'lista-conti'; this.filter = ''; });
+    });
+    this.put('Conferma', 1253, 700, () => { this.screen = 'acquisizione'; this.ticks.fill(false); });
+    if (this.screen === 'iva') return;
+    this.words = this.words.filter((w) => w.y > 780 || w.x < 340); this.hot = [];
+    const iva = this.screen === 'lista-iva';
+    this.put(iva ? 'Lista analitica codici IVA' : 'Lista analitica conti', 368, 238); this.put('Preferiti', 350, 420); this.put('Preferiti', 1100, 420);
+    if (!iva) this.put('Passivo', 403, 387, () => { this.filter = 'passivo'; });
+    const items = iva ? ['10 ALIQUOTA 10%', '22 ALIQUOTA 22%'].filter((t) => t.startsWith(this.filter)) : this.filter ? ['23/125/ 8 Debiti verso cassa previdenza'] : ['44/15/ 1 Prestazioni di servizi Italia', '44/15/ 7 Conto speciale prova'];
+    items.forEach((t, i) => this.put(t, 430, 450 + i * 22, () => { this.pick = t; }, this.pick === t ? BLUE : WHITE));
+    this.put(iva ? 'Num. codici IVA : 2' : 'Num. conti : 2', 360, 690);
+    this.put('Conferma', 900, 690, () => {
+      const value = iva ? this.pick.split(' ')[0] : this.pick.replace(/\/ /g, '/').replace(/ /, '|');
+      if (iva) { if (this.row) { this.popup = { text: 'Il codice non concorre al calcolo della cassa previdenza', yes: () => { d.cassa = value; } }; } else d.iva = value; }
+      else if (this.row) d.contoCassa = value; else d.conto = value;
+      this.pick = ''; this.screen = 'iva';
+    });
+  }
+
+  type(text: string) {
+    if (this.focus === 'ricerca') this.filter = text; else this.field[this.focus] = text;
+    if (this.focus === 'dal') this.field.al = this.field.al || '21122026';
+  }
+  key(keys: string[], repeat = 1) {
+    const k = keys.join('+');
+    for (let i = 0; i < repeat; i++) {
+      if (this.screen !== 'selezione') continue;
+      if (k === 'down') this.cur++; else if (k === 'up') this.cur--; else if (k === 'space') this.list[this.cur].on = !this.list[this.cur].on;
+      else if (k === 'pagedown') { this.top = Math.min(this.top + 13, 27); this.cur = Math.min(this.cur + 13, 39); }
+      this.cur = Math.max(0, Math.min(39, this.cur));
+    }
+  }
+
+  io(companies: Company[], stop = () => false) {
+    return {
+      now: () => this.clock, sleep: async (ms: number) => { this.clock += ms; }, shouldStop: stop, readCompanies: async () => companies,
+      postBridgeAction: async (path: string, b: any) => {
+        this.clock += 60;
+        if (path === '/screen/text') { this.render(); return { ok: true, words: this.words, width: 1918, height: 1078 }; }
+        if (path === '/screen/boxes') { this.render(); return { ok: true, boxes: this.boxes.filter((x) => x.x >= b.x && x.x <= b.x + b.w && x.y >= b.y && x.y <= b.y + b.h) }; }
+        if (path === '/action/click') {
+          this.render();
+          const x = (b.x / 1000) * 1918, y = (b.y / 1000) * 1078;
+          const hit = [...this.hot].reverse().find((h) => x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h);
+          if (hit) hit.go(!!b.doubleClick); else this.log.push(`clic a vuoto ${Math.round(x)},${Math.round(y)} in ${this.screen}`);
+        } else if (path === '/action/keys') this.key(b.keys, b.repeat);
+        else if (path === '/action/key-sequence') for (const st of b.steps) if (st.text) this.type(st.text); else this.key(st.keys);
+        return { ok: true };
+      },
+    };
+  }
+}
+
+const inv = (n: string, more: Partial<Invoice> = {}): Invoice => ({ n, doc: '15/10/2026', reg: '20/11/2026', causale: 1, ...more });
+const ditta = (codice: string, nome: string, fatture: Invoice[], more: Partial<Ditta> = {}): Ditta => ({ codice, nome, fatture, iva: '308', cassa: '', conto: '', contoCassa: '', ...more });
+
+export async function checkEbridge(check: (name: string, ok: boolean, detail?: string) => void): Promise<void> {
+  const run = async (fake: FakeEbridge, order: RunnerOptions['order'], companies: Company[], more: Partial<RunnerOptions> = {}) => {
+    const queue: { v: RunnerOptions['queue'] } = { v: more.queue || [] };
+    const res = await runEbridgeOrder(fake.io(companies), { order, speed: 'fast', confirm: () => false, approvedOnce: false, today: new Date(2026, 11, 21), log: () => {}, ...more, queue: queue.v, onQueue: (q) => { queue.v = q; } });
+    return { ...res, queue: queue.v };
+  };
+
+  // ---- step 1: requests
+  const fake = new FakeEbridge([]);
+  const wanted = [2, 5, 13, 26, 39].map((i) => ({ codice: fake.list[i].codice, nome: fake.list[i].nome, piva: fake.list[i].piva }));
+  fake.list[5].on = true; // already ticked by a person
+  const asked = await run(fake, 'richieste', [...wanted, { codice: '9999', nome: 'NON ESISTE', piva: '' }], { confirm: () => true });
+  check('e-Bridge richieste: si ferma prima di Conferma', asked.status === 'awaiting_confirm' && !fake.sent && !!asked.target, asked.message);
+  check('e-Bridge richieste: spunta solo le aziende dell’elenco', fake.list.filter((r) => r.on).map((r) => r.codice).join() === wanted.map((w) => w.codice).join() && !fake.log.some((l) => /SBAGLIATO/.test(l)), fake.log.join('; '));
+  check('e-Bridge richieste: manuale, attive, intermediario e date', fake.field.manuale + fake.field.attive + fake.field.intermediario === '111' && fake.field.dal === '01102026' && fake.field.al === '21122026');
+  const sent = await run(fake, 'richieste', wanted, { confirm: () => true, approvedOnce: true, queue: asked.queue });
+  check('e-Bridge richieste: dopo l’OK invia una volta sola', sent.status === 'completed' && fake.sent === 5, sent.message);
+
+  // ---- step 2: fix and register
+  const shop = () => new FakeEbridge([
+    ditta('601', 'ALFA PROVA SRL', [inv('1'), inv('2'), inv('4')], { cassa: '308' }),
+    ditta('602', 'BETA PROVA SRL', [inv('7', { causale: 5, vendita: true })], { conto: '44/571/5|Vendite prodotti finiti' }),
+    ditta('603', 'GAMMA PROVA SRL', [inv('1'), inv('1A', { nota: true, causale: 8 })]),
+    ditta('604', 'AZIENDA DI UN COLLEGA', [inv('1')]),
+    ditta('605', 'DELTA PROVA SRL', []),
+    ditta('606', 'EPSILON PROVA SRL', [inv('3')]),
+  ]);
+  const excel = companiesFromCells({ A1: 'Codice', B1: 'Ragione sociale', C1: 'Partita IVA', D1: 'Conto', E1: 'Nome conto', F1: 'Fermati',
+    A2: '601', B2: 'ALFA PROVA SRL', C2: '1234567890', A3: '602', B3: 'BETA PROVA SRL', A4: '603', B4: 'GAMMA PROVA SRL', A5: '605', B5: 'DELTA PROVA SRL', A6: '606', B6: 'EPSILON PROVA SRL', D6: '44/15/7', E6: 'Conto speciale prova' });
+  check('Excel aziende: zero iniziale della P.IVA ed eccezioni', excel.length === 5 && excel[0].piva === '01234567890' && excel[4].conto?.numero === '44/15/7' && !excel[0].conto);
+  const work = shop();
+  const [alfa, beta, gamma, collega, , epsilon] = work.ditte;
+  const all = [...alfa.fatture, ...beta.fatture, ...epsilon.fatture];
+  const res = await run(work, 'acquisizione', excel);
+  check('e-Bridge acquisizione: registra tutto quello che è a posto', res.status === 'completed' && work.done.join() === '601/1,601/2,601/4,602/7,606/3', `${res.message} | ${work.done.join()} | ${work.log.join('; ')}`);
+  check('e-Bridge acquisizione: causale, date, codici e conti', all.every((f) => f.reg === f.doc) && all.every((f) => f.causale === (f.vendita ? 5 : 2))
+    && alfa.iva + alfa.cassa === '2222' && alfa.conto.startsWith('44/15/1|') && alfa.contoCassa.startsWith('23/125/8') && beta.conto.startsWith('44/571/5') && epsilon.conto.startsWith('44/15/7'), JSON.stringify([alfa, beta, epsilon]));
+  check('e-Bridge acquisizione: nota di credito sistemata e lasciata a una persona', gamma.fatture.length === 2 && gamma.fatture[1].causale === 8 && gamma.fatture[0].causale === 2 && res.queue.find((q) => q.id === '603')?.status === 'failed', JSON.stringify(gamma));
+  check('e-Bridge acquisizione: non tocca le aziende fuori elenco', collega.fatture[0].causale === 1 && !work.log.includes('acquisisci 604'));
+
+  const gate = shop();
+  const first = await run(gate, 'acquisizione', excel.slice(0, 1), { confirm: () => true });
+  check('e-Bridge conferma: non acquisisce senza OK', first.status === 'awaiting_confirm' && !gate.log.includes('acquisisci 601'), first.message);
+  const second = await run(gate, 'acquisizione', excel.slice(0, 1), { confirm: () => true, approvedOnce: true, queue: first.queue });
+  check('e-Bridge conferma: un OK vale per un solo pulsante', second.status === 'awaiting_confirm' && gate.log.includes('acquisisci 601') && !gate.done.length, second.message);
+
+  // The spoken order inside the real agent: Excel read through the bridge, no AI call, resumes with the green button.
+  const live = shop();
+  const bridge = live.io([]);
+  let aiCalls = 0;
+  const order = (cp: Partial<AutonomousTaskCheckpoint>, ok = false) => runAutonomousDesktopLoop(
+    { taskId: 't', goal: 'registra le fatture di vendita', details: '', speedMode: 'fast', controlMode: 'full', requireSaveConfirm: true, stepCount: 0, maxSteps: 60, scratchpad: '', recentHistory: [], lastStepFeedback: '', progressSummary: '', status: 'running', pauseReason: '', updatedAt: '', ...cp } as unknown as AutonomousTaskCheckpoint,
+    { approvedSaveOnce: ok, shouldStopOrPause: () => 'none', onCheckpointUpdate: () => {}, onActionLog: () => {} } as unknown as Parameters<typeof runAutonomousDesktopLoop>[1], '',
+    { sleep: async () => {}, saveCheckpoint: () => {}, requestAgentStep: async () => { aiCalls++; return { ok: false }; },
+      postBridgeAction: async (path, body) => path === '/files/read' ? { ok: true, cells: { A1: 'Codice', B1: 'Ragione sociale', A2: '602', B2: 'BETA PROVA SRL' } } : path === '/windows/lower-self' ? { ok: true } : bridge.postBridgeAction(path, body) });
+  const step1 = await order({});
+  const step2 = await order(step1.checkpoint, true);
+  const step3 = await order(step2.checkpoint, true);
+  check('e-Bridge nell’agente: ordine a voce, zero AI, due OK e finisce', step1.status === 'awaiting_confirm' && !!step1.checkpoint.pendingSaveTarget && step2.status === 'awaiting_confirm' && step3.status === 'completed' && live.done.join() === '602/7' && aiCalls === 0, `${step1.summary} | ${step2.summary} | ${step3.summary}`);
+
+  const stamp = shop();
+  stamp.ditte[0].fatture[1].testo = 'Prestazione professionale di ottobre con bollo a carico del cliente';
+  const stopped = await run(stamp, 'acquisizione', excel.slice(0, 1));
+  check('e-Bridge: bollo in descrizione, si ferma su quella fattura', stopped.status === 'blocked' && stamp.done.join() === '601/1' && /bollo/.test(stopped.message), stopped.message);
+  const strange = shop(); strange.popup = { text: 'Domanda mai vista', yes: () => {} };
+  check('e-Bridge: domanda sconosciuta, non risponde', (await run(strange, 'acquisizione', excel)).status === 'blocked' && !!strange.popup);
+  const halted = await runEbridgeOrder(shop().io(excel, () => true), { order: 'acquisizione', speed: 'fast', confirm: () => false, approvedOnce: false, today: new Date(), queue: [], onQueue: () => {}, log: () => {} });
+  check('e-Bridge: Stop ferma subito', halted.status === 'paused');
+
+  // ---- pure rules
+  check('Buchi nei numeri', findHoles([[101, 1], [102, 2], [104, 3], [105, 4], [108, 5]].map(([numero, protocollo]) => ({ numero, protocollo }))).join() === '103,106,107');
+  check('Aziende: due codici con la stessa P.IVA restano distinte', !sameCompany({ codice: '7001', nome: 'PROVA SRL', piva: '12345678901' }, { codice: '7002', nome: 'PROVA SRL', piva: '12345678901' }) && sameCompany({ codice: '7103', nome: 'PROVA SRL', piva: '12345678901' }, { codice: '1103', nome: 'PROVA SRL', piva: '12345678901' }));
+  const w = (t: string, x: number) => ({ t, x, y: 10, w: t.length * 7, h: 12 });
+  check('Testo: "Seleziona" non è "Deseleziona"', !findText([w('Deseleziona', 10)], 'Seleziona') && !!findText([w('Se1eziona', 10)], 'Seleziona'));
+  check('Semaforo dei pulsanti', semaphore(RED) === 'rosso' && semaphore(YELLOW) === 'giallo' && semaphore(GREEN) === 'verde' && semaphore([240, 240, 240]) === 'altro');
+  check('Ordini e-Bridge a voce', parseEbridgeOrder('Fai la scaletta di oggi') === 'scaletta' && parseEbridgeOrder('fai le richieste') === 'richieste' && parseEbridgeOrder('registra le fatture di vendita') === 'acquisizione'
+    && parseEbridgeOrder('controlla i buchi') === 'buchi' && !parseEbridgeOrder('non fare le richieste') && !parseEbridgeOrder('come faccio le richieste?') && !parseEbridgeOrder('fai tutte le fatture') && isInvoiceBatchOrder('fai tutte le fatture'));
+
+  // ---- the map
+  const files = mapFiles();
+  const broken = MAPPA.flatMap((n) => [...n.link, ...[...n.testo.join(' ').matchAll(/\[\[([^\]]+)\]\]/g)].map((m) => m[1])].filter((l) => l !== 'indice' && !MAPPA.some((x) => x.id === l)).map((l) => `${n.id}->${l}`));
+  check('Mappa: nessun collegamento rotto', !broken.length, broken.join());
+  const onDisk = existsSync('mappa') ? readdirSync('mappa').filter((f) => f.endsWith('.md')) : [];
+  check('Mappa: le note in /mappa sono aggiornate (npm run mappa)', onDisk.length === Object.keys(files).length && onDisk.every((f) => readFileSync(`mappa/${f}`, 'utf8') === files[f]));
+}

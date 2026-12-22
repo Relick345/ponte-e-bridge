@@ -91,4 +91,43 @@ out["self"] = {
     "app_mode": own("Ponte e-Bridge", "msedge.exe"),
     "exe": own("qualsiasi", "Ponte_eBridge.exe"),
 }
+
+
+class FakeImage:
+    """Grey pixels: 255 paper, 0 ink."""
+
+    def __init__(self, rows):
+        self.rows, self.size = rows, (len(rows[0]), len(rows))
+
+    def crop(self, b):
+        return FakeImage([r[b[0]:b[2]] for r in self.rows[b[1]:b[3]]])
+
+    def convert(self, _mode):
+        return self
+
+    def resize(self, size, *_a):
+        return FakeImage([[255] * size[0]] * size[1])
+
+    def tobytes(self):
+        return bytes(v for r in self.rows for v in r)
+
+    def getcolors(self, _n):
+        return [(1, (255, 255, 255))]
+
+
+paper = [[255] * 60 for _ in range(60)]
+for top, ticked in ((5, False), (35, True)):
+    for i in range(13):
+        for y, x in ((top, 10 + i), (top + 12, 10 + i), (top + i, 10), (top + i, 22)):
+            paper[y][x] = 0
+        if ticked and 2 < i < 10:
+            paper[top + i][10 + i] = paper[top + i][11 + i] = 0
+api._grab_primary = lambda: FakeImage(paper)
+out["boxes"] = api.read_check_boxes(0, 0, 60, 60, 40)
+
+# Wide screen: read in slices, a word in the overlap must come out once and in the right place.
+tiles = []
+api._grab_primary = lambda: FakeImage([[255] * 1920] * 1080)
+api._ocr_image = lambda img: tiles.append(img.size) or ([["Conferma", 2 * 1100, 200, 100, 20]] if len(tiles) == 1 else [["Conferma", 2 * 50, 200, 100, 20]])
+out["text"] = {**api.read_screen_text(""), "tiles": tiles}
 print(json.dumps(out))
