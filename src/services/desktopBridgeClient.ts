@@ -46,6 +46,7 @@ export interface ExecutedActionLog {
 
 export interface DesktopToolCallbacks {
   shouldStop?: () => boolean;
+  abortSignal?: AbortSignal;
   onAppStep?: (message: string, ok: boolean) => void;
   speedMode?: 'safe' | 'normal' | 'fast';
   onTargetLocated?: (target: { x: number; y: number; label: string; ok: boolean }) => void;
@@ -61,8 +62,44 @@ interface LocateTargetResult {
   reason: string;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
+function createLinkedAbort(timeoutMs: number, externalSignal?: AbortSignal): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      window.clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
+
+function sleep(ms: number, abortSignal?: AbortSignal): Promise<void> {
+  if (abortSignal?.aborted || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(() => {
+      abortSignal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    abortSignal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function loadImageElement(dataUrl: string): Promise<HTMLImageElement> {
@@ -450,10 +487,11 @@ export interface DesktopScreenshotMeta {
 export async function fetchDesktopScreenshotWithMeta(
   hd = false,
   timeoutMs = 2800,
-  opts?: { maxSide?: number; quality?: number }
+  opts?: { maxSide?: number; quality?: number },
+  abortSignal?: AbortSignal
 ): Promise<DesktopScreenshotMeta | null> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  if (abortSignal?.aborted) return null;
+  const linked = createLinkedAbort(timeoutMs, abortSignal);
   try {
     const params = new URLSearchParams();
     if (hd) params.set('hd', '1');
@@ -462,7 +500,7 @@ export async function fetchDesktopScreenshotWithMeta(
     const qs = params.toString();
     const resp = await fetch(`${getDesktopBridgeBaseUrl()}/screenshot${qs ? `?${qs}` : ''}`, {
       method: 'GET',
-      signal: controller.signal,
+      signal: linked.signal,
     });
     if (!resp.ok) return null;
     const data = (await resp.json()) as {
@@ -484,16 +522,17 @@ export async function fetchDesktopScreenshotWithMeta(
   } catch {
     return null;
   } finally {
-    window.clearTimeout(timer);
+    linked.cleanup();
   }
 }
 
 export async function fetchDesktopScreenshot(
   hd = false,
   timeoutMs = 2800,
-  opts?: { maxSide?: number; quality?: number }
+  opts?: { maxSide?: number; quality?: number },
+  abortSignal?: AbortSignal
 ): Promise<string | null> {
-  const meta = await fetchDesktopScreenshotWithMeta(hd, timeoutMs, opts);
+  const meta = await fetchDesktopScreenshotWithMeta(hd, timeoutMs, opts, abortSignal);
   return meta?.dataUrl || null;
 }
 
@@ -526,15 +565,18 @@ export async function setDesktopBlueBorder(active: boolean, label?: string): Pro
 
 export async function getBridgeJson(
   path: string,
-  timeoutMs = 3000
+  timeoutMs = 3000,
+  abortSignal?: AbortSignal
 ): Promise<{ ok: boolean; status?: number; error?: string; [key: string]: unknown }> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  if (abortSignal?.aborted) {
+    return { ok: false, error: 'Operazione interrotta dall’utente.' };
+  }
+  const linked = createLinkedAbort(timeoutMs, abortSignal);
   try {
     const resp = await fetch(`${getDesktopBridgeBaseUrl()}${path}`, {
       method: 'GET',
       cache: 'no-store',
-      signal: controller.signal,
+      signal: linked.signal,
     });
     const data = (await resp.json().catch(() => ({}))) as {
       ok?: boolean;
@@ -546,25 +588,28 @@ export async function getBridgeJson(
     }
     return { ok: data.ok !== false, status: resp.status, ...data };
   } catch {
-    return { ok: false, error: 'Ponte Windows non raggiungibile.' };
+    return { ok: false, error: abortSignal?.aborted ? 'Operazione interrotta dall’utente.' : 'Ponte Windows non raggiungibile.' };
   } finally {
-    window.clearTimeout(timer);
+    linked.cleanup();
   }
 }
 
 export async function postBridgeAction(
   path: string,
   payload: Record<string, unknown>,
-  timeoutMs = 6000
+  timeoutMs = 6000,
+  abortSignal?: AbortSignal
 ): Promise<{ ok: boolean; status?: number; error?: string; [key: string]: unknown }> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  if (abortSignal?.aborted) {
+    return { ok: false, error: 'Operazione interrotta dall’utente.' };
+  }
+  const linked = createLinkedAbort(timeoutMs, abortSignal);
   try {
     const resp = await fetch(`${getDesktopBridgeBaseUrl()}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-      signal: controller.signal,
+      signal: linked.signal,
     });
     const data = (await resp.json().catch(() => ({}))) as {
       ok?: boolean;
@@ -583,9 +628,29 @@ export async function postBridgeAction(
   } catch {
     return {
       ok: false,
-      error:
-        'App Windows Ponte e-Bridge non raggiungibile (127.0.0.1:47821). Avvia Ponte_eBridge.exe sul PC per muovere mouse e tastiera.',
+      error: abortSignal?.aborted
+        ? 'Operazione interrotta dall’utente.'
+        : 'App Windows Ponte e-Bridge non raggiungibile (127.0.0.1:47821). Avvia Ponte_eBridge.exe sul PC per muovere mouse e tastiera.',
     };
+  } finally {
+    linked.cleanup();
+  }
+}
+
+/** Signals the local Windows bridge to immediately stop any running key sequence or typing loop. */
+export async function abortDesktopBridgeActions(): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 800);
+  try {
+    const resp = await fetch(`${getDesktopBridgeBaseUrl()}/action/abort`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+      signal: controller.signal,
+    });
+    return resp.ok;
+  } catch {
+    return false;
   } finally {
     window.clearTimeout(timer);
   }
@@ -743,17 +808,26 @@ export async function executeDesktopToolCall(
   const args = call.args || {};
   const speedMode = callbacks?.speedMode || 'normal';
 
+  const sig = callbacks?.abortSignal;
+  if (callbacks?.shouldStop?.() || sig?.aborted) {
+    return {
+      ok: false,
+      label: 'Azione interrotta dall’utente',
+      response: { success: false, error: 'Operazione interrotta dall’utente.' },
+    };
+  }
+
   // -1. FULL HD SCREEN READER (1920px crisp OCR for Excel, Remote Desktop, e-Bridge, small tables)
   if (name === 'read_screen_hd') {
     const question = String(
       args.question || 'Leggi tutti i dati, tabelle e valori visibili sullo schermo con precisione esatta.'
     ).trim();
-    const hdImg = await fetchDesktopScreenshot(true, 4500, { maxSide: 1920, quality: 90 });
+    const hdImg = await fetchDesktopScreenshot(true, 4500, { maxSide: 1920, quality: 90 }, sig);
     if (!hdImg) {
       return {
         ok: false,
-        label: 'Impossibile catturare schermo HD',
-        response: { success: false, error: 'Cattura schermo HD non riuscita.' },
+        label: sig?.aborted ? 'Lettura interrotta' : 'Impossibile catturare schermo HD',
+        response: { success: false, error: sig?.aborted ? 'Operazione interrotta.' : 'Cattura schermo HD non riuscita.' },
       };
     }
     callbacks?.onAfterFrame?.(hdImg);
@@ -767,6 +841,7 @@ export async function executeDesktopToolCall(
           question,
           rdpSpeed: speedMode,
         }),
+        signal: sig,
       });
       const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; answer?: string; error?: string };
       if (!resp.ok || !data.ok || !data.answer) {
@@ -1227,9 +1302,20 @@ export async function executeDesktopToolCall(
 
   if (name === 'open_windows_app') {
     const names = Array.isArray(args.appNames) ? args.appNames.filter((value): value is string => typeof value === 'string') : String(args.appName || '');
-    const result = await openDesktopApps(names, { postBridgeAction, getBridgeJson, sleep }, callbacks?.shouldStop, callbacks?.onAppStep);
-    const after = await fetchDesktopScreenshot(false);
-    if (after) callbacks?.onAfterFrame?.(after);
+    const result = await openDesktopApps(
+      names,
+      {
+        postBridgeAction: (p, payload, timeoutMs) => postBridgeAction(p, payload, timeoutMs, sig),
+        getBridgeJson: (p, timeoutMs) => getBridgeJson(p, timeoutMs, sig),
+        sleep: (ms) => sleep(ms, sig),
+      },
+      () => Boolean(callbacks?.shouldStop?.() || sig?.aborted),
+      callbacks?.onAppStep
+    );
+    if (!callbacks?.shouldStop?.() && !sig?.aborted) {
+      const after = await fetchDesktopScreenshot(false, 2800, undefined, sig);
+      if (after) callbacks?.onAfterFrame?.(after);
+    }
     return {
       ok: result.ok,
       label: result.detail,

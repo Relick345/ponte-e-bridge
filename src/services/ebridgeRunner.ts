@@ -495,7 +495,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     const numbers = rows.map((r) => Number(r.numero)).filter(Number.isFinite).sort((a, b) => a - b);
     const missing = numbers.flatMap((n, i) => (i && n - numbers[i - 1] > 1 && n - numbers[i - 1] <= 20 ? [`${numbers[i - 1] + 1}${n - numbers[i - 1] > 2 ? `-${n - 1}` : ''}`] : []));
     if (missing.length) opts.log(`${company.nome}: mancano i numeri ${missing.join(', ')}`, false);
-    if (company.fermati) throw new Fermata('Pronta. Nell’Excel c’è "Fermati": registra tu.', 'azienda');
+    if (company.fermati) throw new Fermata('Pronta. Nel foglio c’è "Fermati": registra tu.', 'azienda');
   }
 
   async function restoreCreditNotes(notes: number) {
@@ -545,7 +545,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
         });
         if (!badAccount) break;
         const w = wanted(badAccount);
-        if (!w) return cancelDialog('Manca il conto: scrivilo nella colonna "Conto" dell’Excel.');
+        if (!w) return cancelDialog('Manca il conto: scrivilo nella colonna "Conto" del foglio aziende.');
         await s.clickAt(table.accountButtonX, badAccount.y);
         view = await s.waitScreen('lista-conti');
         if (badAccount.cassa && !listRows(view, s.need(view, 'Num. conti')).some(isAccountRow(w))) {
@@ -718,7 +718,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
   try {
     if (opts.order === 'buchi') return { status: 'completed', message: await checkHoles() };
     const companies = await io.readCompanies();
-    if (!companies.length) throw new Fermata(`Metti il file ${EXCEL_AZIENDE} sul Desktop, con le colonne Codice, Ragione sociale e Partita IVA.`);
+    if (!companies.length) throw new Fermata('Collega il foglio Google delle aziende: pulsante "Foglio aziende".');
     if (opts.order !== 'acquisizione' && !done('richieste')) await askInvoices(companies);
     if (opts.order !== 'richieste') await registerInvoices(companies);
     const failed = queue.filter((q) => q.status === 'failed');

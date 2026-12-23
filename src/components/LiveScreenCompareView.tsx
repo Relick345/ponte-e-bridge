@@ -11,6 +11,7 @@ import {
   ClipboardCheck,
   Columns2,
   FileSearch,
+  FileSpreadsheet,
   Gauge,
   Laptop,
   LayoutGrid,
@@ -51,6 +52,7 @@ import {
 } from '../types/invoice';
 import { useGeminiLiveAgent } from '../hooks/useGeminiLiveAgent';
 import {
+  abortDesktopBridgeActions,
   checkDesktopBridgeStatus,
   DesktopBridgeStatus,
   ExecutedActionLog,
@@ -79,6 +81,7 @@ import { isInvoiceBatchOrder } from '../utils/invoiceWorkflow';
 
 import { parseAppOrder } from '../services/desktopAppSequence';
 import { parseEbridgeOrder } from '../utils/ebridgeMap';
+import { CompanySheetModal } from './CompanySheetModal';
 
 interface LiveScreenCompareViewProps {
   ditta: DittaProfile;
@@ -224,12 +227,15 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   autonomousCpRef.current = autonomousCp;
   const autonomousSignalRef = useRef<'none' | 'pause' | 'stop'>('none');
   const autonomousRunningRef = useRef<boolean>(false);
+  const autonomousAbortRef = useRef<AbortController | null>(null);
+  const autonomousRunIdRef = useRef<number>(0);
   const lastSpokenProgressRef = useRef<string>('');
   const directDesktopActionRef = useRef(false);
   const latestAppOrderRef = useRef<{ id: string; names: string[] } | null>(null);
   const handledAppOrderRef = useRef('');
   /** Last thing said, when it is an e-Bridge order: the exact words beat the paraphrase of the voice model. */
   const latestEbridgeOrderRef = useRef('');
+  const [showCompanySheet, setShowCompanySheet] = useState(false);
   const lastToolCallAtRef = useRef<number>(0);
   const lastAutoRoutedUserKeyRef = useRef<string>('');
   const autoRouteTimerRef = useRef<number | null>(null);
@@ -341,6 +347,9 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         setStatusDetail(msg);
         return { ok:false, status:'blocked' as const, stepsExecuted:0, summary:msg, userMessage:msg, checkpoint };
       }
+      const runId = ++autonomousRunIdRef.current;
+      const abortController = new AbortController();
+      autonomousAbortRef.current = abortController;
       autonomousRunningRef.current = true;
       lastSpokenProgressRef.current = '';
       setPhase('fixing');
@@ -362,6 +371,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
           {
             approvedSaveOnce,
             shouldStopOrPause: () => autonomousSignalRef.current,
+            abortSignal: abortController.signal,
             getRequireSaveConfirm: () => settingsRef.current.requireSaveConfirm,
             getSecret: (name) => {
               const creds = adeCredentialsRef.current;
@@ -369,6 +379,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
               return name === 'ade_user' ? creds.codiceUtente : name === 'ade_password' ? creds.password : creds.pin;
             },
             onCheckpointUpdate: (nextCp) => {
+              if (autonomousRunIdRef.current !== runId) return;
               autonomousCpRef.current = nextCp;
               setAutonomousCp(nextCp);
               if (nextCp.progressSummary) {
@@ -382,15 +393,23 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
               }
             },
             onLearningUpdate: (info) => {
+              if (autonomousRunIdRef.current !== runId) return;
               appendActionLog({
                 ok: true,
                 toolName: 'ai_learning',
                 label: `Imparato (+${info.added}) su ${info.appName}: ${info.detail}`,
               });
             },
-            onActionLog: appendActionLog,
-            onTargetLocated: (t) => showTargetMarker({ x: t.x, y: t.y, label: t.label }),
+            onActionLog: (entry) => {
+              if (autonomousRunIdRef.current !== runId) return;
+              appendActionLog(entry);
+            },
+            onTargetLocated: (t) => {
+              if (autonomousRunIdRef.current !== runId) return;
+              showTargetMarker({ x: t.x, y: t.y, label: t.label });
+            },
             onFrame: (afterDataUrl) => {
+              if (autonomousRunIdRef.current !== runId) return;
               lastCapturedFrame = afterDataUrl;
               setNativeFrameUrl(afterDataUrl);
               setLastFrameUrl(afterDataUrl);
@@ -398,6 +417,10 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
           },
           userNote
         );
+
+        if (autonomousRunIdRef.current !== runId) {
+          return res;
+        }
 
         if (lastCapturedFrame) {
           const rawB64 = lastCapturedFrame.includes(',') ? lastCapturedFrame.split(',')[1] : lastCapturedFrame;
@@ -416,6 +439,17 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         setStatusDetail(res.summary || res.userMessage);
         return res;
       } catch {
+        if (autonomousRunIdRef.current !== runId) {
+          const fallbackCp = autonomousCpRef.current || checkpoint;
+          return {
+            ok: true,
+            status: 'paused' as const,
+            stepsExecuted: Math.max(0, fallbackCp.stepCount - checkpoint.stepCount),
+            summary: fallbackCp.pauseReason || 'Interrotto dall’utente.',
+            userMessage: fallbackCp.pauseReason || 'Interrotto dall’utente.',
+            checkpoint: fallbackCp,
+          };
+        }
         const msg = 'Il lavoro si è interrotto. Verifica la schermata Windows e riprendi dal checkpoint.';
         const paused = { ...(autonomousCpRef.current || checkpoint), status:'paused' as const, pauseReason:msg, progressSummary:msg };
         saveAutonomousCheckpoint(paused);
@@ -425,12 +459,17 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         setStatusDetail(msg);
         return { ok:false, status:paused.status, stepsExecuted:paused.stepCount - checkpoint.stepCount, summary:msg, userMessage:msg, checkpoint:paused };
       } finally {
-        autonomousRunningRef.current = false;
-        if (isScreenSharingRef.current && settingsRef.current.blueBorderEnabled) {
-          setDesktopBlueBorder(
-            true,
-            'AI LIVE ATTIVA SU WINDOWS · CONTROLLO MOUSE E TASTIERA PRONTO · ESC PER FERMARE'
-          ).catch(() => {});
+        if (autonomousRunIdRef.current === runId) {
+          autonomousRunningRef.current = false;
+          if (autonomousAbortRef.current === abortController) {
+            autonomousAbortRef.current = null;
+          }
+          if (isScreenSharingRef.current && settingsRef.current.blueBorderEnabled) {
+            setDesktopBlueBorder(
+              true,
+              'AI LIVE ATTIVA SU WINDOWS · CONTROLLO MOUSE E TASTIERA PRONTO · ESC PER FERMARE'
+            ).catch(() => {});
+          }
         }
       }
     },
@@ -560,9 +599,12 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
 
         directDesktopActionRef.current = true;
         autonomousSignalRef.current = 'none';
+        const directAbort = new AbortController();
+        autonomousAbortRef.current = directAbort;
         const outcome = await executeDesktopToolCall(call, {
           speedMode: currentSettings.rdpSpeed,
           shouldStop: () => autonomousSignalRef.current !== 'none',
+          abortSignal: directAbort.signal,
           onAppStep: (label, ok) => appendActionLog({ label, ok, toolName: 'open_app' }),
           onTargetLocated: (target) => showTargetMarker(target),
           onAfterFrame: (afterDataUrl) => {
@@ -573,7 +615,12 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
               sendVideoFrameRef.current(rawB64, true);
             }
           },
-        }).finally(() => { directDesktopActionRef.current = false; });
+        }).finally(() => {
+          directDesktopActionRef.current = false;
+          if (autonomousAbortRef.current === directAbort) {
+            autonomousAbortRef.current = null;
+          }
+        });
         appendActionLog({
           ok: outcome.ok,
           toolName: call.name || 'azione',
@@ -590,11 +637,66 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
     [appendActionLog, ditta.partitaIva, invoiceBatchContext, launchAutonomousTask, showTargetMarker]
   );
 
+  const interruptActiveWork = useCallback(
+    (mode: 'pause' | 'stop') => {
+      autonomousSignalRef.current = mode;
+      autonomousRunIdRef.current += 1;
+      if (autonomousAbortRef.current) {
+        autonomousAbortRef.current.abort();
+        autonomousAbortRef.current = null;
+      }
+      const wasActive =
+        autonomousRunningRef.current ||
+        directDesktopActionRef.current ||
+        autonomousCpRef.current?.status === 'running';
+      autonomousRunningRef.current = false;
+      directDesktopActionRef.current = false;
+
+      // Immediately interrupt any multi-step key sequence or typing on the Windows PC
+      abortDesktopBridgeActions().catch(() => {});
+
+      const reason =
+        mode === 'stop'
+          ? 'Fermato istantaneamente dall’utente. Puoi comunque riprendere dal punto salvato o azzerare.'
+          : 'In pausa su richiesta — pronto a riprendere esattamente da qui.';
+
+      const cur = autonomousCpRef.current;
+      if (cur && (cur.status === 'running' || wasActive)) {
+        const pausedCp: AutonomousTaskCheckpoint = {
+          ...cur,
+          status: 'paused',
+          pauseReason: reason,
+          updatedAt: new Date().toISOString(),
+        };
+        saveAutonomousCheckpoint(pausedCp);
+        autonomousCpRef.current = pausedCp;
+        setAutonomousCp(pausedCp);
+      }
+
+      if (wasActive) {
+        setPhase(isScreenSharingRef.current ? 'watching' : 'idle');
+        setStatusDetail(mode === 'stop' ? 'Attività fermata' : 'Attività messa in pausa');
+        appendActionLog({
+          ok: true,
+          toolName: mode === 'stop' ? 'stop_task' : 'pause_task',
+          label: mode === 'stop' ? 'Attività fermata istantaneamente.' : 'Attività messa in pausa istantaneamente.',
+        });
+        if (isScreenSharingRef.current && settingsRef.current.blueBorderEnabled) {
+          setDesktopBlueBorder(
+            true,
+            'AI LIVE ATTIVA SU WINDOWS · CONTROLLO MOUSE E TASTIERA PRONTO · ESC PER FERMARE'
+          ).catch(() => {});
+        }
+      }
+    },
+    [appendActionLog]
+  );
+
   const handlePttInterrupt = useCallback(() => {
-    if (autonomousRunningRef.current) {
-      autonomousSignalRef.current = 'pause';
+    if (autonomousRunningRef.current || directDesktopActionRef.current) {
+      interruptActiveWork('pause');
     }
-  }, []);
+  }, [interruptActiveWork]);
 
   const liveAgent = useGeminiLiveAgent({
     voiceEnabled: settings.voiceEnabled,
@@ -618,7 +720,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   const { disconnect: disconnectLive, startPtt, stopPtt } = liveAgent;
 
   const stopSession = useCallback(() => {
-    autonomousSignalRef.current = 'stop';
+    interruptActiveWork('stop');
     if (frameTimerRef.current) {
       window.clearInterval(frameTimerRef.current);
       frameTimerRef.current = null;
@@ -638,17 +740,15 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
     setIsAnalyzing(false);
     setPhase('idle');
     setStatusDetail('Sessione interrotta');
-  }, [disconnectLive]);
+  }, [disconnectLive, interruptActiveWork]);
 
   const handleManualPauseAutonomous = useCallback(() => {
-    if (autonomousRunningRef.current) {
-      autonomousSignalRef.current = 'pause';
-    }
-  }, []);
+    interruptActiveWork('pause');
+  }, [interruptActiveWork]);
 
   const handleManualStopAutonomous = useCallback(() => {
-    autonomousSignalRef.current = 'stop';
-  }, []);
+    interruptActiveWork('stop');
+  }, [interruptActiveWork]);
 
   const handleManualResumeAutonomous = useCallback(async () => {
     const existing = autonomousCpRef.current || loadSavedAutonomousCheckpoint();
@@ -700,13 +800,13 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   }, [bridgeStatus.connected, launchAutonomousTask, liveAgent]);
 
   const handleDismissAutonomous = useCallback(() => {
-    if (autonomousRunningRef.current) {
-      autonomousSignalRef.current = 'stop';
+    if (autonomousRunningRef.current || directDesktopActionRef.current) {
+      interruptActiveWork('stop');
     }
     autonomousCpRef.current = null;
     setAutonomousCp(null);
     saveAutonomousCheckpoint(null);
-  }, []);
+  }, [interruptActiveWork]);
 
   const startAutonomousGoal = useCallback(
     async (
@@ -1000,6 +1100,9 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   useEffect(() => {
     return () => {
       autonomousSignalRef.current = 'stop';
+      autonomousAbortRef.current?.abort();
+      autonomousAbortRef.current = null;
+      abortDesktopBridgeActions().catch(() => {});
       if (frameTimerRef.current) window.clearInterval(frameTimerRef.current);
       if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
       setDesktopBlueBorder(false).catch(() => {});
@@ -1404,6 +1507,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   const micIsOpen = liveAgent.isPttActive || continuousMic;
 
   const scalettaButton = (
+    <>
     <button
       type="button"
       disabled={autonomousCp?.status === 'running'}
@@ -1414,10 +1518,21 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
       <ListOrdered className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
       Scaletta di oggi
     </button>
+    <button
+      type="button"
+      onClick={() => setShowCompanySheet(true)}
+      title="Il foglio Google con le aziende e i loro conti: l'app lo rilegge a ogni avvio"
+      className="flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 px-3 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 transition-colors whitespace-nowrap shrink-0"
+    >
+      <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+      Foglio aziende
+    </button>
+    </>
   );
 
   return (
     <div className={`space-y-5 min-w-0 ${isScreenSharing ? 'pb-16' : ''}`}>
+      {showCompanySheet && <CompanySheetModal onClose={() => setShowCompanySheet(false)} />}
       {/* Clean Header + 3 Speed/Precision Modes + Layout Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-3 min-w-0">
         <div className="min-w-0">
