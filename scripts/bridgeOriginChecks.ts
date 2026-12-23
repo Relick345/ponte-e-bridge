@@ -71,7 +71,8 @@ res = {
 }
 res['clicksAllowed'] = api.clicks
 res['foreign'] = [[o, m, req(m, p, o)] for o in foreign for m, p in
-                  (('GET', '/desktop/config'), ('GET', '/'), ('POST', '/action/click'), ('OPTIONS', '/action/click'))]
+                  (('GET', '/desktop/config'), ('GET', '/'), ('POST', '/action/click'), ('OPTIONS', '/action/click'),
+                   ('POST', '/desktop/auth-start'), ('POST', '/desktop/auth-complete'), ('GET', '/desktop/auth-poll?state=s'))]
 res['rebinding'] = [req('GET', '/desktop/config', None, f'evil.example:{port}'),
                     req('POST', '/action/click', local, f'evil.example:{port}'),
                     req('POST', '/action/click', f'http://evil.example:{port}', f'evil.example:{port}')]
