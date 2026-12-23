@@ -1,6 +1,6 @@
 // THE map of e-Bridge: one source for the automation (which screen is this, what to answer), for the AI prompt
 // and for the linked notes in /mappa (npm run mappa, open the folder with Obsidian).
-// No client data here: companies and their exceptions live in the user's own Excel (Ponte_Aziende.xlsx).
+// No client data here: companies and their exceptions live in the user's own sheet.
 
 export type NoteKind = 'passo' | 'schermata' | 'messaggio' | 'regola';
 
@@ -79,7 +79,7 @@ export const MAPPA: MapNote[] = [
     testo: [
       'Il codice IVA è uguale all’aliquota: 22 → codice 22. Vale anche per la cassa previdenza (da 308 a 22), "sia che c’era, sia che non c’era".',
       `Conto vuoto (triangolo giallo) su parcelle: ${REGOLE_BASE.conto.numero} ${REGOLE_BASE.conto.nome}. Cassa: ${REGOLE_BASE.contoCassa.numero} ${REGOLE_BASE.contoCassa.nome}.`,
-      'Conto diverso per una società: colonna "Conto" dell’Excel.',
+      'Conto diverso per una società: colonna "Conto" del foglio aziende.',
       'Le righe fuori campo IVA già compilate non si toccano.',
     ],
     link: ['lista-iva', 'lista-conti', 'cassa-non-concorre', 'aziende'],
@@ -106,7 +106,7 @@ export const MAPPA: MapNote[] = [
   {
     id: 'selezione-aziende', titolo: 'Selezione aziende', tipo: 'schermata', vedi: ['Selezione aziende', 'Deseleziona tutte'],
     testo: [
-      'Si spuntano solo le aziende dell’Excel. Frecce per muoversi, Spazio per spuntare: niente mouse.',
+      'Si spuntano solo le aziende del foglio aziende. Frecce per muoversi, Spazio per spuntare: niente mouse.',
       'Alla fine "Numero aziende selezionate" deve essere uguale al numero di quelle spuntate, poi Conferma.',
     ],
     link: ['aziende', 'pianificazione'],
@@ -123,7 +123,7 @@ export const MAPPA: MapNote[] = [
   {
     id: 'acquisizione', titolo: 'Acquisizione fatture attive', tipo: 'schermata', vedi: ['Acquisizione fatture attive da file', 'Elenco aziende'],
     testo: [
-      'A sinistra le aziende con fatture arrivate. Si lavorano solo quelle dell’Excel; "N. File 0" = niente da fare.',
+      'A sinistra le aziende con fatture arrivate. Si lavorano solo quelle del foglio aziende; "N. File 0" = niente da fare.',
       'Ordine dei lavori: causale → note di credito → data → codici IVA e conti → controllo → Acquisisci XML.',
       'Pulsante "Acquisisci XML": rosso = c’è un errore, giallo = solo avvisi, verde = a posto. Il motivo è in "Anomalie documento".',
     ],
@@ -169,7 +169,7 @@ export const MAPPA: MapNote[] = [
   {
     id: 'aziende', titolo: 'Aziende e loro eccezioni', tipo: 'regola',
     testo: [
-      `L’elenco sta nel file ${EXCEL_AZIENDE} (Desktop, Documenti o Download), una riga per azienda: Codice, Ragione sociale, Partita IVA.`,
+      `L’elenco sta nel foglio Google collegato (pulsante "Foglio aziende"), riletto a ogni avvio. Senza collegamento: file ${EXCEL_AZIENDE} sul Desktop. Una riga per azienda: Codice, Ragione sociale, Partita IVA.`,
       'Eccezioni di una sola azienda: colonne Conto, Nome conto, Conto cassa, Nome conto cassa. Vuoto = regola normale.',
       'Fermati = si: l’app prepara tutto ma non registra, tocca a te.',
       'Azienda non in elenco: l’app non la tocca.',

@@ -2,6 +2,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { companiesFromCells, findHoles, runEbridgeOrder, sameCompany, type Company, type RunnerOptions } from '../src/services/ebridgeRunner.ts';
 import { runAutonomousDesktopLoop, type AutonomousTaskCheckpoint } from '../src/services/autonomousDesktopAgent.ts';
+import { buildSheetScript, readCompanySheet, sheetLink } from '../src/services/companySheet.ts';
 import { MAPPA, mapFiles, parseEbridgeOrder } from '../src/utils/ebridgeMap.ts';
 import { isInvoiceBatchOrder } from '../src/utils/invoiceWorkflow.ts';
 import { findText, semaphore, type ScreenWord } from '../src/utils/screenText.ts';
@@ -260,6 +261,23 @@ export async function checkEbridge(check: (name: string, ok: boolean, detail?: s
   check('e-Bridge: domanda sconosciuta, non risponde', (await run(strange, 'acquisizione', excel)).status === 'blocked' && !!strange.popup);
   const halted = await runEbridgeOrder(shop().io(excel, () => true), { order: 'acquisizione', speed: 'fast', confirm: () => false, approvedOnce: false, today: new Date(), queue: [], onQueue: () => {}, log: () => {} });
   check('e-Bridge: Stop ferma subito', halted.status === 'paused');
+
+  // ---- Google Sheet: the real script text runs on a fake Google, and the app reads its answer
+  const script = (rows: unknown[][], k: string) => new Function('SpreadsheetApp', 'ContentService', 'e', `${buildSheetScript('segreta')}; return doGet(e);`)(
+    { getActiveSpreadsheet: () => ({ getUrl: () => 'https://docs.google.com/spreadsheets/d/x/edit', getSheets: () => [], getSheetByName: (n: string) => n === 'Aziende' && { getDataRange: () => ({ getDisplayValues: () => rows }) } }) },
+    { MimeType: { JSON: 1 }, createTextOutput: (t: string) => ({ setMimeType: () => t }) }, { parameter: { k } }) as string;
+  const google = (rows: unknown[][]) => (async (url: string) => new Response(script(rows, new URL(url).searchParams.get('k')!))) as unknown as typeof fetch;
+  const exec = 'https://script.google.com/macros/s/AKfy_1-2/exec';
+  const table = [['Codice', 'Ragione sociale', 'Partita IVA', 'Conto', 'Nome conto'], ['601', 'ALFA PROVA SRL', '01234567890', '', '']];
+  const before = await readCompanySheet(sheetLink(exec, 'segreta'), google(table));
+  table[1][3] = '44/15/7';
+  const after = await readCompanySheet(sheetLink(exec, 'segreta'), google(table));
+  check('Foglio Google: la modifica si vede alla lettura dopo', before.companies[0].piva === '01234567890' && !before.companies[0].conto && after.companies[0].conto?.numero === '44/15/7' && after.url.startsWith('https://docs.google.com/'));
+  const refused = await readCompanySheet(sheetLink(exec, 'sbagliata'), google(table)).catch((e) => String(e.message));
+  const login = await readCompanySheet(exec, (async () => new Response('<html>Accedi</html>')) as unknown as typeof fetch).catch((e) => String(e.message));
+  check('Foglio Google: senza chiave o senza permesso non legge e dice perché', /chiave/.test(String(refused)) && /Chiunque/.test(String(login)));
+  check('Foglio Google: accetta solo link di Apps Script', sheetLink(`${exec}?k=altra`, 'segreta') === `${exec}?k=altra` && sheetLink('https://script.google.com/a/macros/studio.it/s/AK1/exec', 'x').endsWith('exec?k=x')
+    && !sheetLink('https://esempio.it/macros/s/AK1/exec', 'x') && !sheetLink('https://script.google.com/macros/s/AK1/dev', 'x') && !sheetLink('ciao', 'x'));
 
   // ---- pure rules
   check('Buchi nei numeri', findHoles([[101, 1], [102, 2], [104, 3], [105, 4], [108, 5]].map(([numero, protocollo]) => ({ numero, protocollo }))).join() === '103,106,107');

@@ -2,7 +2,7 @@
 
 Tipo: regola · [[indice]]
 
-- L’elenco sta nel file Ponte_Aziende.xlsx (Desktop, Documenti o Download), una riga per azienda: Codice, Ragione sociale, Partita IVA.
+- L’elenco sta nel foglio Google collegato (pulsante "Foglio aziende"), riletto a ogni avvio. Senza collegamento: file Ponte_Aziende.xlsx sul Desktop. Una riga per azienda: Codice, Ragione sociale, Partita IVA.
 - Eccezioni di una sola azienda: colonne Conto, Nome conto, Conto cassa, Nome conto cassa. Vuoto = regola normale.
 - Fermati = si: l’app prepara tutto ma non registra, tocca a te.
 - Azienda non in elenco: l’app non la tocca.

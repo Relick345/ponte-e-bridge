@@ -2,6 +2,8 @@ import { recoverRdpSession } from './rdpRecovery';
 import { openDesktopApps, parseAppOrder } from './desktopAppSequence';
 import { parseEbridgeOrder } from '../utils/ebridgeMap';
 import { readCompanies, runEbridgeOrder } from './ebridgeRunner';
+import { readCompanySheet, savedSheetLink } from './companySheet';
+import { Fermata } from './ebridgeScreen';
 import { browserRecipe } from '../utils/browserRecipes';
 import { compareXmlInvoice, invoiceQueuePage, mergeInvoiceQueue, type XmlInvoiceHeader } from '../utils/invoiceWorkflow';
 import { ControlMode, RdpSpeed } from '../types/invoice';
@@ -1503,7 +1505,15 @@ export async function runAutonomousDesktopLoop(
         return deps.postBridgeAction(path, payload, timeoutMs);
       },
     };
-    const result = await runEbridgeOrder({ ...io, readCompanies: () => readCompanies(io) }, {
+    const log = (message: string, ok = true) => callbacks.onActionLog({ ok, toolName: 'ebridge', label: message });
+    const companies = async () => {
+      const link = savedSheetLink();
+      if (!link) return readCompanies(io);
+      const sheet = await readCompanySheet(link).catch((e: Error) => { throw new Fermata(e.message); });
+      log(`Foglio Google riletto: ${sheet.companies.length} aziende`);
+      return sheet.companies;
+    };
+    const result = await runEbridgeOrder({ ...io, readCompanies: companies }, {
       order: ebridgeOrder,
       speed: cp.speedMode,
       confirm: () => callbacks.getRequireSaveConfirm?.() ?? cp.requireSaveConfirm,
@@ -1511,7 +1521,7 @@ export async function runAutonomousDesktopLoop(
       today: new Date(),
       queue: cp.queueState || [],
       onQueue: (queueState) => commit({ queueState, pendingSaveTarget: null }),
-      log: (message, ok = true) => callbacks.onActionLog({ ok, toolName: 'ebridge', label: message }),
+      log,
     });
     const ok = result.status === 'completed';
     const asks = result.status === 'awaiting_confirm';

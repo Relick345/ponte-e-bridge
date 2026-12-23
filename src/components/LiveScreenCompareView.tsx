@@ -11,6 +11,7 @@ import {
   ClipboardCheck,
   Columns2,
   FileSearch,
+  FileSpreadsheet,
   Gauge,
   Laptop,
   LayoutGrid,
@@ -79,6 +80,7 @@ import { isInvoiceBatchOrder } from '../utils/invoiceWorkflow';
 
 import { parseAppOrder } from '../services/desktopAppSequence';
 import { parseEbridgeOrder } from '../utils/ebridgeMap';
+import { CompanySheetModal } from './CompanySheetModal';
 
 interface LiveScreenCompareViewProps {
   ditta: DittaProfile;
@@ -230,6 +232,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   const handledAppOrderRef = useRef('');
   /** Last thing said, when it is an e-Bridge order: the exact words beat the paraphrase of the voice model. */
   const latestEbridgeOrderRef = useRef('');
+  const [showCompanySheet, setShowCompanySheet] = useState(false);
   const lastToolCallAtRef = useRef<number>(0);
   const lastAutoRoutedUserKeyRef = useRef<string>('');
   const autoRouteTimerRef = useRef<number | null>(null);
@@ -1404,6 +1407,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   const micIsOpen = liveAgent.isPttActive || continuousMic;
 
   const scalettaButton = (
+    <>
     <button
       type="button"
       disabled={autonomousCp?.status === 'running'}
@@ -1414,10 +1418,21 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
       <ListOrdered className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
       Scaletta di oggi
     </button>
+    <button
+      type="button"
+      onClick={() => setShowCompanySheet(true)}
+      title="Il foglio Google con le aziende e i loro conti: l'app lo rilegge a ogni avvio"
+      className="flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 px-3 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 transition-colors whitespace-nowrap shrink-0"
+    >
+      <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+      Foglio aziende
+    </button>
+    </>
   );
 
   return (
     <div className={`space-y-5 min-w-0 ${isScreenSharing ? 'pb-16' : ''}`}>
+      {showCompanySheet && <CompanySheetModal onClose={() => setShowCompanySheet(false)} />}
       {/* Clean Header + 3 Speed/Precision Modes + Layout Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-3 min-w-0">
         <div className="min-w-0">
