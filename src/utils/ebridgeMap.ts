@@ -1,0 +1,277 @@
+// THE map of e-Bridge: one source for the automation (which screen is this, what to answer), for the AI prompt
+// and for the linked notes in /mappa (npm run mappa, open the folder with Obsidian).
+// No client data here: companies and their exceptions live in the user's own Excel (Ponte_Aziende.xlsx).
+
+export type NoteKind = 'passo' | 'schermata' | 'messaggio' | 'regola';
+
+export interface MapNote {
+  id: string;
+  titolo: string;
+  tipo: NoteKind;
+  /** Texts that must ALL be on screen to recognise it. Order in the array = priority (what is in front first). */
+  vedi?: string[];
+  /** Messages only: what the automation answers by itself. */
+  rispondi?: 'si' | 'chiudi' | 'aspetta' | 'ferma';
+  testo: string[];
+  link: string[];
+}
+
+/** Base rules of step 1. The Excel overrides them company by company. */
+export const REGOLE_BASE = {
+  intermediario: '1',
+  causaleParcella: '2',
+  conto: { numero: '44/15/1', nome: 'Prestazioni di servizi Italia' },
+  contoCassa: { numero: '23/125/8', nome: 'Debiti verso cassa previdenza' },
+};
+
+export const EXCEL_AZIENDE = 'Ponte_Aziende.xlsx';
+
+export const MAPPA: MapNote[] = [
+  // ---- messages: always in front of everything else
+  {
+    id: 'attendere', titolo: 'Attendere prego', tipo: 'messaggio', vedi: ['ATTENDERE PREGO'], rispondi: 'aspetta',
+    testo: ['e-Bridge sta lavorando. Non toccare niente finché il riquadro sparisce (l’invio delle richieste dura circa 70 secondi).'],
+    link: ['pianificazione', 'acquisizione'],
+  },
+  {
+    id: 'gia-contabilizzati', titolo: 'File già contabilizzati', tipo: 'messaggio', vedi: ['Messaggi di controllo', 'contabilizzati'], rispondi: 'chiudi',
+    testo: ['Tutte le fatture di questa azienda sono già registrate: chiudi e passa alla prossima.'],
+    link: ['acquisizione'],
+  },
+  {
+    id: 'ripristino', titolo: 'Conferma ripristino dati', tipo: 'messaggio', vedi: ['verranno ripristinate', 'Si vuole proseguire'], rispondi: 'si',
+    testo: ['Esce dopo "Ripristina dati". Rispondi Sì (il pulsante già pronto è No).'],
+    link: ['note-di-credito'],
+  },
+  {
+    id: 'progressione', titolo: 'Progressione non sequenziale', tipo: 'messaggio', vedi: ['progressione dei documenti', 'Si vuole proseguire'], rispondi: 'si',
+    testo: ['Esce dopo "Acquisisci XML" se i numeri non sono in fila. Rispondi Sì; i numeri che mancano vanno poi cercati.'],
+    link: ['acquisizione', 'buchi'],
+  },
+  {
+    id: 'cassa-non-concorre', titolo: 'Codice IVA e cassa previdenza', tipo: 'messaggio', vedi: ['non concorre al calcolo della cassa', 'Si vuole proseguire'], rispondi: 'si',
+    testo: ['Esce quando metti il codice 22 sulla riga della cassa previdenza. Rispondi Sì.'],
+    link: ['codici-iva-conti'],
+  },
+  {
+    id: 'finestra-da-chiudere', titolo: 'Uscire prima dalla manutenzione', tipo: 'messaggio', vedi: ['Uscire prima dalla'], rispondi: 'ferma',
+    testo: ['Un’altra finestra di e-Bridge è rimasta aperta (di solito "Gestione richieste ADE"): chiudila e ripeti.'],
+    link: ['gestione-richieste'],
+  },
+  {
+    id: 'domanda-nuova', titolo: 'Domanda mai vista', tipo: 'messaggio', vedi: ['Si vuole proseguire'], rispondi: 'ferma',
+    testo: ['Una domanda che non è in questa mappa: non rispondere a caso, fermati e chiedi. Poi va aggiunta qui.'],
+    link: ['indice'],
+  },
+  // ---- windows, the one in front first
+  {
+    id: 'lista-iva', titolo: 'Lista codici IVA', tipo: 'schermata', vedi: ['Lista analitica codici IVA'],
+    testo: ['Scrivi il codice in "Ricerca per", scegli la riga con quel codice, Conferma.'],
+    link: ['codici-iva-conti'],
+  },
+  {
+    id: 'lista-conti', titolo: 'Lista conti', tipo: 'schermata', vedi: ['Lista analitica conti'],
+    testo: ['I conti preferiti (stella) sono in alto. Scegli la riga del conto, Conferma. I conti della cassa sono nel gruppo Passivo.'],
+    link: ['codici-iva-conti', 'conto-del-cliente'],
+  },
+  {
+    id: 'codici-iva-conti', titolo: 'Codici IVA e conti in blocco', tipo: 'schermata', vedi: ['Associazione massiva codici IVA'],
+    testo: [
+      'Il codice IVA è uguale all’aliquota: 22 → codice 22. Vale anche per la cassa previdenza (da 308 a 22), "sia che c’era, sia che non c’era".',
+      `Conto vuoto (triangolo giallo) su parcelle: ${REGOLE_BASE.conto.numero} ${REGOLE_BASE.conto.nome}. Cassa: ${REGOLE_BASE.contoCassa.numero} ${REGOLE_BASE.contoCassa.nome}.`,
+      'Conto diverso per una società: colonna "Conto" dell’Excel.',
+      'Le righe fuori campo IVA già compilate non si toccano.',
+    ],
+    link: ['lista-iva', 'lista-conti', 'cassa-non-concorre', 'aziende'],
+  },
+  {
+    id: 'dati-registrazione', titolo: 'Impostazione dati registrazioni', tipo: 'schermata', vedi: ['Impostazione dati registrazioni'],
+    testo: [
+      `Causale: spunta "Modifica causale", codice ${REGOLE_BASE.causaleParcella}, Tab, Conferma.`,
+      'Data: spunta "Modifica data registrazione", scegli "Uguale alla data del documento", Conferma.',
+      'Dopo Conferma le spunte spariscono: prima del passo dopo premi di nuovo Seleziona.',
+    ],
+    link: ['causale', 'data-registrazione'],
+  },
+  {
+    id: 'prima-nota', titolo: 'Immissione prima nota', tipo: 'schermata', vedi: ['Immissione prima nota', 'Data registrazione', 'Totale documento'],
+    testo: [
+      'Si apre una volta per ogni fattura. Conferma apre da sola la successiva.',
+      'Conferma solo se: Differenza 0,00; data registrazione = data documento; nessun messaggio bloccante; pulsante non rosso.',
+      'Leggi la descrizione nel "Documento XML": vedi [[spese-nella-descrizione]] e [[conto-del-cliente]].',
+      'Uscire senza salvare: X, poi Sì a "Si desidera uscire senza salvare?".',
+    ],
+    link: ['spese-nella-descrizione', 'conto-del-cliente', 'acquisizione'],
+  },
+  {
+    id: 'selezione-aziende', titolo: 'Selezione aziende', tipo: 'schermata', vedi: ['Selezione aziende', 'Deseleziona tutte'],
+    testo: [
+      'Si spuntano solo le aziende dell’Excel. Frecce per muoversi, Spazio per spuntare: niente mouse.',
+      'Alla fine "Numero aziende selezionate" deve essere uguale al numero di quelle spuntate, poi Conferma.',
+    ],
+    link: ['aziende', 'pianificazione'],
+  },
+  {
+    id: 'pianificazione', titolo: 'Pianificazione richieste', tipo: 'schermata', vedi: ['Pianificazione richieste', 'Dati Intermediario'],
+    testo: [
+      `Modalità Manuale, Intermediario ${REGOLE_BASE.intermediario}, spunta Fatture attive.`,
+      'Dal = primo giorno del trimestre, Al = oggi, Data Documento. Le date si scrivono di fila (01102026) e poi Tab.',
+      'Aggiungi aziende, poi Conferma e aspetta.',
+    ],
+    link: ['selezione-aziende', 'attendere'],
+  },
+  {
+    id: 'acquisizione', titolo: 'Acquisizione fatture attive', tipo: 'schermata', vedi: ['Acquisizione fatture attive da file', 'Elenco aziende'],
+    testo: [
+      'A sinistra le aziende con fatture arrivate. Si lavorano solo quelle dell’Excel; "N. File 0" = niente da fare.',
+      'Ordine dei lavori: causale → note di credito → data → codici IVA e conti → controllo → Acquisisci XML.',
+      'Pulsante "Acquisisci XML": rosso = c’è un errore, giallo = solo avvisi, verde = a posto. Il motivo è in "Anomalie documento".',
+    ],
+    link: ['causale', 'note-di-credito', 'data-registrazione', 'codici-iva-conti', 'prima-nota', 'progressione', 'gia-contabilizzati'],
+  },
+  {
+    id: 'lista-prima-nota', titolo: 'Variazione prima nota', tipo: 'schermata', vedi: ['Variazione Prima Nota', 'Descrizione aggiuntiva'],
+    testo: ['Elenco delle fatture registrate. Percorso: Prima Nota → Gestione Prima Nota → azienda → filtro "R - Registro IVA", mese, Vendite → Applica.'],
+    link: ['buchi'],
+  },
+  {
+    id: 'gestione-richieste', titolo: 'Gestione richieste ADE', tipo: 'schermata', vedi: ['Gestione richieste massive', 'Inserimento richieste'],
+    testo: ['Premi "Inserimento richieste".'],
+    link: ['pianificazione'],
+  },
+  {
+    id: 'contabilita', titolo: 'Contabilità', tipo: 'schermata', vedi: ['Attività periodiche', 'Gestione Contabile'],
+    testo: ['Tutto parte dal menu Collegamenti → Acquisizione da file XML → "Richieste massive FE/COR" oppure "Acquisizione Fatture Attive".'],
+    link: ['gestione-richieste', 'acquisizione', 'lista-prima-nota'],
+  },
+  {
+    id: 'home', titolo: 'e-Bridge, finestra iniziale', tipo: 'schermata', vedi: ['Linea Dichiarativi', 'Parcellazione'],
+    testo: ['Doppio clic sulla prima icona "Contabilità".'],
+    link: ['contabilita'],
+  },
+  // ---- daily order of work
+  {
+    id: 'passo-1-richieste', titolo: 'Passo 1 · Chiedere le fatture ad AdE', tipo: 'passo',
+    testo: ['Contabilità → Richieste massive → Manuale, fatture attive, date → spunta le aziende → Conferma.', 'Ordine a voce: "fai le richieste".'],
+    link: ['contabilita', 'gestione-richieste', 'pianificazione', 'selezione-aziende', 'passo-2-acquisizione'],
+  },
+  {
+    id: 'passo-2-acquisizione', titolo: 'Passo 2 · Sistemare e registrare le fatture', tipo: 'passo',
+    testo: ['Per ogni azienda: apri, sistema in blocco, acquisisci, conferma una fattura alla volta, cambia azienda. Finito l’elenco, finito il lavoro.', 'Ordine a voce: "registra le fatture di vendita".'],
+    link: ['acquisizione', 'prima-nota', 'passo-3-controllo'],
+  },
+  {
+    id: 'passo-3-controllo', titolo: 'Passo 3 · Cercare i buchi', tipo: 'passo',
+    testo: ['Con la lista della prima nota aperta: numeri di fattura che mancano.', 'Ordine a voce: "controlla i buchi".'],
+    link: ['lista-prima-nota', 'buchi'],
+  },
+  // ---- rules
+  {
+    id: 'aziende', titolo: 'Aziende e loro eccezioni', tipo: 'regola',
+    testo: [
+      `L’elenco sta nel file ${EXCEL_AZIENDE} (Desktop, Documenti o Download), una riga per azienda: Codice, Ragione sociale, Partita IVA.`,
+      'Eccezioni di una sola azienda: colonne Conto, Nome conto, Conto cassa, Nome conto cassa. Vuoto = regola normale.',
+      'Fermati = si: l’app prepara tutto ma non registra, tocca a te.',
+      'Azienda non in elenco: l’app non la tocca.',
+    ],
+    link: ['selezione-aziende', 'codici-iva-conti'],
+  },
+  {
+    id: 'causale', titolo: 'Causale delle parcelle', tipo: 'regola',
+    testo: [
+      `Se la causale è "0001 - EMESSA PARCELLA" → sempre ${REGOLE_BASE.causaleParcella} (vendita incassata).`,
+      'Se è "FATTURA DI VENDITA" → non cambiare niente.',
+      'Parcelle e fatture di vendita mischiate nella stessa azienda → fermati e chiedi.',
+    ],
+    link: ['dati-registrazione', 'note-di-credito'],
+  },
+  {
+    id: 'note-di-credito', titolo: 'Note di credito (TD04)', tipo: 'regola',
+    testo: [
+      'Cambiando la causale in blocco diventano rosse: spunta solo quelle (ordina per Causale, vengono in alto) → Ripristina dati → Sì.',
+      'Hanno una numerazione loro: vanno in un’altra filiale (Dati registr. → Modifica attività e filiale).',
+      'Filiale mancante: Dati Azienda → Variazione parametri azienda → attività → Aggiungi filiale "Note di credito" (il numero lo dà e-Bridge).',
+      'Oggi l’app si ferma qui e lo dice: la filiale la sceglie una persona.',
+    ],
+    link: ['ripristino', 'numerazioni', 'dati-registrazione'],
+  },
+  {
+    id: 'numerazioni', titolo: 'Numerazioni diverse', tipo: 'regola',
+    testo: ['1, 2, 3 e 1A, 2A, 3A nella stessa azienda sono due numerazioni: vanno in filiali separate. L’app si ferma e lo dice.'],
+    link: ['note-di-credito'],
+  },
+  {
+    id: 'data-registrazione', titolo: 'Data di registrazione', tipo: 'regola',
+    testo: ['Sempre, a prescindere: data registrazione uguale alla data del documento. Una fattura arrivata tardi prenderebbe la data dell’ultima registrata.'],
+    link: ['dati-registrazione'],
+  },
+  {
+    id: 'spese-nella-descrizione', titolo: 'Bollo, trasporto e altre spese', tipo: 'regola',
+    testo: [
+      'Bollo in descrizione (2,00 €): aggiungi una riga da 2,00 sul conto 47/5/9 Rimborso spese bolli e togli 2,00 dalla prima riga. Il totale non cambia, Differenza resta 0,00.',
+      'Spese di trasporto: stessa cosa, sul conto delle spese di trasporto.',
+      'Spese anticipate: conto 44/15/5001.',
+      'Oggi l’app riconosce queste parole e si ferma: la riga la mette una persona o l’AI.',
+    ],
+    link: ['prima-nota'],
+  },
+  {
+    id: 'conto-del-cliente', titolo: 'Conto a parte per un cliente', tipo: 'regola',
+    testo: ['Sotto le righe della fattura e-Bridge propone i conti già usati per quel cliente. Se ce n’è uno dedicato (es. sottoconto 5002) di solito è quello giusto: confronta con la descrizione.'],
+    link: ['prima-nota', 'lista-conti'],
+  },
+  {
+    id: 'buchi', titolo: 'Buchi nei numeri', tipo: 'regola',
+    testo: [
+      'Numero fattura e protocollo salgono insieme. Se la distanza tra i due aumenta, lì manca una fattura.',
+      'Trovato il buco: guarda in Agenzia delle Entrate se è stata inviata e scrivilo nelle note.',
+    ],
+    link: ['lista-prima-nota', 'progressione'],
+  },
+];
+
+export const noteById = (id: string) => MAPPA.find((n) => n.id === id);
+
+export type EbridgeOrder = 'scaletta' | 'richieste' | 'acquisizione' | 'buchi';
+
+/** Clear orders only: a question or "non fare..." starts nothing. */
+export function parseEbridgeOrder(text: string): EbridgeOrder | null {
+  const t = text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  if (/\b(non|come|cosa|perche|quando|spiega|mostra|simula|test)\b/.test(t)) return null;
+  const said = (re: string) => new RegExp(`^(?:(?:ok|ora|adesso|per favore|puoi) )*${re}(?: (?:in|su|con|di) (?:e bridge|ebridge|oggi))*$`).test(t);
+  if (said('(?:fai|fare|inizia|avvia|parti con|continua) (?:la scaletta|il lavoro di oggi|il passo (?:1|uno))')) return 'scaletta';
+  if (said('(?:fai|fare|manda|invia|inserisci|avvia) (?:tutte )?(?:le )?richieste(?: massive)?(?: (?:ad ade|all agenzia delle entrate|delle fatture))?')) return 'richieste';
+  if (said('(?:acquisisci|registra|sistema|carica|fai) (?:tutte )?(?:le )?fatture (?:attive|di vendita)') || said('acquisisci (?:tutte )?(?:le )?fatture')) return 'acquisizione';
+  if (said('(?:controlla|cerca|trova) (?:i buchi|(?:le )?fatture mancanti|(?:i )?numeri mancanti)')) return 'buchi';
+  return null;
+}
+
+/** Short version for the AI: it reviews and handles what the automation hands over. */
+export function mapPrompt(): string {
+  const rules = MAPPA.filter((n) => n.tipo === 'regola').map((n) => `- ${n.titolo}: ${n.testo.join(' ')}`);
+  return `[SKILL: MAPPA e-BRIDGE, FATTURE DI VENDITA]\nOrdine: ${noteById('acquisizione')!.testo[1]}\n${rules.join('\n')}`;
+}
+
+const KIND_TITLE: Record<NoteKind, string> = { passo: 'Scaletta del giorno', schermata: 'Schermate', messaggio: 'Messaggi', regola: 'Regole ed eccezioni' };
+
+/** file name -> Markdown. Links use the Obsidian [[note]] form. */
+export function mapFiles(): Record<string, string> {
+  const files: Record<string, string> = {};
+  const kinds: NoteKind[] = ['passo', 'schermata', 'messaggio', 'regola'];
+  files['indice.md'] = [
+    '# Mappa di e-Bridge', '',
+    'Generata da `src/utils/ebridgeMap.ts` con `npm run mappa`: non modificare a mano. Qui mai nomi o dati di clienti.', '',
+    ...kinds.flatMap((k) => [`## ${KIND_TITLE[k]}`, ...MAPPA.filter((n) => n.tipo === k).map((n) => `- [[${n.id}]] ${n.titolo}`), '']),
+  ].join('\n');
+  const answers = { si: 'risponde Sì', chiudi: 'preme Chiudi', aspetta: 'aspetta', ferma: 'si ferma e chiede' };
+  for (const n of MAPPA) {
+    files[`${n.id}.md`] = [
+      `# ${n.titolo}`, '', `Tipo: ${n.tipo} · [[indice]]`, '',
+      ...(n.vedi ? [`**Se vede:** ${n.vedi.map((v) => `"${v}"`).join(' + ')}`, ''] : []),
+      ...(n.rispondi ? [`**L’app:** ${answers[n.rispondi]}`, ''] : []),
+      ...n.testo.map((t) => `- ${t}`), '',
+      `Collegata a: ${n.link.map((l) => `[[${l}]]`).join(' · ')}`, '',
+    ].join('\n');
+  }
+  return files;
+}

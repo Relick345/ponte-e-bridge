@@ -70,6 +70,14 @@ export function findFieldByLabel(
   };
 }
 
+/** The same field in a later read: vision coordinates move a little, so same label wins, then the nearest. */
+export function sameFieldIn(fields: WindowField[], ref: WindowField): WindowField | undefined {
+  const near = fields.filter((f) => Math.abs(f.x - ref.x) <= 12 && Math.abs(f.y - ref.y) <= 8);
+  const named = near.filter((f) => normalizeLabel(f.label) === normalizeLabel(ref.label));
+  const dist = (f: WindowField) => Math.abs(f.x - ref.x) + Math.abs(f.y - ref.y);
+  return (named.length ? named : near).sort((a, b) => dist(a) - dist(b))[0];
+}
+
 /** Parses "1.250,00", "1250,00", "1,250.00", "1250.00", "€ 12" into a number, or null. */
 export function parseLooseNumber(raw: string): number | null {
   let s = String(raw || '').replace(/[€\s\u00a0]/g, '').replace(/eur$/i, '');
@@ -90,7 +98,7 @@ export function parseLooseNumber(raw: string): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-function parseLooseDate(raw: string): string | null {
+export function parseLooseDate(raw: string): string | null {
   const m = String(raw || '').trim().match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2}|\d{4})$/);
   if (m) {
     const year = m[3].length === 2 ? `20${m[3]}` : m[3];
@@ -116,21 +124,23 @@ export function valuesMatch(expected: string, actual: string): boolean {
   return a.replace(/\s+/g, '').toLowerCase() === b.replace(/\s+/g, '').toLowerCase();
 }
 
-/** Compact text for the model: one line per field, then the page text in reading order. */
-export function formatFieldMapForModel(map: WindowFieldMap, maxTexts = 90): string {
-  const lines: string[] = [`FINESTRA: ${map.title || ''} [${map.processName || ''}, ${map.source || ''}]`];
+/** Compact text for the model. Fields are never cut by the page text: only the free text is trimmed to fit. */
+export function formatFieldMapForModel(map: WindowFieldMap, maxChars = 3900): string {
+  const head: string[] = [`FINESTRA: ${map.title || ''} [${map.processName || ''}, ${map.source || ''}]`];
   if (map.fields.length) {
-    lines.push('CAMPI (id | etichetta = valore):');
+    head.push('CAMPI (id | etichetta = valore):');
     for (const f of map.fields) {
-      lines.push(`${f.id} | ${f.label || '(senza etichetta)'} = "${f.value}"${f.enabled ? '' : ' [disattivato]'} @${f.x},${f.y}`);
+      if (!f.label && !f.value) continue;
+      head.push(`${f.id} | ${f.label || '(senza etichetta)'} = "${f.value}"${f.enabled ? '' : ' [disattivato]'} @${f.x},${f.y}`);
     }
   }
-  if (map.texts.length) {
-    lines.push('TESTO (ordine di lettura):');
-    lines.push(map.texts.slice(0, maxTexts).map((t) => t.text).join(' | '));
-  }
   if (map.buttons.length) {
-    lines.push(`PULSANTI: ${map.buttons.slice(0, 40).map((b) => b.text).join(' | ')}`);
+    head.push(`PULSANTI: ${map.buttons.slice(0, 40).map((b) => b.text).join(' | ')}`);
   }
-  return lines.join('\n');
+  const top = head.join('\n');
+  if (!map.texts.length) return top.slice(0, maxChars);
+  const room = maxChars - top.length - 40;
+  if (room < 80) return top.slice(0, maxChars);
+  const text = map.texts.map((t) => t.text).join(' | ');
+  return `${top}\nTESTO (ordine di lettura):\n${text.length > room ? `${text.slice(0, room)}…[tagliato]` : text}`;
 }

@@ -7,6 +7,7 @@ import {
   type WindowField,
   type WindowFieldMap,
 } from '../utils/fieldMap';
+import { compareInvoice, readFormInFront, type FormIo } from './formRunner';
 
 export const DESKTOP_BRIDGE_URL = 'http://127.0.0.1:47821';
 
@@ -633,7 +634,8 @@ export async function getWindowFields(title = ''): Promise<WindowFieldMap> {
  */
 export async function readRemoteWindowFieldsByVision(
   map: WindowFieldMap & { rect?: { left: number; top: number; width: number; height: number } | null },
-  hint = ''
+  hint = '',
+  retry = true
 ): Promise<WindowFieldMap> {
   const rect = map.rect || { left: 0, top: 0, width: 1000, height: 1000 };
   const crop = await postBridgeAction('/screen/crop-rect', rect, 5000);
@@ -655,6 +657,13 @@ export async function readRemoteWindowFieldsByVision(
     };
     if (!resp.ok || !data.ok || !Array.isArray(data.fields)) {
       return { ...map, ok: false, error: data.error || `Lettura modulo HTTP ${resp.status}` };
+    }
+    // The read takes seconds: if the form moved meanwhile (popup, banner, scroll) its coordinates are stale.
+    if (retry) {
+      const now = await postBridgeAction('/screen/crop-rect', rect, 5000);
+      if (now.ok && typeof now.dataUrl === 'string' && (await computeScreenDiffPercent(crop.dataUrl, now.dataUrl)).changed) {
+        return readRemoteWindowFieldsByVision(map, hint, false);
+      }
     }
     const clampN = (n: number) => Math.max(0, Math.min(1000, Math.round(n)));
     const fields: WindowField[] = data.fields
@@ -684,10 +693,13 @@ export async function readRemoteWindowFieldsByVision(
   }
 }
 
+const liveFormIo: FormIo = { getBridgeJson, postBridgeAction, readVision: readRemoteWindowFieldsByVision, sleep };
+
 /** Text map when Windows can read the window, vision map (one AI call) when it is Remote Desktop. */
 export async function getWindowFieldsAnyKind(title = '', hint = ''): Promise<WindowFieldMap> {
   const map = await getWindowFields(title);
-  if (map.ok && map.remote) return readRemoteWindowFieldsByVision(map, hint);
+  // Remote Desktop is read from pixels: bring it to the front first, or we would read what covers it.
+  if (map.ok && map.remote) return readFormInFront(liveFormIo, title || 'remote desktop', hint);
   return map;
 }
 
@@ -805,13 +817,33 @@ export async function executeDesktopToolCall(
     };
   }
 
+  if (name === 'compare_invoice') {
+    const res = await compareInvoice(liveFormIo, {
+      target: String(args.windowTitle || 'e-Bridge').trim(),
+      filePath: String(args.filePath || 'ultimo'),
+      numero: args.numero ? String(args.numero) : undefined,
+      direction: args.invoiceDirection === 'passiva' || args.invoiceDirection === 'attiva' ? args.invoiceDirection : undefined,
+      fix: args.fix === true,
+      speed: speedMode,
+    });
+    return {
+      ok: res.ok,
+      label: res.detail,
+      response: { success: Boolean(res.map), tuttoOk: res.ok, report: res.text, note: 'Di le differenze in breve. Per salvare serve la conferma dell utente.' },
+    };
+  }
+
   if (name === 'set_field_value') {
     const windowTitle = String(args.windowTitle || '').trim();
     const value = String(args.value ?? '');
     const fieldId = String(args.fieldId || '').trim().toLowerCase();
     const wantedLabel = String(args.label || '').trim();
     if (windowTitle) {
-      await postBridgeAction('/windows/manage', { action: 'focus', target: windowTitle }, 2500);
+      const front = await postBridgeAction('/windows/manage', { action: 'focus', target: windowTitle }, 2500);
+      if (front.verifiedForeground === false) {
+        const error = `"${windowTitle}" non è andata in primo piano: niente scritto.`;
+        return { ok: false, label: error, response: { success: false, error } };
+      }
       await sleep(speedMode === 'safe' ? 220 : 120);
     }
     // Text windows: always re-read (cheap, fresh positions). Remote Desktop: reuse the vision map read
@@ -840,7 +872,8 @@ export async function executeDesktopToolCall(
       );
       if (!field) lookupError = `Il campo ${fieldId} non è più nella finestra: rileggi con read_window_fields.`;
     } else {
-      const found = findFieldByLabel(map.fields, wantedLabel);
+      // Strict: a loose match would write a real value in the wrong box.
+      const found = findFieldByLabel(map.fields, wantedLabel, true);
       field = found.field;
       lookupError = found.error || '';
       candidates = found.candidates;

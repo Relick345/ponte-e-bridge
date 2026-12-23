@@ -1,3 +1,5 @@
+import { mapPrompt } from './ebridgeMap';
+
 export interface ForegroundWindowRect {
   left: number;
   top: number;
@@ -87,7 +89,7 @@ const SKILL_COGNITIVE_ARCHITECT: AgentSkillPlugin = {
 - Ordine di velocità: 1) scorciatoie tastiera / key_sequence; 2) targetId dalla lista CONTROLLI o MEMORIA APPRESA; 3) x,y dallo screenshot (zoom_click se piccolo).
 - REGOLA DEL SALTO: in uno step concatena solo azioni che NON cambiano la schermata (click campo + testo + Tab). L'ULTIMA azione è l'unica che può aprire/cambiare pagina, scheda, finestra o app (Invio su ricerca, link, focus). Poi STOP: lo step dopo parte da uno screenshot nuovo.
 - PLAN->ACT->VERIFY: scratchpad [DIFF] Campo: "vecchio"->"nuovo"; [OK] solo dopo verifica.
-- SELF-HEAL: se Δ0% o bersaglio mancato cambia SUBITO tecnica (zoom_click, tripleClick, focus, shortcut, useUnicode, wait_until_settled).`,
+- SELF-HEAL: se Δ0% o bersaglio mancato cambia SUBITO tecnica (zoom_click, focus, shortcut, useUnicode, wait_until_settled).`,
 };
 
 const SKILL_CONTINUOUS_LEARNING_MEMORY: AgentSkillPlugin = {
@@ -111,7 +113,7 @@ const SKILL_PRECISION_GROUNDING: AgentSkillPlugin = {
   prompt: `[SKILL: PRECISIONE PIXEL]
 - Griglia 0..1000 ai bordi; cerchio rosso + freccia = CURSORE REALE (cursorPos).
 - Bersaglio nella lista CONTROLLI -> targetId (centro esatto, niente stima). Altrimenti tasti piccoli, icone, X, checkbox, schede, celle dense -> zoom_click / zoom_set_cell con label descrittiva.
-- Sostituire testo in moduli web/e-Bridge/RDP: click_and_type (in RDP il campo viene svuotato da solo); tripleClick:true se Ctrl+A rischia di prendere la pagina.
+- Sostituire testo in moduli web/e-Bridge/RDP: click_and_type (svuota da solo il campo cliccato). MAI Ctrl+A a mano, MAI triplo click su una pagina.
 - key_sequence(steps:[{keys:["ctrl","l"]},{text:"..."},{keys:["enter"]}]) = catena tastiera in 1 step. hover(x,y,label) per menu o per puntare Salva senza cliccare.
 - scroll: (x,y) DENTRO il pannello da scorrere (affiancati: sinistra x<450, destra x>550).
 - useUnicode=true per accenti/simboli (àèéìòù€) e su Remote Desktop.`,
@@ -183,11 +185,19 @@ const SKILL_BUFFETTI_EBRIDGE_CONTABILITA: AgentSkillPlugin = {
 SALTI (chiudono lo step): apertura/cambio maschera, F2 che apre una tabella, Salva/Registra, fattura successiva. Più campi della STESSA maschera = uno step.
 1. PRIMA DI MODIFICARE: controlla in alto Codice Ditta, Ragione Sociale e Esercizio. Moduli: Contabilità > Prima Nota (fatture acquisto/vendita, corrispettivi, generici), Studio Digitale (import XML in lotto), Anagrafiche Clienti/Fornitori, Piano dei Conti, Scadenzario, Registri/Liquidazione IVA, Cespiti.
 2. TASTI: INVIO avanza nella griglia (Data > Causale > Conto > Importo > D/A); TAB/Shift+TAB tra testata, castelletto IVA e righe; F2 o lente = tabella collegata (Conto, Cli/For, Causale, Codice IVA); ESC chiude popup/annulla riga; Ctrl+F1 elenco scorciatoie.
-3. LETTURA: in locale read_window_fields(target:"e-Bridge") dà i valori esatti; in Remote Desktop la stessa azione legge la finestra RDP ad alta risoluzione in UNA chiamata con x,y di ogni campo: poi correggi senza rileggere tra un campo e l'altro, e rileggi una volta alla fine.
+3. LETTURA: in locale read_window_fields(target:"e-Bridge") dà i valori esatti; in Remote Desktop la stessa azione legge la finestra RDP ad alta risoluzione in UNA chiamata. Fattura contro AdE: compare_invoice (confronta, corregge, verifica). Altri campi: fill_fields, tutti insieme.
 4. [DIFF] da controllare: Ragione sociale (accenti, "SocietÃ"->"Società"), P.IVA 11 cifre con zeri, CF, Tipo doc TD, Numero, Data doc e registrazione, Causale; castelletto: Codice IVA/aliquota, Natura su 0%, Imponibile, Imposta, indetraibilità, split (S), bollo 2,00, ritenuta, cassa; contropartita, Dare=Avere al centesimo, pagamento e scadenze.
 5. POPUP: "Squadratura" -> imponibile+imposta vs contropartita e totale (bollo, arrotondamenti, sconti). "Fornitore non presente" -> cerca per P.IVA o chiedi. "Documento già registrato" -> non duplicare. "Codice IVA non coerente con Natura" -> F2 e scegli il codice giusto.
 6. RDP: useUnicode=true, click_and_type svuota da solo il campo remoto, scroll con x>550 se affiancato a destra. Toolbar (Nuovo, Modifica, Salva, Fattura successiva, Esci): salva il percorso/posizione in learnedInsights.
 7. SALVA: requireSaveConfirm=true -> NON cliccare, hover su Salva + needs_user_confirmation con le correzioni. requireSaveConfirm=false -> zoom_click Salva, wait_until_settled, nessun popup di errore, "done" in queueState, fattura successiva.`,
+};
+
+const SKILL_EBRIDGE_MAPPA_VENDITE: AgentSkillPlugin = {
+  id: 'skill_ebridge_mappa_vendite',
+  name: 'Mappa e-Bridge: fatture di vendita',
+  priority: 95,
+  match: (h) => /(e[- ]?bridge|buff?ett?i)/i.test(h) && /(fatture? (attiv|di vendita)|parcell|note? di credito|richieste massive|acquisi|var\.? ?multipla|filiale)/i.test(h),
+  prompt: mapPrompt(),
 };
 
 const SKILL_ADE_CHROME_EBRIDGE_RDP_PAIR: AgentSkillPlugin = {
@@ -200,11 +210,10 @@ const SKILL_ADE_CHROME_EBRIDGE_RDP_PAIR: AgentSkillPlugin = {
   prompt: `[SKILL: POSTAZIONE TIPO — AdE IN CHROME A SINISTRA, e-BRIDGE IN REMOTE DESKTOP A DESTRA]
 Ciclo per OGNI fattura (un salto per step, come da PIANO):
 1. Disposizione (una volta): Chrome snap_left, finestra Desktop remoto snap_right.
-2. AdE (Chrome, locale): apri il dettaglio della fattura -> read_window_fields(target:"Chrome") per i dati ESATTI; meglio ancora scarica l'XML e read_local_file (zero errori). Scrivi nello scratchpad [ADE] numero, data, P.IVA, imponibile/imposta per aliquota, totale.
-3. e-Bridge (RDP): porta avanti la finestra RDP -> read_window_fields(target:"e-Bridge"): UNA lettura ad alta risoluzione della maschera con x,y di ogni campo. Scrivi [EB] gli stessi dati.
-4. [DIFF]: confronta campo per campo (importi al centesimo, date, P.IVA con zeri). Nessuna differenza -> fattura "done", passa alla prossima.
-5. Correzioni in e-Bridge in UN batch: click_and_type(x,y del campo, text, pressTabAfter:true) per ogni campo diverso; in RDP preferisci TAB/INVIO per muoverti tra i campi della stessa maschera.
-6. Verifica: read_window_fields(target:"e-Bridge") una sola volta; se tutto combacia -> Salva secondo la modalità (conferma o pieno controllo) -> fattura successiva.
+2. AdE (Chrome, locale): apri il dettaglio della fattura -> read_window_fields(target:"Chrome") per i dati ESATTI; MEGLIO: clicca "Download file fattura" e usa il file (zero errori).
+3. e-Bridge: apri la maschera della STESSA fattura (numero, data, P.IVA e castelletto visibili).
+4. compare_invoice(filePath:"ultimo", numero, target:"e-Bridge") nello stesso step del download, se la maschera è già aperta. Senza file: expected con i valori letti al punto 2. Confronta, corregge e verifica da solo: NON rifare i conti e non riscrivere campi a mano.
+5. Leggi il verdetto: "TUTTO UGUALE" -> "done", prossima. "CORRETTA E RIVERIFICATA" -> Salva secondo la modalità, poi prossima. "ALTRA FATTURA" -> apri quella giusta e ripeti. "DA VERIFICARE" -> risolvi quei punti soli (fill_fields, F2 per tabelle e anagrafica); se resta un dubbio, needs_user_confirmation.
 Chrome: Ctrl+L URL, Ctrl+T/Ctrl+W schede, Ctrl+Tab scheda dopo, Alt+Left indietro, F5 ricarica, Ctrl+F trova; negli input clicca dentro (mai Ctrl+A sulla pagina).
 MEMORIA: salva in learnedInsights il percorso dei menu e la posizione dei pulsanti fissi (Salva, Fattura successiva, Torna all'elenco) relativa alla finestra; se una posizione salvata si rivela sbagliata correggila con op:"fix".`,
 };
@@ -256,7 +265,7 @@ const SKILL_BROWSER_AND_GOOGLE_SUITE: AgentSkillPlugin = {
   * Vai a URL/cerca: key_sequence Ctrl+L -> testo -> Enter.
   * Schede: Ctrl+T nuova, Ctrl+W chiudi, Ctrl+Shift+T riapri chiusa, Ctrl+Tab / Ctrl+Shift+Tab prossima/precedente, Ctrl+1..8 scheda N, Ctrl+9 ultima.
   * Navigazione & strumenti: Alt+Left indietro, Alt+Right avanti, F5 ricarica, Ctrl+F trova nella pagina (Invio/Shift+Invio scorre, Esc chiude), Ctrl+J Download, Ctrl+H Cronologia, Ctrl+P stampa/salva PDF, F11 schermo intero browser, Ctrl++ / Ctrl+- / Ctrl+0 zoom.
-  * Input web: clicca dentro l'input (zoom_click o tripleClick:true per sostituire in sicurezza); MAI Ctrl+A sulla pagina intera!
+  * Input web: clicca dentro l'input con click_and_type; MAI Ctrl+A sulla pagina intera!
 - YOUTUBE (TASTI PLAYER ISTANTANEI — 100% PRECISI!):
   * Ricerca: browser_search(target:"youtube",text:query). Sul nuovo elenco apri il primo video organico richiesto, saltando inserzioni; verifica titolo e player nel nuovo screenshot. youtube_fullscreen usa il controllo del player, anche se il focus era nella ricerca. Verifica il risultato prima di done.
   * F = schermo intero (NO click cieco sull'iconcina! Assicurati solo che il focus non sia nella barra Cerca).
@@ -393,6 +402,7 @@ export const ENTERPRISE_SKILL_REGISTRY: AgentSkillPlugin[] = [
   SKILL_ADE_CHROME_EBRIDGE_RDP_PAIR,
   SKILL_AGENZIA_ENTRATE_PORTALE,
   SKILL_BUFFETTI_EBRIDGE_CONTABILITA,
+  SKILL_EBRIDGE_MAPPA_VENDITE,
   SKILL_FISCALE_FATTURAPA_ITALIA,
   SKILL_UNIVERSAL_APP_CONVENTIONS,
   SKILL_BROWSER_AND_GOOGLE_SUITE,
@@ -420,9 +430,9 @@ export function buildReflexionDirective(
 
   const escalationBlock =
     stuckCount >= 2
-      ? `🚨 REFLEXION ATTIVA (${stuckCount} step senza avanzamento): VIETATO ripetere le stesse coordinate/azione! Diagnostica la causa in "thought" e cambia tecnica: zoom_click / zoom_set_cell, tripleClick, hover, key_sequence, read_selection, manage_window(focus), useUnicode=true, wait_until_settled o shortcut tastiera.`
+      ? `🚨 REFLEXION ATTIVA (${stuckCount} step senza avanzamento): VIETATO ripetere le stesse coordinate/azione! Diagnostica la causa in "thought" e cambia tecnica: zoom_click / zoom_set_cell, hover, key_sequence, read_selection, manage_window(focus), useUnicode=true, wait_until_settled o shortcut tastiera.`
       : stuckCount === 1
-      ? `⚠️ Step precedente Δ0%: valuta zoom_click, tripleClick, manage_window(focus), key_sequence, useUnicode=true o wait_until_settled.`
+      ? `⚠️ Step precedente Δ0%: valuta zoom_click, manage_window(focus), key_sequence, useUnicode=true o wait_until_settled.`
       : '';
 
   return [escalationBlock, memoryBlock].filter(Boolean).join('\n');
@@ -461,7 +471,7 @@ export function selectActiveSkillPlugins(ctx: SkillSelectionContext): {
     const onRdp = fgProc === 'mstsc.exe' || /desktop remoto|remote desktop|e-?bridge/.test(fgTitle);
     const onBrowser = /^(chrome|msedge|firefox|brave|opera)\.exe$/.test(fgProc);
     const keep = onRdp
-      ? ['skill_ade_chrome_ebridge_rdp_pair', 'skill_buffetti_ebridge_contabilita', 'skill_fiscale_fatturapa_italia']
+      ? ['skill_ade_chrome_ebridge_rdp_pair', 'skill_buffetti_ebridge_contabilita', 'skill_ebridge_mappa_vendite', 'skill_fiscale_fatturapa_italia']
       : onBrowser
       ? ['skill_ade_chrome_ebridge_rdp_pair', 'skill_agenzia_entrate_portale', 'skill_fiscale_fatturapa_italia']
       : null;

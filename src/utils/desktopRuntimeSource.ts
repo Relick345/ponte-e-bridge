@@ -315,6 +315,58 @@ SPEED_DELAYS = {
     "fast": 0.06,
 }
 
+# Legge un percorso per riga da stdin e risponde con una riga JSON: [[testo,x,y,w,h],...] oppure {"error":...}.
+OCR_WORKER_PS1 = """
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+try {
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+  $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -like 'IAsyncOperation?1'
+  } | Select-Object -First 1
+  function Wait-Op($op, $type) {
+    $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op))
+    $null = $task.Wait(10000)
+    $task.Result
+  }
+  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+  if ($null -eq $engine) { throw 'manca la lingua per il riconoscimento testo in Windows' }
+  [Console]::Out.WriteLine('READY ' + $engine.RecognizerLanguage.LanguageTag + ' ' + [Windows.Media.Ocr.OcrEngine]::MaxImageDimension)
+} catch {
+  [Console]::Out.WriteLine('ERROR ' + ($_.Exception.Message -replace '[^ -~]+', ' '))
+  exit 1
+}
+while ($null -ne ($path = [Console]::In.ReadLine())) {
+  $stream = $null
+  try {
+    $file = Wait-Op ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile])
+    $stream = Wait-Op ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $decoder = Wait-Op ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bitmap = Wait-Op ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $result = Wait-Op ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    $words = New-Object System.Collections.ArrayList
+    foreach ($line in $result.Lines) {
+      foreach ($word in $line.Words) {
+        $r = $word.BoundingRect
+        $null = $words.Add(@($word.Text, [int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height))
+      }
+    }
+    $json = ConvertTo-Json -InputObject $words -Compress -Depth 4
+  } catch {
+    $json = ConvertTo-Json -InputObject @{ error = $_.Exception.Message } -Compress
+  } finally {
+    if ($null -ne $stream) { $stream.Dispose() }
+  }
+  [Console]::Out.WriteLine($json)
+}
+"""
+
 KEY_ALIASES = {
     "control": "ctrl",
     "return": "enter",
@@ -554,6 +606,8 @@ class DesktopBridgeApi:
         self.overlay_proc = None
         self.stop_event = threading.Event()
         self.action_lock = threading.Lock()
+        self.ocr_lock = threading.Lock()
+        self._ocr_proc = None
         self._uia_thread = threading.local()
         self.update_lock = threading.Lock()
         self.auth_lock = threading.Lock()
@@ -1547,6 +1601,42 @@ class DesktopBridgeApi:
         except Exception:
             return 0
 
+    def _focus_is_text(self, fg: dict):
+        """True = il focus e' in un campo di testo, False = no, None = non si sa."""
+        ctrl_type = 0
+        # Dopo un click il browser aggiorna il focus con un attimo di ritardo.
+        for attempt in range(5 if fg.get("isBrowser") else 1):
+            if attempt:
+                time.sleep(0.06)
+            ctrl_type = self._focused_control_type_id()
+            if ctrl_type in self._UIA_TEXT_INPUT_TYPE_IDS:
+                return True
+        return False if ctrl_type else None
+
+    def _select_field_text(self, fg: dict, gap: float) -> bool:
+        """Seleziona il testo del SOLO campo attivo. Unico punto dell'app che preme Ctrl+A per conto suo:
+        se il click ha mancato il campo non preme niente, altrimenti si selezionerebbe tutta la pagina."""
+        proc = str(fg.get("processName") or "").lower()
+        # In Remote Desktop UIA vede solo il contenitore: si seleziona la riga del campo, mai la pagina.
+        state = None if proc == "mstsc.exe" else self._focus_is_text(fg)
+        if state is False or (state is None and proc in ("taskmgr.exe", "explorer.exe", "systemsettings.exe")):
+            return False
+        if state:
+            pyautogui.hotkey("ctrl", "a")
+        else:
+            pyautogui.press("end")
+            time.sleep(gap)
+            pyautogui.hotkey("shift", "home")
+        time.sleep(gap)
+        return True
+
+    def _blocks_select_all(self, keys: list) -> bool:
+        """Ctrl+A chiesto dall'AI in un browser senza un campo attivo: selezionerebbe tutta la pagina."""
+        if set(keys) != {"ctrl", "a"}:
+            return False
+        fg = self._get_foreground_info()
+        return bool(fg.get("isBrowser") and not fg.get("isExcel") and not self._focus_is_text(fg))
+
     def _ensure_uia(self):
         """COM objects belong to the thread/apartment that created them."""
         state = self._uia_thread
@@ -1628,12 +1718,21 @@ class DesktopBridgeApi:
         found = root.FindAllBuildCache(4, automation.ControlViewCondition, cache)  # TreeScope_Descendants
         controls: list = []
         seen_keys = set()
+        page = None  # rettangolo della pagina web (Document piu' grande), in 0..1000
         total = int(found.Length or 0)
         for i in range(min(total, 4000)):
-            if len(controls) >= max_controls:
+            if len(controls) >= max(max_controls, 600):
                 break
             try:
                 el = found.GetElement(i)
+                if int(el.CachedControlType or 0) == 50030 and not el.CachedIsOffscreen:
+                    r = el.CachedBoundingRectangle
+                    box = (
+                        (r.left - mon_l) * 1000.0 / screen_w, (r.top - mon_t) * 1000.0 / screen_h,
+                        (r.right - mon_l) * 1000.0 / screen_w, (r.bottom - mon_t) * 1000.0 / screen_h,
+                    )
+                    if page is None or (box[2] - box[0]) * (box[3] - box[1]) > (page[2] - page[0]) * (page[3] - page[1]):
+                        page = box
                 value_fn = None
                 if read_values:
                     value_fn = lambda e=el: "" if e.GetCachedPropertyValue(30019) else " ".join(str(e.GetCachedPropertyValue(30045) or "").split())[:240]
@@ -1650,7 +1749,23 @@ class DesktopBridgeApi:
                 )
             except Exception:
                 continue
-        return controls
+        return self._rank_controls(controls, page, max_controls)
+
+    def _rank_controls(self, controls: list, page, max_controls: int) -> list:
+        """Tiene i controlli piu' utili quando sono troppi: prima quelli cliccabili DENTRO la pagina, poi il suo
+        testo, poi la barra del browser. Senza questo, preferiti e schede di Chrome riempivano la lista."""
+        clickable = {self._UIA_CONTROL_TYPE_NAMES.get(t) for t in self._UIA_INTERACTIVE_TYPE_IDS}
+
+        def _rank(c):
+            in_page = page is None or (page[0] <= c["x"] <= page[2] and page[1] <= c["y"] <= page[3])
+            c["inPage"] = in_page
+            return (0 if in_page else 2) + (0 if c["className"] in clickable else 1)
+
+        order = sorted(range(len(controls)), key=lambda i: (_rank(controls[i]), i))[:max_controls]
+        kept = [controls[i] for i in sorted(order)]
+        for n, c in enumerate(kept):
+            c["id"] = f"u{n + 1}"
+        return kept
 
     def _uia_controls(self, fg_hwnd: int, mon_l: int, mon_t: int, screen_w: int, screen_h: int, max_controls: int, time_budget_s: float = 1.1, read_values: bool = False, visited_budget: int = 500) -> list:
         """Cammina l'albero UI Automation reale della finestra in primo piano: UNICO modo affidabile
@@ -1728,7 +1843,8 @@ class DesktopBridgeApi:
             if screen_w <= 0 or screen_h <= 0:
                 return {"ok": True, "controls": [], "foreground": fg}
 
-            controls = self._win32_child_controls(fg_hwnd, mon_l, mon_t, screen_w, screen_h, max_controls)
+            # Un browser non ha HWND per i suoi campi: i pochi che espone sono contenitori inutili.
+            controls = [] if fg.get("isBrowser") else self._win32_child_controls(fg_hwnd, mon_l, mon_t, screen_w, screen_h, max_controls)
             source = "win32"
             is_rdp = str(fg.get("processName") or "").lower() == "mstsc.exe"
             if is_rdp:
@@ -1820,7 +1936,26 @@ class DesktopBridgeApi:
                 best = txt
         return (best or "").rstrip(":").strip()
 
-    def get_window_fields(self, title_query: str = "", max_items: int = 180) -> dict:
+    @staticmethod
+    def _ebridge_window(query: str, wins: list):
+        """Finestra di e-Bridge: programma locale se c'e', altrimenti la finestra Remote Desktop (il cui titolo
+        e' il nome del server). Mai una scheda del browser che ha solo 'e-Bridge' nel titolo. None = query diversa."""
+        q = str(query or "").lower()
+        if not any(tok in q for tok in ("bridge", "rdp", "remot", "buffetti", "mstsc")):
+            return None
+        browsers = ("chrome.exe", "brave.exe", "msedge.exe", "firefox.exe", "opera.exe")
+
+        def _proc(w):
+            return str(w.get("processName") or "").lower()
+
+        if "bridge" in q or "buffetti" in q:
+            for w in wins:
+                title = str(w.get("title") or "").lower()
+                if _proc(w) not in browsers and any(k in title for k in ("e-bridge", "ebridge", "buffetti")):
+                    return w
+        return next((w for w in wins if _proc(w) == "mstsc.exe"), None)
+
+    def get_window_fields(self, title_query: str = "", max_items: int = 400) -> dict:
         """Mappa campi (etichetta -> valore) di una finestra, letta da Win32/UI Automation SENZA screenshot e
         SENZA AI: via veloce (~100-400ms) ed esatta per leggere e-Bridge, moduli e pagine AdE nel browser.
         title_query vuoto = finestra in primo piano; altrimenti la prima finestra il cui titolo (o processo)
@@ -1833,17 +1968,11 @@ class DesktopBridgeApi:
             proc = str(fg.get("processName") or "")
             q = str(title_query or "").strip().lower()
             if q:
-                match = None
-                for w in self.list_user_windows():
-                    if w.get("isSelf"):
-                        continue
-                    if q in str(w.get("title") or "").lower() or q in str(w.get("processName") or "").lower():
-                        match = w
-                        break
-                if match is None and any(tok in q for tok in ("bridge", "rdp", "remot", "buffetti")):
-                    # e-Bridge gira quasi sempre dentro Remote Desktop: il titolo e' quello del server.
+                wins = [w for w in self.list_user_windows() if not w.get("isSelf")]
+                match = self._ebridge_window(q, wins)
+                if match is None:
                     match = next(
-                        (w for w in self.list_user_windows() if not w.get("isSelf") and str(w.get("processName") or "").lower() == "mstsc.exe"),
+                        (w for w in wins if q in str(w.get("title") or "").lower() or q in str(w.get("processName") or "").lower()),
                         None,
                     )
                 if match is None:
@@ -1877,7 +2006,8 @@ class DesktopBridgeApi:
             if len(raw) < 6:
                 uia = self._uia_controls(hwnd, mon_l, mon_t, sw, sh, max_items, time_budget_s=2.2, read_values=True, visited_budget=2500)
                 if len(uia) > len(raw):
-                    raw = uia
+                    # Pagina web: solo il contenuto, non barra degli indirizzi, schede e preferiti.
+                    raw = [c for c in uia if c.get("inPage", True)] or uia
                     source = "uia"
 
             inputs, texts, buttons = [], [], []
@@ -1920,7 +2050,7 @@ class DesktopBridgeApi:
                 "processName": proc,
                 "source": source,
                 "fields": fields,
-                "texts": [{"text": t.get("text"), "x": t["x"], "y": t["y"]} for t in texts[:140]],
+                "texts": [{"text": t.get("text"), "x": t["x"], "y": t["y"]} for t in texts[:260]],
                 "buttons": [
                     {"text": b.get("text"), "type": b.get("className"), "x": b["x"], "y": b["y"], "enabled": bool(b.get("enabled", True))}
                     for b in buttons[:60]
@@ -1981,6 +2111,163 @@ class DesktopBridgeApi:
                     "height": round((box[3] - box[1]) / float(oh) * 1000.0, 2),
                 },
             }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def _ocr_command(self) -> list:
+        """Lettore di testo gia' dentro Windows 10/11 (Windows.Media.Ocr), tenuto acceso in un solo processo:
+        nessuna AI, nessun pacchetto da installare, l'immagine non lascia il PC."""
+        script = os.path.join(APP_DATA_DIR, "ocr_worker.ps1")
+        with open(script, "w", encoding="utf-8-sig") as f:
+            f.write(OCR_WORKER_PS1)
+        return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script]
+
+    def _ocr_readline(self, proc, timeout_s: float) -> str:
+        box = []
+        t = threading.Thread(target=lambda: box.append(proc.stdout.readline()), daemon=True)
+        t.start()
+        t.join(timeout_s)
+        if not box or not box[0]:
+            proc.kill()
+            self._ocr_proc = None
+            raise RuntimeError("Il lettore di testo di Windows non risponde.")
+        return box[0].decode("utf-8", errors="replace").strip()
+
+    def _ocr_image(self, img) -> list:
+        """Testo di un'immagine come righe di parole [testo, x, y, w, h] nei pixel dell'immagine."""
+        proc = self._ocr_proc
+        if proc is None or proc.poll() is not None:
+            proc = subprocess.Popen(
+                self._ocr_command(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self._ocr_proc = proc
+            hello = self._ocr_readline(proc, 20.0)
+            if not hello.startswith("READY"):
+                proc.kill()
+                self._ocr_proc = None
+                raise RuntimeError("Lettore di testo di Windows non disponibile: " + hello[:200])
+        path = os.path.join(APP_DATA_DIR, "ocr_frame.bmp")
+        try:
+            img.save(path, format="BMP")
+            proc.stdin.write((path + "\\n").encode("utf-8"))
+            proc.stdin.flush()
+            res = json.loads(self._ocr_readline(proc, 12.0))
+        finally:
+            # Lo schermo contiene dati dei clienti: il file vive solo il tempo della lettura.
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        if isinstance(res, dict):
+            raise RuntimeError(str(res.get("error") or "lettura fallita"))
+        return res
+
+    def read_screen_text(self, title_query: str = "") -> dict:
+        """Tutte le parole visibili in una finestra (anche dentro Remote Desktop) con la posizione in pixel dello
+        schermo e il colore di sfondo: e' cosi' che l'automazione riconosce la schermata e i semafori."""
+        with self.ocr_lock:
+            try:
+                rect = None
+                if title_query:
+                    wins = [w for w in self.list_user_windows() if not w.get("isSelf")]
+                    match = self._ebridge_window(title_query, wins)
+                    if match is None:
+                        return {"ok": False, "error": f"Nessuna finestra '{title_query}' aperta."}
+                    if int(match.get("hwnd") or 0) != int(self._get_foreground_info().get("hwnd") or 0):
+                        return {"ok": False, "notForeground": True, "error": f"'{title_query}' non e' in primo piano."}
+                    rect = self._hwnd_rect_norm(int(match.get("hwnd") or 0))
+                img = self._grab_primary()
+                sw, sh = img.size
+                left, top, right, bottom = 0, 0, sw, sh
+                if rect:
+                    left, top = int(rect["left"] * sw / 1000), int(rect["top"] * sh / 1000)
+                    right = min(sw, int((rect["left"] + rect["width"]) * sw / 1000))
+                    bottom = min(sh, int((rect["top"] + rect["height"]) * sh / 1000))
+                # Caratteri piccoli: ingrandimento 2x, a fette verticali sovrapposte (il lettore ha un lato massimo).
+                words = []
+                step, overlap = 1050, 220
+                x0 = left
+                while True:
+                    x1 = min(right, x0 + step + overlap)
+                    tile = img.crop((x0, top, x1, bottom))
+                    # 2560: alcuni Windows rifiutano immagini oltre 2600 pixel di lato.
+                    k = min(2.0, 2560.0 / max(tile.size))
+                    tile = tile.resize((int(tile.size[0] * k), int(tile.size[1] * k)), Image.Resampling.LANCZOS)
+                    lo = x0 + (overlap / 2 if x0 > left else -1)
+                    hi = x1 - overlap / 2 if x1 < right else right + 1
+                    for text, x, y, w, h in self._ocr_image(tile):
+                        wx, wy, ww, wh = x0 + x / k, top + y / k, w / k, h / k
+                        if lo <= wx + ww / 2 < hi:
+                            words.append({"t": text, "x": round(wx), "y": round(wy), "w": round(ww), "h": round(wh)})
+                    if x1 >= right:
+                        break
+                    x0 += step
+                for wd in words:
+                    wd["c"] = self._main_color(img, wd["x"] - 2, wd["y"] - 2, wd["x"] + wd["w"] + 2, wd["y"] + wd["h"] + 2)
+                return {"ok": True, "words": words, "width": sw, "height": sh}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+    def _grab_primary(self):
+        with mss.mss() as sct:
+            shot = sct.grab(sct.monitors[1])
+            return Image.frombytes("RGB", shot.size, shot.rgb)
+
+    @staticmethod
+    def _main_color(img, x0, y0, x1, y1) -> list:
+        """Colore piu' frequente di un rettangolo = lo sfondo dietro al testo."""
+        w, h = img.size
+        box = (max(0, int(x0)), max(0, int(y0)), min(w, int(x1)), min(h, int(y1)))
+        if box[2] <= box[0] or box[3] <= box[1]:
+            return [255, 255, 255]
+        crop = img.crop(box)
+        return list(max(crop.getcolors(crop.size[0] * crop.size[1]))[1])
+
+    @staticmethod
+    def _find_boxes(img, x0, y0, x1, y1) -> list:
+        """Caselle di spunta (quadratini scuri) in un rettangolo di pixel: centro e se sono spuntate."""
+        w, h = img.size
+        x0, y0, x1, y1 = max(0, int(x0)), max(0, int(y0)), min(w, int(x1)), min(h, int(y1))
+        if x1 - x0 < 9 or y1 - y0 < 9:
+            return []
+        gray = img.crop((x0, y0, x1, y1)).convert("L")
+        gw, gh = gray.size
+        raw = gray.tobytes()
+        dark = [[v < 120 for v in raw[r * gw:(r + 1) * gw]] for r in range(gh)]
+        found = []
+        for y in range(gh - 8):
+            x = 0
+            while x < gw:
+                if not dark[y][x]:
+                    x += 1
+                    continue
+                end = x
+                while end < gw and dark[y][end]:
+                    end += 1
+                size = end - x
+                if 9 <= size <= 22 and not any(abs(b[0] - x) < size and abs(b[1] - y) < size for b in found):
+                    for low in range(min(gh - 1, y + size + 1), y + size - 4, -1):
+                        sides = [dark[r][x] or dark[r][min(gw - 1, x + 1)] for r in range(y, low + 1)]
+                        sides2 = [dark[r][end - 1] or dark[r][end - 2] for r in range(y, low + 1)]
+                        if sum(dark[low][x:end]) >= size * 0.85 and sum(sides) >= len(sides) * 0.85 and sum(sides2) >= len(sides2) * 0.85:
+                            inner = [dark[r][c] for r in range(y + 3, low - 2) for c in range(x + 3, end - 3)]
+                            found.append((x, y, size, bool(inner) and sum(inner) >= len(inner) * 0.12))
+                            break
+                x = end
+        return [{"x": x0 + bx + s // 2, "y": y0 + by + s // 2, "on": on} for bx, by, s, on in found]
+
+    def read_check_boxes(self, x: int, y: int, w: int, h: int, color_x: int = 0) -> dict:
+        """Caselle di un elenco, subito (niente lettura del testo). color_x = colonna dove leggere il colore della riga."""
+        try:
+            img = self._grab_primary()
+            boxes = self._find_boxes(img, x, y, x + w, y + h)
+            for b in boxes:
+                b["c"] = self._main_color(img, color_x - 6, b["y"] - 6, color_x + 6, b["y"] + 6)
+            return {"ok": True, "boxes": boxes}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -2305,8 +2592,9 @@ class DesktopBridgeApi:
                 return True
             if self.main_hwnd and int(hwnd) == int(self.main_hwnd):
                 return True
-            t_low = (title or "").lower()
-            if "ponte e-bridge" in t_low or "ponte fatturapa" in t_low:
+            # Il titolo deve essere ESATTO: una scheda "Ponte FatturaPA - Google Chrome" non e' l'app. Scambiarla
+            # per l'app mandava Chrome dietro a tutto, e il click finiva sulla finestra sotto.
+            if (title or "").strip().lower() == "ponte e-bridge":
                 return True
             if (proc_name or "").lower() in ("ponte_ebridge.exe", "ponte_ebridge_ai.exe"):
                 return True
@@ -2469,6 +2757,36 @@ class DesktopBridgeApi:
         haystack = f"{title} {proc} {cls.lower()}"
         return all(tok in haystack for tok in tokens)
 
+    def _force_foreground_window(self, hwnd: int) -> bool:
+        """Porta una finestra davanti e CONTROLLA che ci sia. Windows puo' rifiutare SetForegroundWindow in
+        silenzio (foreground lock): allora ci si aggancia al thread della finestra attiva e si riprova."""
+        user32 = ctypes.windll.user32
+        attached = None
+        try:
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)
+            if int(user32.GetForegroundWindow() or 0) == hwnd:
+                return True
+            user32.SetForegroundWindow(hwnd)
+            for _ in range(4):
+                if int(user32.GetForegroundWindow() or 0) == hwnd:
+                    return True
+                time.sleep(0.03)
+            me = int(ctypes.windll.kernel32.GetCurrentThreadId())
+            other = int(user32.GetWindowThreadProcessId(int(user32.GetForegroundWindow() or 0), None) or 0)
+            if other and other != me and user32.AttachThreadInput(me, other, True):
+                attached = (me, other)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            time.sleep(0.06)
+            return int(user32.GetForegroundWindow() or 0) == hwnd
+        except Exception as exc:
+            log_diag(f"_force_foreground_window: {exc}")
+            return False
+        finally:
+            if attached:
+                user32.AttachThreadInput(attached[0], attached[1], False)
+
     def manage_windows(
         self,
         action: str = "close",
@@ -2527,8 +2845,10 @@ class DesktopBridgeApi:
             else:
                 matched = []
         else:
+            # "e-Bridge" dentro Remote Desktop: la finestra giusta e' mstsc. Mai per "close": chiuderebbe la sessione.
+            ebridge = self._ebridge_window(tgt, other_wins) if act != "close" else None
             exact = [w for w in other_wins if str(w.get("title") or "").lower() == t_low]
-            matched = exact or [w for w in other_wins if self._matches_window_target(w, tgt)]
+            matched = [ebridge] if ebridge else exact or [w for w in other_wins if self._matches_window_target(w, tgt)]
 
         if not include_minimized:
             matched = [w for w in matched if not w.get("minimized")]
@@ -2604,32 +2924,12 @@ class DesktopBridgeApi:
                 "titles": titles_acted[:10],
             }
 
-        def _force_foreground_window(target_hwnd: int) -> bool:
-            try:
-                if user32.IsIconic(target_hwnd):
-                    user32.ShowWindow(target_hwnd, SW_RESTORE)
-                cur_fg = user32.GetForegroundWindow()
-                cur_tid = user32.GetWindowThreadProcessId(cur_fg, None) if cur_fg else 0
-                tgt_tid = user32.GetWindowThreadProcessId(target_hwnd, None)
-                attached = False
-                if cur_tid and tgt_tid and cur_tid != tgt_tid:
-                    attached = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
-                try:
-                    user32.BringWindowToTop(target_hwnd)
-                    user32.SetForegroundWindow(target_hwnd)
-                finally:
-                    if attached:
-                        user32.AttachThreadInput(cur_tid, tgt_tid, False)
-                return bool(user32.GetForegroundWindow() == target_hwnd)
-            except Exception:
-                return False
-
         if act == "maximize":
             for w in selected:
                 try:
                     hwnd = int(w["hwnd"])
                     user32.ShowWindow(hwnd, SW_MAXIMIZE)
-                    _force_foreground_window(hwnd)
+                    self._force_foreground_window(hwnd)
                 except Exception:
                     pass
             return {
@@ -2641,13 +2941,12 @@ class DesktopBridgeApi:
 
         if act in ("focus", "restore"):
             hwnd = int(selected[0]["hwnd"])
-            verified_fg = _force_foreground_window(hwnd)
             return {
                 "ok": True,
                 "action": "focus",
                 "actedCount": 1,
-                "verifiedForeground": verified_fg,
                 "titles": [selected[0]["title"]],
+                "verifiedForeground": self._force_foreground_window(hwnd),
             }
 
         if act in ("snap_left", "snap_right"):
@@ -2655,7 +2954,7 @@ class DesktopBridgeApi:
 
             hwnd = int(selected[0]["hwnd"])
             try:
-                _force_foreground_window(hwnd)
+                self._force_foreground_window(hwnd)
 
                 class _MonitorInfo(ctypes.Structure):
                     _fields_ = [
@@ -2902,6 +3201,9 @@ class DesktopBridgeApi:
                         "error": "Bloccato Win+L per evitare di bloccare la sessione Windows.",
                     }
 
+                if self._blocks_select_all(normalized):
+                    return {"ok": False, "focusMissed": True, "error": "Bloccato Ctrl+A: nessun campo attivo, selezionerebbe tutta la pagina. Prima clicca nel campo."}
+
                 # PROTEZIONE ASSOLUTA ANTI-AUTOCHIUSURA: blocca Alt+F4 se in primo piano c'e Ponte e-Bridge!
                 if set(normalized) == {"alt", "f4"}:
                     fg_info = self._get_foreground_info()
@@ -2961,6 +3263,8 @@ class DesktopBridgeApi:
                             continue
                         if set(normalized) == {"win", "l"}:
                             return {"ok": False, "error": "Bloccato Win+L nella sequenza tasti."}
+                        if self._blocks_select_all(normalized):
+                            return {"ok": False, "focusMissed": True, "executed": executed, "error": "Bloccato Ctrl+A: nessun campo attivo, selezionerebbe tutta la pagina."}
                         if set(normalized) == {"alt", "f4"} and self._get_foreground_info().get("isSelf"):
                             return {"ok": False, "blockedSelfClose": True, "error": "Bloccato Alt+F4 su Ponte e-Bridge."}
                         reps = max(1, min(10, int(raw_step.get("repeat") or 1)))
@@ -3061,6 +3365,7 @@ class DesktopBridgeApi:
         speed: str = "",
         use_unicode: bool = False,
         excel_safe: bool = True,
+        force_paste: bool = False,
     ) -> dict:
         with self.action_lock:
             try:
@@ -3109,31 +3414,24 @@ class DesktopBridgeApi:
                 # SICUREZZA GENERALE: se il click precedente ha mancato il campo (bersaglio piccolo) il
                 # focus resta sulla pagina/finestra: verifica con UIA che il focus sia davvero un campo
                 # di testo prima di selezionare tutto, altrimenti rischi di selezionare l'intera pagina.
-                focus_type = self._focused_control_type_id()
-                focus_is_safe = focus_type == 0 or focus_type in self._UIA_TEXT_INPUT_TYPE_IDS
-                if replace_existing and fg_proc == "mstsc.exe":
-                    # Dentro Remote Desktop UIA locale vede solo il contenitore mstsc, quindi la guardia
-                    # sopra bloccava SEMPRE Ctrl+A e il testo nuovo veniva ACCODATO al vecchio valore.
-                    # Fine riga + Shift+Home seleziona solo il contenuto del campo remoto, mai la pagina.
-                    pyautogui.press("end")
-                    time.sleep(prof["key_gap"])
-                    pyautogui.hotkey("shift", "home")
-                    time.sleep(prof["key_gap"])
+                field_selected = bool(replace_existing and self._select_field_text(fg, prof["key_gap"]))
+                if field_selected:
                     pyautogui.press("backspace")
                     time.sleep(max(0.018, prof["key_gap"] * 0.55))
-                elif replace_existing and not is_list_heavy_app and focus_is_safe:
-                    pyautogui.hotkey("ctrl", "a")
-                    time.sleep(prof["key_gap"])
-                    pyautogui.press("backspace")
-                    time.sleep(max(0.018, prof["key_gap"] * 0.55))
+                elif replace_existing and is_browser:
+                    # Fuori da un campo ogni lettera e' una scorciatoia della pagina: meglio fermarsi e dirlo.
+                    return {"ok": False, "focusMissed": True, "error": "Il click non e' finito in un campo di testo: niente scritto."}
 
                 has_non_ascii = any(ord(ch) > 127 for ch in val)
-                should_unicode = bool(use_unicode or is_browser or is_list_heavy_app or has_non_ascii)
+                # In Remote Desktop gli appunti arrivano al server in ritardo: Ctrl+V subito dopo la copia puo'
+                # incollare il valore PRECEDENTE. Quindi tasti Unicode; appunti (con attesa) solo come secondo tentativo.
+                is_rdp = fg_proc == "mstsc.exe"
+                should_unicode = bool(not force_paste and (use_unicode or is_browser or is_list_heavy_app or has_non_ascii or is_rdp))
                 if should_unicode:
                     self._send_unicode_text(val, char_delay=char_delay)
-                else:
+                elif val != "":
                     pyperclip.copy(val)
-                    time.sleep(0.018)
+                    time.sleep(0.35 if is_rdp else 0.018)
                     pyautogui.hotkey("ctrl", "v")
                 time.sleep(prof["paste_gap"])
 
@@ -3145,7 +3443,7 @@ class DesktopBridgeApi:
                     "ok": True,
                     "excelSafe": False,
                     "usedUnicode": should_unicode,
-                    "focusLikelyMissed": bool(replace_existing and not is_list_heavy_app and not focus_is_safe),
+                    "focusLikelyMissed": bool(replace_existing and not is_list_heavy_app and not field_selected),
                 }
             except pyautogui.FailSafeException:
                 self.stop_blue_border()
@@ -3318,7 +3616,9 @@ class DesktopBridgeApi:
 
                 fg = self._get_foreground_info()
                 is_excel = bool(fg.get("isExcel"))
-                fg_proc = str(fg.get("processName") or "").lower()
+                field_selected = bool(
+                    not is_excel and not double_click and self._select_field_text(fg, max(0.04, prof["key_gap"]))
+                )
 
                 marker = f"__PONTE_RB_{secrets.token_hex(4)}__"
                 try:
@@ -3326,10 +3626,6 @@ class DesktopBridgeApi:
                 except Exception:
                     pass
                 time.sleep(0.03)
-
-                if not is_excel and not double_click and fg_proc not in ("taskmgr.exe", "explorer.exe"):
-                    pyautogui.hotkey("ctrl", "a")
-                    time.sleep(max(0.04, prof["key_gap"]))
 
                 pyautogui.hotkey("ctrl", "c")
                 time.sleep(max(0.11, prof["paste_gap"] * 1.4))
@@ -3341,6 +3637,8 @@ class DesktopBridgeApi:
                         copied = str(raw_clip or "").strip()
                 except Exception:
                     copied = ""
+                if field_selected:
+                    pyautogui.press("end")  # non lasciare il campo selezionato
 
                 return {
                     "ok": True,
@@ -3444,6 +3742,7 @@ class DesktopBridgeApi:
                     "isDir": e["isDir"],
                     "ext": e["ext"],
                     "size": e["size"],
+                    "ageSeconds": int(max(0, time.time() - e["mtime"])),
                 }
                 for e in entries[:limit]
             ]
@@ -3603,55 +3902,76 @@ class DesktopBridgeApi:
 
         cedente = next((el for el in root.iter() if _local(el.tag) == "CedentePrestatore"), None)
         cessionario = next((el for el in root.iter() if _local(el.tag) == "CessionarioCommittente"), None)
-        bodies = [el for el in root if _local(el.tag) == "FatturaElettronicaBody"]
-        if len(bodies) > 1 and not body_number:
-            return {"ok": False, "error": f"File con {len(bodies)} documenti. Leggi ogni corpo con bodyNumber da 1 a {len(bodies)}."}
-        if body_number and not 1 <= body_number <= len(bodies):
-            return {"ok": False, "error": "Numero corpo FatturaPA fuori intervallo."}
-        document = bodies[(body_number or 1) - 1] if bodies else root
-        dati_gen = next((el for el in document.iter() if _local(el.tag) == "DatiGeneraliDocumento"), None)
-        riepiloghi = [el for el in document.iter() if _local(el.tag) == "DatiRiepilogo"]
 
-        if dati_gen is not None or cedente is not None:
-            supplier_name = _first_text(cedente, ("Denominazione",))
-            if not supplier_name:
-                fn = _first_text(cedente, ("Nome",))
-                ln = _first_text(cedente, ("Cognome",))
-                supplier_name = f"{fn} {ln}".strip()
+        # Un file puo' contenere piu' fatture (un Body ciascuna): i riepiloghi IVA vanno letti per Body,
+        # altrimenti gli importi di fatture diverse si sommano tra loro.
+        bodies = [el for el in root.iter() if _local(el.tag) == "FatturaElettronicaBody"] or [root]
+
+        def _party_name(party) -> str:
+            name = _first_text(party, ("Denominazione",))
+            if name:
+                return name
+            return f"{_first_text(party, ('Nome',))} {_first_text(party, ('Cognome',))}".strip()
+
+        fatture = []
+        for body_el in bodies:
+            dati_gen = next((el for el in body_el.iter() if _local(el.tag) == "DatiGeneraliDocumento"), None)
+            if dati_gen is None and cedente is None:
+                continue
             raw_date = _first_text(dati_gen, ("Data",))
             it_date = raw_date
-            if len(raw_date) == 10 and raw_date[4] == "-" and raw_date[7] == "-":
+            if len(raw_date) >= 10 and raw_date[4] == "-" and raw_date[7] == "-":
                 it_date = f"{raw_date[8:10]}/{raw_date[5:7]}/{raw_date[0:4]}"
-            vat_rows = []
-            for r in riepiloghi:
-                vat_rows.append(
-                    {
-                        "aliquotaIVA": _first_text(r, ("AliquotaIVA",)),
-                        "natura": _first_text(r, ("Natura",)),
-                        "imponibile": _first_text(r, ("ImponibileImporto",)),
-                        "imposta": _first_text(r, ("Imposta",)),
-                    }
-                )
-            extracted = {
-                "tipoDocumento": _first_text(dati_gen, ("TipoDocumento",)),
-                "numero": _first_text(dati_gen, ("Numero",)),
-                "data": it_date,
-                "dataISO": raw_date,
-                "importoTotaleDocumento": _first_text(dati_gen, ("ImportoTotaleDocumento",)),
-                "cedenteDenominazione": supplier_name,
-                "cedentePartitaIVA": _first_text(cedente, ("IdCodice",)),
-                "cedenteCodiceFiscale": _first_text(cedente, ("CodiceFiscale",)),
-                "cessionarioDenominazione": _first_text(cessionario, ("Denominazione",)),
-                "cessionarioPartitaIVA": _first_text(cessionario, ("IdCodice",)),
-                "riepiloghiIVA": vat_rows,
+            vat_rows = [
+                {
+                    "aliquotaIVA": _first_text(r, ("AliquotaIVA",)),
+                    "natura": _first_text(r, ("Natura",)),
+                    "imponibile": _first_text(r, ("ImponibileImporto",)),
+                    "imposta": _first_text(r, ("Imposta",)),
+                }
+                for r in body_el.iter()
+                if _local(r.tag) == "DatiRiepilogo"
+            ]
+            fatture.append(
+                {
+                    "tipoDocumento": _first_text(dati_gen, ("TipoDocumento",)),
+                    "numero": _first_text(dati_gen, ("Numero",)),
+                    "data": it_date,
+                    "dataISO": raw_date,
+                    "importoTotaleDocumento": _first_text(dati_gen, ("ImportoTotaleDocumento",)),
+                    "cedenteDenominazione": _party_name(cedente),
+                    "cedentePartitaIVA": _first_text(cedente, ("IdCodice",)),
+                    "cedenteCodiceFiscale": _first_text(cedente, ("CodiceFiscale",)),
+                    "cessionarioDenominazione": _party_name(cessionario),
+                    "cessionarioPartitaIVA": _first_text(cessionario, ("IdCodice",)),
+                    "cessionarioCodiceFiscale": _first_text(cessionario, ("CodiceFiscale",)),
+                    "riepiloghiIVA": vat_rows,
+                }
+            )
+
+        if body_number and not 1 <= body_number <= len(fatture):
+            return {"ok": False, "error": "Numero corpo FatturaPA fuori intervallo."}
+        if body_number:
+            fatture = [fatture[body_number - 1]]
+        if len(fatture) > 1:
+            # L'elenco completo serve a compare_invoice, che sceglie la fattura dal numero.
+            return {
+                "ok": False,
+                "error": f"File con {len(fatture)} documenti. Leggi ogni corpo con bodyNumber da 1 a {len(fatture)}.",
+                "file": os.path.basename(path),
+                "path": path,
+                "fatture": fatture,
             }
+        if fatture:
+            shown = fatture[0]
             return {
                 "ok": True,
                 "format": "fatturapa_xml",
                 "file": os.path.basename(path),
                 "path": path,
-                "fattura": extracted,
-                "preview": json.dumps(extracted, ensure_ascii=False)[:6000],
+                "fattura": fatture[0],
+                "fatture": fatture,
+                "preview": json.dumps(shown, ensure_ascii=False)[:6000],
             }
 
         flat = []
@@ -4223,6 +4543,7 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     str(body.get("speed") or ""),
                     bool(body.get("useUnicode", False)),
                     bool(body.get("excelSafe", True)),
+                    bool(body.get("forcePaste", False)),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/action/excel-cell":
@@ -4249,6 +4570,13 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     body.get("left", 0), body.get("top", 0), body.get("width", 1000), body.get("height", 1000)
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/screen/text":
+                self._send_json(200, api.read_screen_text(str(body.get("title") or "")))
+            elif route == "/screen/boxes":
+                res = api.read_check_boxes(
+                    int(body.get("x", 0)), int(body.get("y", 0)), int(body.get("w", 0)), int(body.get("h", 0)), int(body.get("colorX", 0))
+                )
+                self._send_json(200, res)
             elif route == "/screen/crop":
                 res = api.capture_screen_crop(
                     body.get("x", 500),

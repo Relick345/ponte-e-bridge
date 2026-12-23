@@ -1,12 +1,15 @@
 import { recoverRdpSession } from './rdpRecovery';
 import { openDesktopApps, parseAppOrder } from './desktopAppSequence';
+import { parseEbridgeOrder } from '../utils/ebridgeMap';
+import { readCompanies, runEbridgeOrder } from './ebridgeRunner';
 import { browserRecipe } from '../utils/browserRecipes';
 import { compareXmlInvoice, invoiceQueuePage, mergeInvoiceQueue, type XmlInvoiceHeader } from '../utils/invoiceWorkflow';
 import { ControlMode, RdpSpeed } from '../types/invoice';
 import { AgentQueueItem, AgentTaskStep, ForegroundControlBox, ForegroundWindowRect } from '../utils/agentSkills';
-import { formatFieldMapForModel, valuesMatch, type WindowFieldMap } from '../utils/fieldMap';
+import { formatFieldMapForModel, normalizeLabel, valuesMatch, type WindowFieldMap } from '../utils/fieldMap';
 import { CropBoundsNorm, mapCropLocalToGlobal } from '../utils/microZoomMath';
 import { resolveApiUrl } from './apiConfig';
+import { compareInvoice, fillFields, readFormInFront, type FormIo } from './formRunner';
 import { AiLearnedInsightInput, LearnedPromptHint, uiLearningMemory } from './uiLearningMemory';
 import {
   computeScreenDiffPercent,
@@ -53,7 +56,7 @@ export function resolveControlTarget(
   act: AgentActionItem,
   controls: ForegroundControlBox[]
 ): { action: AgentActionItem; error?: string } {
-  if (!act.targetId) return { action: act };
+  if (!act.targetId) return { action: snapToControl(act, controls) };
   const wanted = String(act.targetId).trim().toLowerCase();
   const ctrl = controls.find((c) => String(c.id).toLowerCase() === wanted);
   if (!ctrl) {
@@ -72,6 +75,41 @@ export function resolveControlTarget(
       label: isIrreversibleLabel(ctrl.text) ? ctrl.text : act.label || ctrl.text || ctrl.className,
     },
   };
+}
+
+const CLICKABLE = /button|edit|combo|check|radio|link|menuitem|tabitem|listitem|treeitem/i;
+const SNAP_ACTIONS = new Set(['click', 'zoom_click', 'click_and_type', 'hover']);
+const words = (s: string) => normalizeLabel(s).split(' ').filter((w) => w.length > 1);
+
+/**
+ * The model's x,y come from looking at a picture; Windows knows the real boxes. When the point clearly means
+ * one of them, use that box. Otherwise the action is returned as is (and gets a micro-zoom check later).
+ */
+export function snapToControl(act: AgentActionItem, controls: ForegroundControlBox[]): AgentActionItem {
+  if (!SNAP_ACTIONS.has(act.type) || typeof act.x !== 'number' || typeof act.y !== 'number') return act;
+  const { x, y } = act;
+  const typing = act.type === 'click_and_type';
+  // Distance from the point to the edge of the box: 0 = inside.
+  const gap = (c: ForegroundControlBox) => Math.hypot(Math.max(0, Math.abs(x - c.x) - c.w / 2), Math.max(0, Math.abs(y - c.y) - c.h / 2));
+  const boxes = controls.filter(
+    (c) =>
+      c.enabled !== false && c.h <= 80 && c.w <= 500 &&
+      (typing ? /edit|combo/i : CLICKABLE).test(c.className) &&
+      // Never turn a harmless click into a Save or a Delete.
+      (!isIrreversibleLabel(c.text) || isIrreversibleLabel(act.label))
+  );
+  const wanted = new Set(words(act.label));
+  // The text of a classic Win32 box ("c12") is its value, not its name.
+  const score = (c: ForegroundControlBox) => {
+    const own = typing && !/^u/i.test(c.id) ? [] : words(c.text);
+    return own.length && own.every((w) => wanted.has(w)) ? own.length : 0;
+  };
+  const near = boxes.filter((c) => gap(c) <= 60 && score(c) > 0).sort((a, b) => score(b) - score(a) || gap(a) - gap(b));
+  const inside = boxes.filter((c) => gap(c) === 0).sort((a, b) => a.w * a.h - b.w * b.h);
+  const edge = boxes.filter((c) => gap(c) <= 14).sort((a, b) => gap(a) - gap(b));
+  const hit = near[0] || inside[0] || (typing ? edge[0] : undefined);
+  if (!hit) return act;
+  return { ...act, targetId: hit.id, x: hit.x, y: hit.y, type: act.type === 'zoom_click' ? 'click' : act.type };
 }
 
 type WindowSnapshot = { hwnd?: number; title?: string; processName?: string; rect?: ForegroundWindowRect };
@@ -148,6 +186,8 @@ export interface AgentActionItem {
     | 'list_local_files'
     | 'read_local_file'
     | 'read_window_fields'
+    | 'compare_invoice'
+    | 'fill_fields'
     | 'compare_invoice_xml'
     | 'browser_search'
     | 'youtube_fullscreen'
@@ -220,8 +260,18 @@ export interface AgentActionItem {
   sheetName?: string;
   updates?: Array<{ cell: string; value: string }>;
   save?: boolean;
+  /** compare_invoice: AdE values read from the page (same keys as the XML), when there is no file. */
+  expected?: Record<string, unknown>;
+  numero?: string;
+  /** compare_invoice on: purchase ("passiva") or sale ("attiva"). */
+  invoiceDirection?: 'passiva' | 'attiva';
+  /** compare_invoice: false = report only, type nothing. */
+  fix?: boolean;
   fields?: Array<{
     text: string;
+    /** fill_fields: which box, by id from the last read or by its label. */
+    fieldId?: string;
+    label?: string;
     tabsBefore?: number;
     confirmKey?: 'tab' | 'enter' | 'down' | 'none';
     replaceExisting?: boolean;
@@ -309,6 +359,8 @@ export interface AutonomousEngineDeps {
     bounds: CropBoundsNorm;
   }) => Promise<{ found: boolean; x: number; y: number; confidence: number; matchedLabel?: string } | null>;
   saveCheckpoint: (cp: AutonomousTaskCheckpoint | null) => void;
+  /** One vision call that reads the fields of a Remote Desktop window. */
+  readVision: FormIo['readVision'];
   pollIntervalMs: number;
 }
 
@@ -495,6 +547,7 @@ function createDefaultDeps(): AutonomousEngineDeps {
     requestAgentStep: defaultRequestAgentStep,
     requestMicroZoomLocate: defaultRequestMicroZoomLocate,
     saveCheckpoint: saveAutonomousCheckpoint,
+    readVision: readRemoteWindowFieldsByVision,
     pollIntervalMs: 220,
   };
 }
@@ -605,7 +658,7 @@ async function resolveMicroZoomCoords(
   coarseY: number,
   targetDescription: string,
   deps: AutonomousEngineDeps
-): Promise<{ x: number; y: number; zoomed: boolean; confidence: number }> {
+): Promise<{ x: number; y: number; zoomed: boolean; confidence: number; absent?: boolean }> {
   const cropRes = await deps.postBridgeAction(
     '/screen/crop',
     { x: coarseX, y: coarseY, radius: 120 },
@@ -635,6 +688,8 @@ async function resolveMicroZoomCoords(
     y: Number.isFinite(coarseY) ? coarseY : fallback.y,
     zoomed: false,
     confidence: located?.confidence || 0.4,
+    // The zoomed picture was read and the target is not there (as opposed to: the check was not available).
+    absent: Boolean(located && !located.found),
   };
 }
 
@@ -679,7 +734,14 @@ interface ActionExecutionResult {
   fileContentText?: string;
   hoveredTarget?: { x: number; y: number; label: string };
   resolvedCoords?: { x: number; y: number };
+  /** Form map read by this action: the ids the model will use next. */
+  formMap?: WindowFieldMap;
   settledInfo?: { settled: boolean; sawChange: boolean; waitedMs: number; interrupted: boolean };
+}
+
+/** A point given by Windows, or read from the form itself, needs no second look. */
+function isExactPoint(action: AgentActionItem, form?: WindowFieldMap): boolean {
+  return Boolean(action.targetId) || Boolean(form?.fields.some((f) => Math.abs(f.x - action.x!) <= 4 && Math.abs(f.y - action.y!) <= 4));
 }
 
 async function executeSingleAgentAction(
@@ -689,6 +751,7 @@ async function executeSingleAgentAction(
   callbacks: AutonomousRunCallbacks,
   deps: AutonomousEngineDeps,
   trustedHints: LearnedPromptHint[] = [],
+  lastFormMap?: WindowFieldMap,
   invoiceCompanyVat?: string
 ): Promise<ActionExecutionResult> {
   const timings = getSpeedTimings(speedMode);
@@ -761,30 +824,66 @@ async function executeSingleAgentAction(
       return {
         ok: true,
         detail: `${header} (${preview.length} char)`,
-        fileContentText: `${header}\n${preview.slice(0, 3800)}`,
+        fileContentText: `${header}\n${preview.slice(0, 3900)}`,
       };
     }
     return { ok: false, detail: `Impossibile leggere "${filePath}": ${res.error || ''}` };
   }
 
+  const formIo: FormIo = {
+    getBridgeJson: deps.getBridgeJson,
+    postBridgeAction: deps.postBridgeAction,
+    readVision: deps.readVision,
+    sleep: deps.sleep,
+    shouldStop: () => callbacks.shouldStopOrPause() !== 'none',
+  };
+
   if (action.type === 'read_window_fields') {
     const title = String(action.target || '').trim();
-    const res = await deps.getBridgeJson(`/windows/fields${title ? `?title=${encodeURIComponent(title)}` : ''}`, 4000);
-    if (!res.ok || !Array.isArray(res.fields)) {
+    let map: WindowFieldMap;
+    const res = await deps.getBridgeJson(`/windows/fields${title ? `?title=${encodeURIComponent(title)}` : ''}`, 5000);
+    if (!Array.isArray(res.fields)) {
       return { ok: false, detail: `Campi non leggibili: ${res.error || 'aggiorna App Windows'}` };
     }
-    let map = res as unknown as WindowFieldMap;
-    if (map.remote) {
-      // Remote Desktop: one high-res vision read of the window crop, then the planner types from it.
-      map = await readRemoteWindowFieldsByVision(map, String(action.note || ''));
-      if (!map.ok) return { ok: false, detail: `Lettura Remote Desktop fallita: ${map.error || ''}` };
-    }
+    map = res as unknown as WindowFieldMap;
+    // Remote Desktop is read from pixels: it must really be in front, or we would read what covers it.
+    if (map.remote) map = await readFormInFront(formIo, title || 'remote desktop', String(action.note || ''));
+    if (!map.ok) return { ok: false, detail: `Lettura campi fallita: ${map.error || ''}` };
     const header = map.source === 'vision' ? 'CAMPI LETTI DALLA FINESTRA REMOTE DESKTOP (alta risoluzione, x,y già sullo schermo)' : 'CAMPI ESATTI DA WINDOWS (non OCR)';
     return {
       ok: true,
       detail: `Letti ${map.fields.length} campi da "${String(map.title || '').slice(0, 40)}"${map.source === 'vision' ? ' [RDP]' : ''}`,
-      fileContentText: `${header}:\n${formatFieldMapForModel(map).slice(0, 3800)}`,
+      fileContentText: `${header}:\n${formatFieldMapForModel(map)}`,
+      formMap: map,
     };
+  }
+
+  if (action.type === 'compare_invoice') {
+    const res = await compareInvoice(formIo, {
+      target: String(action.target || 'e-Bridge').trim(),
+      filePath: action.filePath,
+      expected: action.expected && typeof action.expected === 'object' ? action.expected : undefined,
+      numero: action.numero ? String(action.numero) : undefined,
+      direction: action.invoiceDirection === 'passiva' || action.invoiceDirection === 'attiva' ? action.invoiceDirection : undefined,
+      fix: action.fix !== false,
+      companyVat: invoiceCompanyVat,
+      speed: speedMode,
+    });
+    return { ok: res.ok, detail: res.detail, fileContentText: res.text, formMap: res.map };
+  }
+
+  if (action.type === 'fill_fields') {
+    const res = await fillFields(formIo, {
+      target: String(action.target || '').trim(),
+      items: (Array.isArray(action.fields) ? action.fields : []).map((f) => ({
+        fieldId: f.fieldId ? String(f.fieldId) : undefined,
+        label: f.label ? String(f.label) : undefined,
+        value: String(f.text ?? ''),
+      })),
+      known: lastFormMap,
+      speed: speedMode,
+    });
+    return { ok: res.ok, detail: res.detail, fileContentText: res.text, formMap: res.map };
   }
 
   if (action.type === 'excel_com_read') {
@@ -1108,30 +1207,38 @@ async function executeSingleAgentAction(
   }
 
   if (action.type === 'click_and_type') {
-    const x = Number(action.x ?? 0);
-    const y = Number(action.y ?? 0);
-    const useTriple = Boolean(action.tripleClick);
-    callbacks.onTargetLocated?.({ x, y, label, ok: true });
-    const cRes = await deps.postBridgeAction('/action/click', {
-      x,
-      y,
-      tripleClick: useTriple,
-      speed: speedMode,
-    });
-    if (!cRes.ok) {
-      return { ok: false, detail: `Errore click (${x},${y}): ${cRes.error || ''}` };
+    let x = Number(action.x ?? 0);
+    let y = Number(action.y ?? 0);
+    let zoomed = isExactPoint(action, lastFormMap);
+    let tRes: Awaited<ReturnType<typeof deps.postBridgeAction>> = { ok: false };
+    // Second round only when Windows says the first click missed the field.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!zoomed) {
+        const refined = await resolveMicroZoomCoords(x, y, `casella di testo: ${label}`, deps);
+        if (refined.absent) return { ok: false, detail: `Campo "${label}" non trovato vicino a (${x},${y}): niente scritto.` };
+        ({ x, y } = refined);
+        zoomed = true;
+      }
+      if (callbacks.shouldStopOrPause() !== 'none') return { ok: false, detail: 'Fermato prima di scrivere.' };
+      callbacks.onTargetLocated?.({ x, y, label, ok: true });
+      const cRes = await deps.postBridgeAction('/action/click', { x, y, speed: speedMode });
+      if (!cRes.ok) {
+        return { ok: false, detail: `Errore click (${x},${y}): ${cRes.error || ''}` };
+      }
+      await deps.sleep(timings.clickSettleMs);
+      tRes = await deps.postBridgeAction('/action/type', {
+        text: String(action.text ?? ''),
+        // The bridge empties only the focused field, so a triple click (which grabs page text on a miss) is not needed.
+        replaceExisting: action.replaceExisting !== false,
+        pressTabAfter: Boolean(action.pressTabAfter && !action.pressEnter),
+        pressEnter: Boolean(action.pressEnter),
+        speed: speedMode,
+        useUnicode: Boolean(action.useUnicode),
+        excelSafe: true,
+      });
+      if (!tRes.focusMissed) break;
+      zoomed = false;
     }
-    await deps.sleep(timings.clickSettleMs);
-    const tRes = await deps.postBridgeAction('/action/type', {
-      text: String(action.text ?? ''),
-      // When tripleClick selected the field text cleanly, avoid Ctrl+A on the whole page!
-      replaceExisting: useTriple ? false : action.replaceExisting !== false,
-      pressTabAfter: Boolean(action.pressTabAfter && !action.pressEnter),
-      pressEnter: Boolean(action.pressEnter),
-      speed: speedMode,
-      useUnicode: Boolean(action.useUnicode),
-      excelSafe: true,
-    });
     // Field hit through a Windows control id: re-read its real value, exact check with no screenshot.
     if (tRes.ok && action.targetId && !action.pressEnter) {
       await deps.sleep(60);
@@ -1148,7 +1255,7 @@ async function executeSingleAgentAction(
     return {
       ok: tRes.ok,
       detail: tRes.ok
-        ? `Scritto "${String(action.text ?? '').slice(0, 36)}" a (${x},${y})${useTriple ? ' [3x]' : ''}`
+        ? `Scritto "${String(action.text ?? '').slice(0, 36)}" a (${x},${y})`
         : `Errore scrittura: ${tRes.error || ''}`,
       usedUnicode: Boolean(tRes.usedUnicode),
       resolvedCoords: { x, y },
@@ -1186,8 +1293,14 @@ async function executeSingleAgentAction(
   }
 
   if (action.type === 'click') {
-    const x = Number(action.x ?? 0);
-    const y = Number(action.y ?? 0);
+    let x = Number(action.x ?? 0);
+    let y = Number(action.y ?? 0);
+    if (!isExactPoint(action, lastFormMap)) {
+      const refined = await resolveMicroZoomCoords(x, y, label, deps);
+      if (refined.absent) return { ok: false, detail: `"${label}" non è vicino a (${x},${y}): nessun click. Riguarda lo screenshot.` };
+      if (callbacks.shouldStopOrPause() !== 'none') return { ok: false, detail: 'Fermato prima del click.' };
+      ({ x, y } = refined);
+    }
     callbacks.onTargetLocated?.({ x, y, label, ok: true });
     const cRes = await deps.postBridgeAction('/action/click', {
       x,
@@ -1342,6 +1455,10 @@ export async function runAutonomousDesktopLoop(
   let pendingSaveTargetStep = cp.pendingSaveTarget ? cp.stepCount : -1;
   let consecutiveFailures = 0;
   let consecutiveNoChange = Number(cp.stuckCount || 0);
+  /** Last form read, so fill_fields can use the ids the model saw. */
+  let lastFormMap: WindowFieldMap | undefined;
+  /** True when the last executed step produced file/form text. */
+  let contentThisStep = Boolean(cp.lastFileContent);
 
   const commit = (patch?: Partial<AutonomousTaskCheckpoint>) => {
     if (patch) Object.assign(cp, patch);
@@ -1373,6 +1490,37 @@ export async function runAutonomousDesktopLoop(
     commit({ status, stepCount: cp.stepCount + opened.outcomes.length, progressSummary: opened.detail,
       pauseReason: opened.ok ? '' : opened.detail });
     return { ok: opened.ok, status, stepsExecuted: opened.outcomes.length, summary: opened.detail, userMessage: opened.detail, checkpoint: { ...cp } };
+  }
+
+  const ebridgeOrder = !cp.continuousLoop ? parseEbridgeOrder(cp.goal) : null;
+  if (ebridgeOrder) {
+    let actions = 0;
+    const io = {
+      sleep: deps.sleep,
+      shouldStop: () => callbacks.shouldStopOrPause() !== 'none',
+      postBridgeAction: (path: string, payload: Record<string, unknown>, timeoutMs?: number) => {
+        if (path.startsWith('/action/')) actions++;
+        return deps.postBridgeAction(path, payload, timeoutMs);
+      },
+    };
+    const result = await runEbridgeOrder({ ...io, readCompanies: () => readCompanies(io) }, {
+      order: ebridgeOrder,
+      speed: cp.speedMode,
+      confirm: () => callbacks.getRequireSaveConfirm?.() ?? cp.requireSaveConfirm,
+      approvedOnce: approvedSaveOnce,
+      today: new Date(),
+      queue: cp.queueState || [],
+      onQueue: (queueState) => commit({ queueState, pendingSaveTarget: null }),
+      log: (message, ok = true) => callbacks.onActionLog({ ok, toolName: 'ebridge', label: message }),
+    });
+    const ok = result.status === 'completed';
+    const asks = result.status === 'awaiting_confirm';
+    callbacks.onActionLog({ ok: ok || asks, toolName: 'ebridge', label: result.message });
+    commit({
+      status: result.status, stepCount: cp.stepCount + actions, progressSummary: result.message, pauseReason: ok ? '' : result.message,
+      pendingSaveTarget: asks && result.target ? { x: result.target.cx, y: result.target.cy, label: 'Conferma' } : null,
+    });
+    return { ok: ok || asks, status: result.status, stepsExecuted: actions, summary: result.message, userMessage: result.message, checkpoint: { ...cp } };
   }
 
   const timings = getSpeedTimings(cp.speedMode);
@@ -1580,7 +1728,8 @@ export async function runAutonomousDesktopLoop(
         stuckCount: consecutiveNoChange,
         episodicMemory: cp.episodicMemory || [],
         lastReadBack: cp.lastReadBack || '',
-        lastFileContent: cp.lastFileContent || '',
+        // Full text only on the step right after the read; later it is a reminder, and tokens cost time.
+        lastFileContent: (cp.lastFileContent || '').slice(0, contentThisStep ? 8000 : 2600),
         cursorPos,
         recentHistory: cp.recentHistory.slice(-10),
         lastStepFeedback: cp.lastStepFeedback,
@@ -1820,7 +1969,8 @@ export async function runAutonomousDesktopLoop(
     // 6. Execute planned atomic action(s) on Windows
     const planned = Array.isArray(plan.actions) ? plan.actions : [];
     // Window layouts, navigation and observations invalidate the remainder of an old plan.
-    const boundary = planned.findIndex(a => ['open_app','manage_window','browser_search','youtube_fullscreen','read_window_fields','compare_invoice_xml','read_local_file','wait_until_settled','key_sequence','scroll','zoom_click','click'].includes(a.type) || a.pressEnter || a.type === 'press_keys' && /enter|escape|f[1-9]|alt/i.test((a.keys || []).join(' ')));
+    // compare_invoice brings the form to the front and reads it fresh, so it may follow any action (e.g. the download click).
+    const boundary = planned.findIndex((a, i) => planned[i + 1]?.type !== 'compare_invoice' && (['compare_invoice','fill_fields','open_app','manage_window','browser_search','youtube_fullscreen','read_window_fields','compare_invoice_xml','read_local_file','wait_until_settled','key_sequence','scroll','zoom_click','click'].includes(a.type) || a.pressEnter || a.type === 'press_keys' && /enter|escape|f[1-9]|alt/i.test((a.keys || []).join(' '))));
     const actions = boundary < 0 ? planned : planned.slice(0, boundary + 1);
     if (actions.length === 0) {
       commit();
@@ -1842,6 +1992,7 @@ export async function runAutonomousDesktopLoop(
     let lastTypingAction: AgentActionItem | null = null;
     let lastClickAction: AgentActionItem | null = null;
     let latestReadBack = '';
+    contentThisStep = false;
     let hadWaitOrReadOnly = true;
     const executedUiTargets: Array<{
       label: string;
@@ -1895,6 +2046,8 @@ export async function runAutonomousDesktopLoop(
         act.type !== 'list_local_files' &&
         act.type !== 'read_local_file' &&
         act.type !== 'read_window_fields' &&
+        // An invoice that already matches changes nothing on screen: that is success, not a stuck loop.
+        act.type !== 'compare_invoice' &&
         act.type !== 'excel_com_read' &&
         act.type !== 'hover'
       ) {
@@ -1928,7 +2081,7 @@ export async function runAutonomousDesktopLoop(
       const recipe = (act.type === 'browser_search' || act.type === 'youtube_fullscreen')
         ? browserRecipe(act, foregroundWindow, foregroundControls) : undefined;
       if (callbacks.shouldStopOrPause() !== 'none') break;
-      const editsField = ['type_text', 'click_and_type', 'tab_fill', 'zoom_set_cell', 'excel_set_cell', 'excel_com_write'].includes(act.type);
+      const editsField = ['type_text', 'fill_fields', 'click_and_type', 'tab_fill', 'zoom_set_cell', 'excel_set_cell', 'excel_com_write'].includes(act.type);
       if (cp.mustRereadRdpInvoice && (write || editsField)) {
         stepDetails.push('Rileggi la scheda dopo la riconnessione prima di modificare o registrare.');
         allOk = false;
@@ -1948,12 +2101,14 @@ export async function runAutonomousDesktopLoop(
       const res: ActionExecutionResult = resolved.error
         ? { ok: false, detail: resolved.error }
         : recipe && !recipe.action ? { ok: Boolean(recipe.ok), detail: recipe.detail || '' }
-        : await executeSingleAgentAction(recipe?.action || act, cp.speedMode, hdImg, callbacks, deps, learnedKnowledge.hints, cp.invoiceCompanyVat);
+        : await executeSingleAgentAction(recipe?.action || act, cp.speedMode, hdImg, callbacks, deps, learnedKnowledge.hints, lastFormMap, cp.invoiceCompanyVat);
       if (!res.ok) allOk = false;
       if (res.ok && foregroundWindow?.processName?.toLowerCase() === 'mstsc.exe' &&
           (act.type === 'compare_invoice_xml' || act.type === 'read_window_fields' && res.detail.includes('[RDP]'))) {
         cp.mustRereadRdpInvoice = false;
       }
+      // compare_invoice re-reads the RDP form itself before it types anything.
+      if (act.type === 'compare_invoice' && res.formMap?.source === 'vision') cp.mustRereadRdpInvoice = false;
       if (res.ok && act.type === 'remember_location' && typeof act.x === 'number' && typeof act.y === 'number') {
         uiLearningMemory.learnElement({
           foreground: foregroundWindow,
@@ -1991,8 +2146,12 @@ export async function runAutonomousDesktopLoop(
         latestReadBack = res.readBackText;
       }
       if (typeof res.fileContentText === 'string' && res.fileContentText.length > 0) {
-        cp.lastFileContent = res.fileContentText.slice(0, 4000);
+        // Two reads in one step (AdE page + e-Bridge form) must both reach the model.
+        const prev = contentThisStep ? `${cp.lastFileContent}\n\n` : '';
+        cp.lastFileContent = `${prev}${res.fileContentText.slice(0, 4000)}`.slice(-8000);
+        contentThisStep = true;
       }
+      if (res.formMap) lastFormMap = res.formMap;
       stepDetails.push(`${res.ok ? 'OK' : 'ERR'}: ${res.detail}`);
       callbacks.onActionLog({
         ok: res.ok,
