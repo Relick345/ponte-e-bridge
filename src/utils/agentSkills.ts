@@ -1,4 +1,4 @@
-import { mapPrompt } from './ebridgeMap';
+import { mapPrompt } from './ebridgeMap.ts';
 
 export interface ForegroundWindowRect {
   left: number;

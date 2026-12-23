@@ -303,6 +303,8 @@ export const AGENT_SECRET_NAMES: AgentSecretName[] = ['ade_user', 'ade_password'
 
 export interface AutonomousRunCallbacks {
   shouldStopOrPause: () => 'none' | 'pause' | 'stop';
+  /** Aborted immediately when the user clicks Pause or Stop so in-flight AI/bridge calls and sleeps cancel in 0ms. */
+  abortSignal?: AbortSignal;
   /** Saved credentials, typed by type_secret on the client only: never put in the prompt or logs. */
   getSecret?: (name: AgentSecretName) => string;
   approvedSaveOnce?: boolean;
@@ -366,8 +368,44 @@ export interface AutonomousEngineDeps {
   pollIntervalMs: number;
 }
 
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => globalThis.setTimeout(resolve, ms));
+function createLinkedAbort(timeoutMs: number, externalSignal?: AbortSignal): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      globalThis.clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
+
+function defaultSleep(ms: number, abortSignal?: AbortSignal): Promise<void> {
+  if (abortSignal?.aborted || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      globalThis.clearTimeout(timer);
+      resolve();
+    };
+    const timer = globalThis.setTimeout(() => {
+      abortSignal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    abortSignal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export function loadSavedAutonomousCheckpoint(): AutonomousTaskCheckpoint | null {
@@ -461,16 +499,19 @@ export function saveAutonomousCheckpoint(cp: AutonomousTaskCheckpoint | null): v
 
 async function defaultRequestAgentStep(
   payload: Record<string, unknown>,
-  timeoutMs: number
+  timeoutMs: number,
+  abortSignal?: AbortSignal
 ): Promise<{ ok: boolean; data?: AgentStepApiResponse; error?: string }> {
-  const controller = new AbortController();
-  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  if (abortSignal?.aborted) {
+    return { ok: false, error: 'Operazione interrotta dall’utente.' };
+  }
+  const linked = createLinkedAbort(timeoutMs, abortSignal);
   try {
     const resp = await fetch(resolveApiUrl('/api/agent-step'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-      signal: controller.signal,
+      signal: linked.signal,
     });
     if (resp.ok) {
       const data = (await resp.json()) as AgentStepApiResponse;
@@ -486,6 +527,9 @@ async function defaultRequestAgentStep(
     }
     return { ok: false, error: `Errore server pianificatore (${errMsg})` };
   } catch (err: unknown) {
+    if (abortSignal?.aborted) {
+      return { ok: false, error: 'Operazione interrotta dall’utente.' };
+    }
     const isAbort =
       err instanceof Error && (err.name === 'AbortError' || /aborted/i.test(err.message));
     return {
@@ -495,24 +539,27 @@ async function defaultRequestAgentStep(
         : `Errore rete pianificatore: ${err instanceof Error ? err.message : 'errore di rete'}`,
     };
   } finally {
-    globalThis.clearTimeout(timer);
+    linked.cleanup();
   }
 }
 
-async function defaultRequestMicroZoomLocate(payload: {
-  imageBase64: string;
-  mimeType: string;
-  targetDescription: string;
-  bounds: CropBoundsNorm;
-}): Promise<{ found: boolean; x: number; y: number; confidence: number; matchedLabel?: string } | null> {
-  const controller = new AbortController();
-  const timer = globalThis.setTimeout(() => controller.abort(), 18000);
+async function defaultRequestMicroZoomLocate(
+  payload: {
+    imageBase64: string;
+    mimeType: string;
+    targetDescription: string;
+    bounds: CropBoundsNorm;
+  },
+  abortSignal?: AbortSignal
+): Promise<{ found: boolean; x: number; y: number; confidence: number; matchedLabel?: string } | null> {
+  if (abortSignal?.aborted) return null;
+  const linked = createLinkedAbort(18000, abortSignal);
   try {
     const resp = await fetch(resolveApiUrl('/api/micro-zoom-locate'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-      signal: controller.signal,
+      signal: linked.signal,
     });
     if (!resp.ok) return null;
     const data = (await resp.json()) as {
@@ -532,22 +579,24 @@ async function defaultRequestMicroZoomLocate(payload: {
   } catch {
     return null;
   } finally {
-    globalThis.clearTimeout(timer);
+    linked.cleanup();
   }
 }
 
-function createDefaultDeps(): AutonomousEngineDeps {
+function createDefaultDeps(abortSignal?: AbortSignal): AutonomousEngineDeps {
   return {
-    sleep: defaultSleep,
-    fetchScreenshot: fetchDesktopScreenshot,
-    fetchScreenshotWithMeta: fetchDesktopScreenshotWithMeta,
-    getBridgeJson,
-    postBridgeAction,
+    sleep: (ms) => defaultSleep(ms, abortSignal),
+    fetchScreenshot: (hd, timeoutMs, opts) => fetchDesktopScreenshot(hd, timeoutMs, opts, abortSignal),
+    fetchScreenshotWithMeta: (hd, timeoutMs, opts) =>
+      fetchDesktopScreenshotWithMeta(hd, timeoutMs, opts, abortSignal),
+    getBridgeJson: (path, timeoutMs) => getBridgeJson(path, timeoutMs, abortSignal),
+    postBridgeAction: (path, payload, timeoutMs) =>
+      postBridgeAction(path, payload, timeoutMs, abortSignal),
     renderGrid: renderCoordinateGridOnImage,
     renderMicroZoomGrid: renderMicroZoomGridOnImage,
     computeDiff: computeScreenDiffPercent,
-    requestAgentStep: defaultRequestAgentStep,
-    requestMicroZoomLocate: defaultRequestMicroZoomLocate,
+    requestAgentStep: (payload, timeoutMs) => defaultRequestAgentStep(payload, timeoutMs, abortSignal),
+    requestMicroZoomLocate: (payload) => defaultRequestMicroZoomLocate(payload, abortSignal),
     saveCheckpoint: saveAutonomousCheckpoint,
     readVision: readRemoteWindowFieldsByVision,
     pollIntervalMs: 220,
@@ -618,7 +667,15 @@ export async function waitUntilScreenSettled(
     await deps.sleep(pollMs);
     elapsed += pollMs;
 
+    const afterSleepSig = options.shouldStopOrPause();
+    if (afterSleepSig === 'pause' || afterSleepSig === 'stop') {
+      return { settled: false, sawChange, waitedMs: elapsed, interrupted: true, lastFrame };
+    }
+
     const current = await deps.fetchScreenshot(false, 2500);
+    if (options.shouldStopOrPause() !== 'none') {
+      return { settled: false, sawChange, waitedMs: elapsed, interrupted: true, lastFrame };
+    }
     if (!current) continue;
     lastFrame = current;
 
@@ -1435,7 +1492,14 @@ export async function runAutonomousDesktopLoop(
   userNote = '',
   customDeps?: Partial<AutonomousEngineDeps>
 ): Promise<AutonomousRunResult> {
-  const deps: AutonomousEngineDeps = { ...createDefaultDeps(), ...(customDeps || {}) };
+  const deps: AutonomousEngineDeps = { ...createDefaultDeps(callbacks.abortSignal), ...(customDeps || {}) };
+  const isInterrupted = () =>
+    callbacks.shouldStopOrPause() !== 'none' || Boolean(callbacks.abortSignal?.aborted);
+  const currentSignal = (): 'none' | 'pause' | 'stop' => {
+    const s = callbacks.shouldStopOrPause();
+    if (s !== 'none') return s;
+    return callbacks.abortSignal?.aborted ? 'stop' : 'none';
+  };
 
   const cp: AutonomousTaskCheckpoint = {
     ...initialCheckpoint,
@@ -1470,6 +1534,25 @@ export async function runAutonomousDesktopLoop(
     callbacks.onCheckpointUpdate({ ...cp });
   };
 
+  const finishPaused = (sig: 'pause' | 'stop'): AutonomousRunResult => {
+    const reason =
+      sig === 'stop'
+        ? 'Fermato dall’utente (ESC o Ferma). Puoi comunque riprendere dal punto salvato.'
+        : 'In pausa su richiesta — pronto a riprendere esattamente da qui.';
+    commit({ status: 'paused', pauseReason: reason });
+    return {
+      ok: true,
+      status: 'paused',
+      stepsExecuted: stepsInThisBurst,
+      summary: cp.progressSummary || reason,
+      userMessage:
+        sig === 'stop'
+          ? 'Ok, fermato subito e salvato il punto.'
+          : 'Ok, messo in pausa e salvato il punto. Dimmi "continua" quando vuoi riprendere!',
+      checkpoint: { ...cp },
+    };
+  };
+
   commit({ status: 'running', progressSummary: cp.progressSummary || 'Analisi schermo Full HD...' });
   callbacks.onActionLog({
     ok: true,
@@ -1479,6 +1562,7 @@ export async function runAutonomousDesktopLoop(
 
   // Lower Ponte e-Bridge behind target windows (without minimizing WebView2)
   await deps.postBridgeAction('/windows/lower-self', {}, 1500).catch(() => {});
+  if (isInterrupted()) return finishPaused(currentSignal() === 'pause' ? 'pause' : 'stop');
 
   const requestedApps = !cp.continuousLoop ? parseAppOrder(cp.goal) : [];
   if (requestedApps.length) {
@@ -1542,21 +1626,9 @@ export async function runAutonomousDesktopLoop(
   while (cp.continuousLoop || cp.stepCount < cp.maxSteps) {
     if (cp.continuousLoop && cp.stepCount >= cp.maxSteps) cp.maxSteps = cp.stepCount + 50;
     // 1. Check user Pause / Stop signal BEFORE planning next step
-    const signal = callbacks.shouldStopOrPause();
+    const signal = currentSignal();
     if (signal === 'pause' || signal === 'stop') {
-      const reason =
-        signal === 'stop'
-          ? 'Fermato dall’utente (ESC o Ferma). Puoi comunque riprendere dal punto salvato.'
-          : 'In pausa su richiesta — pronto a riprendere esattamente da qui.';
-      commit({ status: 'paused', pauseReason: reason });
-      return {
-        ok: true,
-        status: 'paused',
-        stepsExecuted: stepsInThisBurst,
-        summary: cp.progressSummary || reason,
-        userMessage: 'Ok, messo in pausa e salvato il punto. Dimmi "continua" quando vuoi riprendere!',
-        checkpoint: { ...cp },
-      };
+      return finishPaused(signal);
     }
 
     // 2. Capture Full HD screenshot (+ real cursor X/Y + 2K physical size) + Windows window list + Win32 controls in parallel
@@ -1572,6 +1644,8 @@ export async function runAutonomousDesktopLoop(
         .getBridgeJson('/windows/controls', 1200)
         .catch(() => ({ ok: false, controls: [], rememberedHints: [] })),
     ]);
+
+    if (isInterrupted()) return finishPaused(currentSignal() === 'pause' ? 'pause' : 'stop');
 
     const shotMeta: DesktopScreenshotMeta | null =
       typeof shotMetaOrUrl === 'string'
@@ -1750,6 +1824,8 @@ export async function runAutonomousDesktopLoop(
       timeoutMs
     );
 
+    if (isInterrupted()) return finishPaused(currentSignal() === 'pause' ? 'pause' : 'stop');
+
     if (!stepResp.ok || !stepResp.data) {
       cp.lastStepFeedback = stepResp.error || 'Errore di connessione al server AI.';
       callbacks.onActionLog({
@@ -1771,6 +1847,7 @@ export async function runAutonomousDesktopLoop(
         };
       }
       await deps.sleep(750);
+      if (isInterrupted()) return finishPaused(currentSignal() === 'pause' ? 'pause' : 'stop');
       continue;
     }
 
@@ -1782,6 +1859,7 @@ export async function runAutonomousDesktopLoop(
         deps.getBridgeJson('/windows', 1800),
         cp.continuousLoop ? deps.fetchScreenshot(true, 4500, { maxSide: timings.maxSide, quality: timings.quality }) : null,
       ]);
+      if (isInterrupted()) return finishPaused(currentSignal() === 'pause' ? 'pause' : 'stop');
       const sceneChanged = cp.continuousLoop && (!fresh || (await deps.computeDiff(hdImg, fresh)).changed);
       if (!current.ok || !sameWindow(foregroundWindow, current.foreground as WindowSnapshot) || sceneChanged) {
         cp.lastStepFeedback = 'La schermata è cambiata durante la pianificazione. Rileggi finestra e bersaglio.';
@@ -1794,7 +1872,7 @@ export async function runAutonomousDesktopLoop(
         continue;
       }
     }
-    if (callbacks.shouldStopOrPause() !== 'none') continue;
+    if (isInterrupted()) return finishPaused(currentSignal() === 'pause' ? 'pause' : 'stop');
     consecutiveFailures = 0;
     const approvedThisStep = approvedSaveOnce;
     approvedSaveOnce = false;
@@ -2169,16 +2247,8 @@ export async function runAutonomousDesktopLoop(
         label: `[Step ${cp.stepCount}] ${res.detail}`,
       });
 
-      if (res.settledInfo?.interrupted) {
-        commit({ status: 'paused', pauseReason: 'In pausa durante attesa schermata.' });
-        return {
-          ok: true,
-          status: 'paused',
-          stepsExecuted: stepsInThisBurst,
-          summary: cp.progressSummary,
-          userMessage: 'Ok, messo in pausa. Dimmi "continua" per riprendere!',
-          checkpoint: { ...cp },
-        };
+      if (res.settledInfo?.interrupted || isInterrupted()) {
+        return finishPaused(currentSignal() === 'pause' ? 'pause' : 'stop');
       }
 
       if (!res.ok && i < actions.length - 1 && (!READ_ONLY_ACTION_TYPES.has(act.type) || cp.continuousLoop)) {
@@ -2198,8 +2268,11 @@ export async function runAutonomousDesktopLoop(
       if (cp.continuousLoop && write) break;
       if (i < actions.length - 1) {
         await deps.sleep(timings.betweenActionsMs);
+        if (isInterrupted()) return finishPaused(currentSignal() === 'pause' ? 'pause' : 'stop');
       }
     }
+
+    if (isInterrupted()) return finishPaused(currentSignal() === 'pause' ? 'pause' : 'stop');
 
     if (latestReadBack !== '') {
       cp.lastReadBack = latestReadBack;
