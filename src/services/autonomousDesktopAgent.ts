@@ -1,6 +1,6 @@
 import { recoverRdpSession } from './rdpRecovery';
 import { openDesktopApps, parseAppOrder } from './desktopAppSequence';
-import { parseEbridgeOrder } from '../utils/ebridgeMap';
+import { holesCompany, parseEbridgeOrder } from '../utils/ebridgeMap';
 import { readCompanies, runEbridgeOrder } from './ebridgeRunner';
 import { readCompanySheet, savedSheetLink } from './companySheet';
 import { Fermata } from './ebridgeScreen';
@@ -1599,6 +1599,7 @@ export async function runAutonomousDesktopLoop(
     };
     const result = await runEbridgeOrder({ ...io, readCompanies: companies }, {
       order: ebridgeOrder,
+      about: holesCompany(cp.goal),
       speed: cp.speedMode,
       confirm: () => callbacks.getRequireSaveConfirm?.() ?? cp.requireSaveConfirm,
       approvedOnce: approvedSaveOnce,

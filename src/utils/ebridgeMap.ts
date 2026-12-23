@@ -22,6 +22,7 @@ export const REGOLE_BASE = {
   causaleParcella: '2',
   conto: { numero: '44/15/1', nome: 'Prestazioni di servizi Italia' },
   contoCassa: { numero: '23/125/8', nome: 'Debiti verso cassa previdenza' },
+  contoBollo: { numero: '47/5/9', nome: 'Rimborso spese bolli' },
 };
 
 export const EXCEL_AZIENDE = 'Ponte_Aziende.xlsx';
@@ -57,6 +58,11 @@ export const MAPPA: MapNote[] = [
     id: 'finestra-da-chiudere', titolo: 'Uscire prima dalla manutenzione', tipo: 'messaggio', vedi: ['Uscire prima dalla'], rispondi: 'ferma',
     testo: ['Un’altra finestra di e-Bridge è rimasta aperta (di solito "Gestione richieste ADE"): chiudila e ripeti.'],
     link: ['gestione-richieste'],
+  },
+  {
+    id: 'uscita-senza-salvare', titolo: 'Uscire senza salvare', tipo: 'messaggio', vedi: ['dati risultano variati'], rispondi: 'ferma',
+    testo: ['Esce chiudendo una fattura modificata con la X. Sì = butta le modifiche. Decide sempre una persona.'],
+    link: ['prima-nota'],
   },
   {
     id: 'domanda-nuova', titolo: 'Domanda mai vista', tipo: 'messaggio', vedi: ['Si vuole proseguire'], rispondi: 'ferma',
@@ -130,8 +136,18 @@ export const MAPPA: MapNote[] = [
     link: ['causale', 'note-di-credito', 'data-registrazione', 'codici-iva-conti', 'prima-nota', 'progressione', 'gia-contabilizzati'],
   },
   {
-    id: 'lista-prima-nota', titolo: 'Variazione prima nota', tipo: 'schermata', vedi: ['Variazione Prima Nota', 'Descrizione aggiuntiva'],
-    testo: ['Elenco delle fatture registrate. Percorso: Prima Nota → Gestione Prima Nota → azienda → filtro "R - Registro IVA", mese, Vendite → Applica.'],
+    id: 'lista-aziende', titolo: 'Lista aziende contabilità', tipo: 'schermata', vedi: ['Lista Aziende Contabilità', 'Ricerca'],
+    testo: ['Scrivi il codice in "Ricerca", poi doppio clic sulla riga con quel codice.'],
+    link: ['filtri-prima-nota', 'aziende'],
+  },
+  {
+    id: 'filtri-prima-nota', titolo: 'Filtri della prima nota', tipo: 'schermata', vedi: ['Selezione filtri', 'Filtra per'],
+    testo: ['Solo tastiera: R, Tab, anno, Tab, mese in numero, Tab, 2 (Registro IVA Vendite), Tab. Poi Applica.', 'La filiale resta 1: le note di credito stanno in un’altra.'],
+    link: ['lista-prima-nota'],
+  },
+  {
+    id: 'lista-prima-nota', titolo: 'Variazione prima nota', tipo: 'schermata', vedi: ['Variazione Prima Nota', 'Aggiorna visualizzazione'],
+    testo: ['Elenco delle fatture registrate. Percorso: Prima Nota → Gestione Prima Nota → [[lista-aziende]] → [[filtri-prima-nota]] → Applica.', 'I mesi si cambiano con i pulsanti Gen … Dic in alto.'],
     link: ['buchi'],
   },
   {
@@ -162,15 +178,15 @@ export const MAPPA: MapNote[] = [
   },
   {
     id: 'passo-3-controllo', titolo: 'Passo 3 · Cercare i buchi', tipo: 'passo',
-    testo: ['Con la lista della prima nota aperta: numeri di fattura che mancano.', 'Ordine a voce: "controlla i buchi".'],
-    link: ['lista-prima-nota', 'buchi'],
+    testo: ['L’app apre da sola la prima nota dell’azienda e cerca i numeri di fattura che mancano.', 'Ordine a voce: "controlla i buchi di" e il codice o il nome.', 'Un’azienda alla volta: per cambiarla chiudi la finestra Contabilità.'],
+    link: ['lista-aziende', 'lista-prima-nota', 'buchi'],
   },
   // ---- rules
   {
     id: 'aziende', titolo: 'Aziende e loro eccezioni', tipo: 'regola',
     testo: [
       `L’elenco sta nel foglio Google collegato (pulsante "Foglio aziende"), riletto a ogni avvio. Senza collegamento: file ${EXCEL_AZIENDE} sul Desktop. Una riga per azienda: Codice, Ragione sociale, Partita IVA.`,
-      'Eccezioni di una sola azienda: colonne Conto, Nome conto, Conto cassa, Nome conto cassa. Vuoto = regola normale.',
+      'Eccezioni di una sola azienda: colonne Conto, Nome conto, Conto cassa, Nome conto cassa, Conto trasporto, Filiale note di credito. Vuoto = regola normale.',
       'Fermati = si: l’app prepara tutto ma non registra, tocca a te.',
       'Azienda non in elenco: l’app non la tocca.',
     ],
@@ -191,7 +207,8 @@ export const MAPPA: MapNote[] = [
       'Cambiando la causale in blocco diventano rosse: spunta solo quelle (ordina per Causale, vengono in alto) → Ripristina dati → Sì.',
       'Hanno una numerazione loro: vanno in un’altra filiale (Dati registr. → Modifica attività e filiale).',
       'Filiale mancante: Dati Azienda → Variazione parametri azienda → attività → Aggiungi filiale "Note di credito" (il numero lo dà e-Bridge).',
-      'Oggi l’app si ferma qui e lo dice: la filiale la sceglie una persona.',
+      'L’app prova le filiali da 2 a 5 e prende quella con "credito" nel nome. Se il nome è un altro: numero nella colonna "Filiale note di credito" del foglio.',
+      'Se la filiale non c’è l’app si ferma: crearla tocca a una persona.',
     ],
     link: ['ripristino', 'numerazioni', 'dati-registrazione'],
   },
@@ -209,9 +226,10 @@ export const MAPPA: MapNote[] = [
     id: 'spese-nella-descrizione', titolo: 'Bollo, trasporto e altre spese', tipo: 'regola',
     testo: [
       'Bollo in descrizione (2,00 €): aggiungi una riga da 2,00 sul conto 47/5/9 Rimborso spese bolli e togli 2,00 dalla prima riga. Il totale non cambia, Differenza resta 0,00.',
-      'Spese di trasporto: stessa cosa, sul conto delle spese di trasporto.',
+      'Spese di trasporto: stessa cosa, sul conto scritto nella colonna "Conto trasporto" del foglio aziende. Colonna vuota = si ferma.',
       'Spese anticipate: conto 44/15/5001.',
-      'Oggi l’app riconosce queste parole e si ferma: la riga la mette una persona o l’AI.',
+      'Bollo e trasporto li fa l’app, se l’importo è sulla stessa riga del testo. Poi rilegge tutto: se non torna si ferma, e niente è salvato.',
+      'Spese anticipate, rimborsi, importi non chiari: l’app si ferma e lo dice.',
     ],
     link: ['prima-nota'],
   },
@@ -224,6 +242,7 @@ export const MAPPA: MapNote[] = [
     id: 'buchi', titolo: 'Buchi nei numeri', tipo: 'regola',
     testo: [
       'Numero fattura e protocollo salgono insieme. Se la distanza tra i due aumenta, lì manca una fattura.',
+      'Di ogni mese si guardano la prima e l’ultima pagina: distanza uguale = nessun buco, si passa al mese prima.',
       'Trovato il buco: guarda in Agenzia delle Entrate se è stata inviata e scrivilo nelle note.',
     ],
     link: ['lista-prima-nota', 'progressione'],
@@ -242,8 +261,15 @@ export function parseEbridgeOrder(text: string): EbridgeOrder | null {
   if (said('(?:fai|fare|inizia|avvia|parti con|continua) (?:la scaletta|il lavoro di oggi|il passo (?:1|uno))')) return 'scaletta';
   if (said('(?:fai|fare|manda|invia|inserisci|avvia) (?:tutte )?(?:le )?richieste(?: massive)?(?: (?:ad ade|all agenzia delle entrate|delle fatture))?')) return 'richieste';
   if (said('(?:acquisisci|registra|sistema|carica|fai) (?:tutte )?(?:le )?fatture (?:attive|di vendita)') || said('acquisisci (?:tutte )?(?:le )?fatture')) return 'acquisizione';
-  if (said('(?:controlla|cerca|trova) (?:i buchi|(?:le )?fatture mancanti|(?:i )?numeri mancanti)')) return 'buchi';
-  return null;
+  return said(HOLES) || holesCompany(text) ? 'buchi' : null;
+}
+
+const HOLES = '(?:controlla|cerca|trova) (?:i buchi|(?:le )?fatture mancanti|(?:i )?numeri mancanti)';
+/** "controlla i buchi di Rossi" -> "rossi"; '' when no company is named. */
+export function holesCompany(text: string): string {
+  const t = text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  const name = t.match(new RegExp(`^(?:(?:ok|ora|adesso|per favore|puoi) )*${HOLES} (?:di|del|dell|della|per) (?:(?:azienda|ditta|societa) )?(.+)$`))?.[1] || '';
+  return /^(?:oggi|e ?bridge|favore)$/.test(name) ? '' : name;
 }
 
 /** Short version for the AI: it reviews and handles what the automation hands over. */

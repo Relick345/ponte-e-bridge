@@ -563,6 +563,10 @@ await (async () => {
     check('Ctrl+A chiesto dall AI: bloccato sulla pagina, permesso nel campo', pg.keys_missed?.ok === false && !selectsAll(pg.keys_missed) && selectsAll(pg.keys_field) && pg.sequence_missed?.keys.length === 0);
     check('caselle: trovate, e spuntata solo la seconda', r.boxes?.ok && r.boxes.boxes.map((b: { on: boolean }) => b.on).join() === 'false,true', JSON.stringify(r.boxes));
     check('testo a fette: parola sul bordo una volta sola, sotto il limite di Windows', r.text?.words?.length === 1 && r.text.words[0].x === 1100 && r.text.words[0].y === 100 && r.text.tiles.flat().every((n: number) => n <= 2600), JSON.stringify(r.text));
+    check('due schermi: usa quello principale', r.primary === 1, String(r.primary));
+    const ch = r.changes;
+    if (ch) check('lettura dei soli cambiamenti: uguale a quella intera, molto più piccola', ch.same === 0 && ch.equal && ch.n === 20 && ch.part < ch.full / 4, JSON.stringify(ch));
+    else console.log('  --  lettura dei soli cambiamenti: saltata, manca Pillow');
     check('la scheda "Ponte FatturaPA" in Chrome non è scambiata per l app', r.self?.studio_tab === false && r.self.pages_tab === false && r.self.app_mode === true && r.self.exe === true, JSON.stringify(r.self));
     const st = r.stop || {};
     const cut = (x: { ok: boolean; chars: number; keys: string[] } | undefined, n: number) => x?.ok === false && x.chars === n && !x.keys.includes('enter') && !x.keys.includes('tab');

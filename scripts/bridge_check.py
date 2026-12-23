@@ -169,4 +169,62 @@ api._win32_move_physical = lambda *a, **k: api.abort_actions()  # pressed while 
 api._ensure_self_not_covering = lambda *a: False
 api._norm_to_px = lambda x, y: (int(x), int(y))
 out["stop"]["click"] = [api.execute_click(500, 500)["ok"], len(mouse)]
+
+# Two screens: the main one starts at 0,0 even when Windows lists it second.
+screens = MagicMock(monitors=[{"left": -1920, "top": 0}, {"left": -1920, "top": 0, "n": 2}, {"left": 0, "top": 0, "n": 1}])
+out["primary"] = app._primary_monitor(screens)["n"]
+
+
+def reads_only_changes(Image, ImageChops, ImageFilter):
+    """Every word is a box with its own grey: the fake reader finds the greys. A partial read must equal a full one."""
+    app.Image, app.ImageChops = Image, ImageChops
+    seen = []
+
+    def reader(tile):
+        seen.append(tile.size[0] * tile.size[1] / 4)
+        grey = tile.convert("L")
+        found, count = [], grey.histogram()
+        for shade in range(10, 200, 5):
+            if count[shade] < 1000:
+                continue
+            # The enlarged edges blend into other greys: only solid areas are words.
+            b = grey.point(lambda v: 255 if v == shade else 0).filter(ImageFilter.MinFilter(3)).getbbox()
+            if b:
+                found.append([str(shade), b[0] - 1, b[1] - 1, b[2] - b[0] + 2, b[3] - b[1] + 2])
+        return found
+
+    def screen(words):
+        img = Image.new("RGB", (1400, 500), "white")
+        for shade, (x, y) in words.items():
+            img.paste((shade,) * 3, (x, y, x + 60, y + 14))
+        return img
+
+    api._ocr_image = reader
+    api.ocr_lock = app.threading.RLock()
+
+    def read(words, fresh=False):
+        seen.clear()
+        api._grab_primary = lambda: screen(words)
+        res = api.read_screen_text("", fresh)
+        return sorted((w["t"], w["x"], w["y"], w["w"]) for w in res["words"]), sum(seen) / 7e5
+
+    words = {10 + 5 * i: (30 + 220 * (i % 6), 40 + 120 * (i // 6)) for i in range(20)}
+    read(words)
+    same = read(words)
+    words[180] = (400, 340)  # added between two rows
+    del words[45]  # removed
+    words[60] = (words[60][0] + 25, words[60][1])  # moved over its own old place
+    words[190] = words.pop(100)  # rewritten in place
+    part, full = read(words), read(words, True)
+    return {"same": same[1], "equal": part[0] == full[0], "n": len(part[0]), "part": round(part[1], 3), "full": round(full[1], 2)}
+
+
+for name in ("PIL", "PIL.Image", "PIL.ImageGrab"):
+    sys.modules.pop(name, None)
+try:
+    from PIL import Image as RealImage, ImageChops as RealChops, ImageFilter as RealFilter
+except ImportError:
+    out["changes"] = None  # no Pillow on this PC: nothing to test with
+else:
+    out["changes"] = reads_only_changes(RealImage, RealChops, RealFilter)
 print(json.dumps(out))

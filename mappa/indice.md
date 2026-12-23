@@ -16,6 +16,8 @@ Generata da `src/utils/ebridgeMap.ts` con `npm run mappa`: non modificare a mano
 - [[selezione-aziende]] Selezione aziende
 - [[pianificazione]] Pianificazione richieste
 - [[acquisizione]] Acquisizione fatture attive
+- [[lista-aziende]] Lista aziende contabilità
+- [[filtri-prima-nota]] Filtri della prima nota
 - [[lista-prima-nota]] Variazione prima nota
 - [[gestione-richieste]] Gestione richieste ADE
 - [[contabilita]] Contabilità
@@ -28,6 +30,7 @@ Generata da `src/utils/ebridgeMap.ts` con `npm run mappa`: non modificare a mano
 - [[progressione]] Progressione non sequenziale
 - [[cassa-non-concorre]] Codice IVA e cassa previdenza
 - [[finestra-da-chiudere]] Uscire prima dalla manutenzione
+- [[uscita-senza-salvare]] Uscire senza salvare
 - [[domanda-nuova]] Domanda mai vista
 
 ## Regole ed eccezioni
