@@ -43,27 +43,55 @@ export function similarity(a: string, b: string): number {
   return x || y ? 1 - distance(x, y) / Math.max(x.length, y.length) : 0;
 }
 
+/** Length of the shortest text from s that is the phrase with at most `slack` wrong letters; 0 = none. */
+function looseLength(text: string, s: number, want: string, slack: number): number {
+  const width = Math.min(want.length + slack, text.length - s);
+  let row = Array.from({ length: width + 1 }, (_, j) => j);
+  for (let i = 1; i <= want.length; i++) {
+    const cur = [i];
+    let best = i;
+    for (let j = 1; j <= width; j++) {
+      cur[j] = Math.min(row[j] + 1, cur[j - 1] + 1, row[j - 1] + (want[i - 1] === text[s + j - 1] ? 0 : 1));
+      if (cur[j] < best) best = cur[j];
+    }
+    if (best > slack) return 0;
+    row = cur;
+  }
+  for (let len = want.length - slack; len <= width; len++) if (row[len] <= slack) return len;
+  return 0;
+}
+
+interface Line { text: string; chars: Array<{ w: ScreenWord; i: number; n: number }> }
+/** One screen is searched for dozens of phrases: its lines are prepared once. */
+const prepared = new WeakMap<ScreenWord[], Line[]>();
+function linesOf(words: ScreenWord[]): Line[] {
+  let lines = prepared.get(words);
+  if (!lines) {
+    lines = toRows(words).map((row) => {
+      const chars: Line['chars'] = [];
+      let text = '';
+      for (const w of row.words) {
+        const f = fold(w.t);
+        for (let i = 0; i < f.length; i++) chars.push({ w, i, n: f.length });
+        text += f;
+      }
+      return { text, chars };
+    });
+    prepared.set(words, lines);
+  }
+  return lines;
+}
+
 /** Every place where the phrase starts at the beginning of a word, top to bottom. The reader glues and splits words: that is fine. */
 export function findAll(words: ScreenWord[], phrase: string, loose = false): TextHit[] {
   const want = fold(phrase);
   const slack = want.length < 7 ? 0 : Math.max(1, Math.floor(want.length / (loose ? 4 : 9)));
   const hits: TextHit[] = [];
-  for (const row of toRows(words)) {
-    const chars: Array<{ w: ScreenWord; i: number; n: number }> = [];
-    let text = '';
-    for (const w of row.words) {
-      const f = fold(w.t);
-      for (let i = 0; i < f.length; i++) chars.push({ w, i, n: f.length });
-      text += f;
-    }
+  for (const { text, chars } of linesOf(words)) {
     for (let s = 0; s + want.length - slack <= text.length; s++) {
       if (chars[s].i !== 0) continue;
       const exact = text.startsWith(want, s);
-      let len = exact ? want.length : 0;
-      for (let d = -slack; slack && !len && d <= slack; d++) {
-        const part = text.slice(s, s + want.length + d);
-        if (part.length >= want.length + d && distance(part, want) <= slack) len = part.length;
-      }
+      const len = exact ? want.length : slack ? looseLength(text, s, want, slack) : 0;
       if (!len) continue;
       const span = chars.slice(s, s + len);
       // Two texts far apart on the same line are not one phrase.

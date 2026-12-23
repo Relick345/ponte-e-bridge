@@ -12,11 +12,16 @@ export interface Company {
   piva: string;
   conto?: { numero: string; nome: string };
   contoCassa?: { numero: string; nome: string };
+  contoTrasporto?: { numero: string; nome: string };
+  /** Number of the branch that holds the credit notes. */
+  filialeNote?: string;
   fermati?: boolean;
 }
 
 export interface RunnerOptions {
   order: EbridgeOrder;
+  /** The company named in the order (code or name), only for 'buchi'. */
+  about?: string;
   speed: string;
   /** Ask before every irreversible button. */
   confirm: () => boolean;
@@ -58,6 +63,7 @@ export function companiesFromCells(cells: Record<string, string>): Company[] {
     return [{
       codice, nome: get('ragionesociale'), piva: piva ? piva.padStart(11, '0') : '',
       conto: account('conto', 'nomeconto'), contoCassa: account('contocassa', 'nomecontocassa'),
+      contoTrasporto: account('contotrasporto', ''), filialeNote: digits(get('filialenotedicredito')) || undefined,
       fermati: /^(s|x|1)/i.test(get('fermati')),
     }];
   });
@@ -99,6 +105,39 @@ const EXTRA_COSTS = /\b(boll[oi]|trasport\w*|spedizion\w*|anticipat\w*|rimbors\w
 /** Column titles printed on every invoice, not real costs. */
 const FIXED_TITLES = /imposta\s*bollo|spese\s*accessorie|bollo\s*virtuale/gi;
 
+const MONTHS = ['Gennaio', 'Febbraio', 'Marzo', 'Aprile', 'Maggio', 'Giugno', 'Luglio', 'Agosto', 'Settembre', 'Ottobre', 'Novembre', 'Dicembre'];
+
+const MONEY = /(\d{1,3}(?:\.\d{3})+|\d+)[.,](\d{2})(?!\d)/g;
+/** Amounts in a text, in cents: "1.234,56" -> 123456. */
+const amounts = (text: string) => [...text.matchAll(MONEY)].map((m) => Number(m[1].replace(/\./g, '')) * 100 + Number(m[2]));
+const money = (c: number) => (c % 100 ? `${Math.floor(c / 100)},${pad(c % 100)}` : String(c / 100));
+const STAMP = 200;
+
+/** Extra costs written in the invoice text (one string per page read, pages overlap). `why` = a person must look. */
+export function extraCosts(pages: string[]): { bollo: boolean; trasporto: number; why: string } {
+  const out = { bollo: false, trasporto: 0, why: '' };
+  let declared = false;
+  for (const page of pages) {
+    let stamps = 0, trips = 0;
+    for (const raw of page.split('\n')) {
+      if (raw === DECLARED_STAMP) { declared = true; continue; }
+      const line = raw.replace(FIXED_TITLES, ' ');
+      const word = line.match(EXTRA_COSTS)?.[0];
+      if (!word) continue;
+      const trip = /\b(trasport|spedizion)/i.test(line), stamp = /\bboll[oi]\b/i.test(line);
+      // Quantity 1,00 and the VAT rate stand on the same line: they are not the price.
+      const price = [...new Set(amounts(line).filter((a) => ![0, 100, 400, 500, 1000, 2200].includes(a)))];
+      if (stamp && !trip && price.length === 1 && price[0] === STAMP) { out.bollo = true; stamps++; }
+      else if (trip && !stamp && price.length === 1 && (!out.trasporto || out.trasporto === price[0])) { out.trasporto = price[0]; trips++; }
+      else out.why ||= `nella descrizione c’è "${word}": serve una riga a parte.`;
+    }
+    if (stamps > 1 || trips > 1) out.why ||= 'ci sono più righe di spesa uguali.';
+  }
+  if (declared && !out.bollo) out.why ||= 'c’è l’imposta di bollo ma non la riga da 2,00 nella descrizione.';
+  return out;
+}
+const DECLARED_STAMP = '[imposta bollo compilata]';
+
 type GridRow = { y: number; numero: string; tipo: 'parcella' | 'incassata' | 'vendita' | 'nota' | 'altro'; key: string };
 
 /** The number written after a label, also when the reader glued them: "N. File : 24", "azienda:533-ROSSI". */
@@ -131,16 +170,18 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     await s.clickAt(hit.cx, hit.cy);
   };
 
+  async function openContabilita(view: ScreenView): Promise<ScreenView> {
+    if (view.note?.id !== 'home') return view;
+    const bar = s.need(view, 'Parcellazione');
+    const icon = view.words.filter((w) => similarity(w.t, 'Contabilità') > 0.8 && Math.abs(w.y - bar.y) < 14).sort((a, b) => a.x - b.x)[0];
+    if (!icon) throw new Fermata('Non trovo l’icona Contabilità.');
+    await s.clickAt(icon.x + icon.w / 2, icon.y - 24, true);
+    return s.waitScreen('contabilita', 40_000);
+  }
+
   /** Contabilità window, then Collegamenti > Acquisizione da file XML > item. */
   async function openFromMenu(item: string, neighbour: string) {
-    let view = await s.settle();
-    if (view.note?.id === 'home') {
-      const bar = s.need(view, 'Parcellazione');
-      const icon = view.words.filter((w) => similarity(w.t, 'Contabilità') > 0.8 && Math.abs(w.y - bar.y) < 14).sort((a, b) => a.x - b.x)[0];
-      if (!icon) throw new Fermata('Non trovo l’icona Contabilità.');
-      await s.clickAt(icon.x + icon.w / 2, icon.y - 24, true);
-      view = await s.waitScreen('contabilita', 40_000);
-    }
+    let view = await openContabilita(await s.settle());
     const menu = findText(view.words, 'Collegamenti');
     if (!menu) throw new Fermata('Non vedo il menu Collegamenti: apri Contabilità in e-Bridge e dimmi "continua".');
     await s.clickAt(menu.cx, menu.cy);
@@ -279,7 +320,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     let view = await s.settle();
     if (view.note?.id === 'prima-nota') {
       const code = openCode(view) || queue.find((q) => q.status === 'active' && q.id !== 'richieste')?.id || 'Azienda aperta';
-      await confirmInvoices(code);
+      await confirmInvoices(code, companies.find((c) => c.codice === code));
       const item = queue.find((q) => q.id === code);
       if (item) mark(code, item.name, 'done', 'Registrate');
       view = await s.settle();
@@ -345,13 +386,14 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
 
   async function openCompany(company: Company, x: number, y: number) {
     s.answered.clear();
-    for (const twice of [false, true]) {
-      await s.clickAt(x, y, twice);
+    // Double at once: right for both kinds of list, a single click first cost 6 seconds per company.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await s.clickAt(x, y, true);
       const end = s.now() + 6000;
       do {
         const view = await s.settle();
         if (openCode(view) === company.codice || s.answered.has('gia-contabilizzati')) return;
-        await s.sleep(300);
+        await s.sleep(200);
       } while (s.now() < end);
     }
     throw new Fermata('L’azienda non si apre.', 'azienda');
@@ -485,20 +527,27 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     // 4. VAT codes and accounts
     await fixVatAndAccounts(company, !kinds.has('vendita'));
 
-    // 5. check
+    // 5. credit notes have their own numbers: they go to their own branch
+    if (notes) await moveCreditNotes(company, notes);
+
+    // 6. check
     view = await bulkMode(false);
     const light = semaphore(acquireButton(view).c);
     if (light === 'rosso') throw new Fermata(`Resta rosso: ${anomalies(view)}`, 'azienda');
     rows = await readAllRows(count);
-    if (notes) throw new Fermata('Ci sono note di credito: scegli tu la filiale. Il resto è già sistemato.', 'azienda');
-    if (new Set(rows.map((r) => r.numero.replace(/\d+/g, '#'))).size > 1) throw new Fermata('Due numerazioni diverse (es. 1 e 1A): vanno in filiali separate.', 'azienda');
-    const numbers = rows.map((r) => Number(r.numero)).filter(Number.isFinite).sort((a, b) => a - b);
+    const invoices = rows.filter((r) => r.tipo !== 'nota');
+    if (new Set(invoices.map((r) => r.numero.replace(/\d+/g, '#'))).size > 1) throw new Fermata('Due numerazioni diverse (es. 1 e 1A): vanno in filiali separate.', 'azienda');
+    const numbers = invoices.map((r) => Number(r.numero)).filter(Number.isFinite).sort((a, b) => a - b);
     const missing = numbers.flatMap((n, i) => (i && n - numbers[i - 1] > 1 && n - numbers[i - 1] <= 20 ? [`${numbers[i - 1] + 1}${n - numbers[i - 1] > 2 ? `-${n - 1}` : ''}`] : []));
     if (missing.length) opts.log(`${company.nome}: mancano i numeri ${missing.join(', ')}`, false);
     if (company.fermati) throw new Fermata('Pronta. Nel foglio c’è "Fermati": registra tu.', 'azienda');
   }
 
-  async function restoreCreditNotes(notes: number) {
+  /** Ticks the credit notes and nothing else. */
+  async function tickCreditNotes(notes: number): Promise<ScreenView> {
+    const start = await bulkMode(true);
+    const none = s.need(start, 'Deseleziona');
+    await s.clickAt(none.cx, none.cy);
     for (let i = 0; ; i++) {
       const view = await s.settle();
       const top = readGrid(view).slice(0, notes);
@@ -513,10 +562,42 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     for (const b of boxes.slice(0, notes)) if (!b.on) await s.clickAt(b.x, b.y);
     const after = await gridBoxes(view);
     if (after.filter((b) => b.on).length !== notes || after.slice(0, notes).some((b) => !b.on)) throw new Fermata('Le note di credito non sono spuntate bene.', 'azienda');
+    return view;
+  }
+
+  async function restoreCreditNotes(notes: number) {
+    const view = await tickCreditNotes(notes);
     s.answered.clear();
     const b = s.need(view, 'Ripristina dati');
     await s.clickAt(b.cx, b.cy);
     await s.waitFor((v) => s.answered.has('ripristino') && v.note?.id === 'acquisizione', 'il ripristino delle note di credito', 60_000);
+  }
+
+  /** Dati registr. > Modifica attività e filiale. The number is accepted only if e-Bridge shows the right name beside it. */
+  async function moveCreditNotes(company: Company, notes: number) {
+    await tickCreditNotes(notes);
+    let view = await openDialog('Dati registr.', 'dati-registrazione');
+    const tick = s.need(view, 'Modifica attività e filiale');
+    await s.clickAt(tick.cx, tick.cy);
+    const branch = s.need(view, 'Filiale', { below: tick }), activity = s.need(view, 'Att', { below: tick });
+    const nameOf = (v: ScreenView, label: TextHit) => valueBelow(v, { ...label, x: label.x + 40, w: 60 }, 34, 4, 260);
+    if (!nameOf(await s.settle(), activity)) {
+      await s.clickAt(activity.cx, activity.cy + 22);
+      await s.typeTab('A');
+    }
+    for (const n of company.filialeNote ? [company.filialeNote] : ['2', '3', '4', '5']) {
+      await s.clickAt(branch.cx, branch.cy + 23);
+      await s.typeTab(n);
+      await s.sleep(400); // the name comes from the server: an old one must not be taken for the new one
+      view = await s.settle();
+      const name = view.note?.id === 'dati-registrazione' ? nameOf(view, branch) : '';
+      if (!name) break;
+      if (company.filialeNote || /cred/i.test(name)) {
+        opts.log(`${company.nome}: ${notes} note di credito nella filiale ${n} ${name}`);
+        return closeDialog('dati-registrazione');
+      }
+    }
+    await cancelDialog('Manca la filiale delle note di credito: creala in Dati Azienda → Variazione parametri azienda, oppure scrivi il suo numero nella colonna "Filiale note di credito" del foglio. Il resto è già sistemato.');
   }
 
   async function fixVatAndAccounts(company: Company, parcelle: boolean) {
@@ -624,10 +705,10 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     const view = await bulkMode(false);
     await press(acquireButton(view), `${company.codice} ${company.nome}: ${count} fatture sistemate. Premo "Acquisisci XML"?`);
     await s.waitScreen('prima-nota', 60_000);
-    await confirmInvoices(company.codice);
+    await confirmInvoices(company.codice, company);
   }
 
-  async function confirmInvoices(code: string) {
+  async function confirmInvoices(code: string, rules?: Company) {
     const company = queue.find((q) => q.id === code)?.name || code;
     for (let last = '', stuck = 0; ; ) {
       const view = await s.waitFor((v) => v.note?.id === 'prima-nota' || v.note?.id === 'acquisizione', 'la fattura', 60_000);
@@ -639,7 +720,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
         await s.sleep(400);
         continue;
       }
-      const why = await checkInvoice(view);
+      const why = await checkInvoice(view, rules);
       const number = valueBelow(view, doc);
       if (why) throw new Fermata(`${company}, fattura ${number}: ${why} Sistemala, premi Conferma tu e dimmi "continua".`);
       const ok = s.need(view, 'Conferma', { near: s.need(view, 'Saldo conto') });
@@ -651,74 +732,249 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     }
   }
 
-  /** Empty string = everything matches. */
-  async function checkInvoice(view: ScreenView): Promise<string> {
+  /** Empty string = nothing blocks this invoice. */
+  function blocked(view: ScreenView): string {
     if (findText(view.words, 'Messaggi bloccanti')) return 'c’è un messaggio bloccante.';
-    const diff = valueBelow(view, s.need(view, 'Differenza'), 34, 12, 95).replace(/\s/g, '');
-    if (!/^[^\d]*0[.,]00$/.test(diff.replace(/[oO]/g, '0'))) return `la Differenza è "${diff}", non 0,00.`;
+    const diff = difference(view);
+    if (!isZero(diff)) return `la Differenza è "${diff}", non 0,00.`;
     // The first digit is highlighted (the cursor is there) and can be misread: the other seven are enough.
-    const reg = digits(valueBelow(view, s.need(view, 'Data registrazione'))), doc = digits(valueBelow(view, s.need(view, 'Data documento')));
+    // "Data documento" is also in the XML preview below: the field is the one near the registration date.
+    const regAt = s.need(view, 'Data registrazione'), docAt = s.need(view, 'Data documento', { near: regAt });
+    const reg = digits(valueBelow(view, regAt)), doc = digits(valueBelow(view, docAt));
     if (doc.length !== 8 || reg.slice(-7) !== doc.slice(-7)) return `data registrazione (${reg}) diversa dalla data documento (${doc}).`;
     const button = s.need(view, 'Conferma', { near: s.need(view, 'Saldo conto') });
-    if (semaphore(button.c) === 'rosso') return 'il pulsante Conferma è rosso.';
-    const text = await readDocument(view);
-    if (text.length < 40) return 'non leggo la descrizione della fattura.';
-    const cost = text.replace(FIXED_TITLES, ' ').match(EXTRA_COSTS);
-    return cost ? `nella descrizione c’è "${cost[0]}": serve una riga a parte.` : '';
+    return semaphore(button.c) === 'rosso' ? 'il pulsante Conferma è rosso.' : '';
+  }
+  const difference = (view: ScreenView) => valueBelow(view, s.need(view, 'Differenza'), 34, 12, 95).replace(/\s/g, '');
+  const isZero = (diff: string) => /^[^\d]*0[.,]00$/.test(diff.replace(/[oO]/g, '0'));
+
+  /** Empty string = everything matches, the extra cost rows included. */
+  async function checkInvoice(view: ScreenView, company?: Company): Promise<string> {
+    const why = blocked(view);
+    if (why) return why;
+    const pages = await readDocument(view);
+    if (pages.join('').length < 40) return 'non leggo la descrizione della fattura.';
+    const costs = extraCosts(pages);
+    if (costs.why) return costs.why;
+    if (costs.trasporto && !company?.contoTrasporto) return 'ci sono spese di trasporto: scrivi il loro conto nella colonna "Conto trasporto" del foglio aziende.';
+    const own = [REGOLE_BASE.contoBollo, ...(company?.contoTrasporto ? [company.contoTrasporto] : [])];
+    if (costs.bollo) await addCostRow(STAMP, own[0], own);
+    if (costs.trasporto) await addCostRow(costs.trasporto, own[1], own);
+    return costs.bollo || costs.trasporto ? blocked(await s.settle()) : '';
+  }
+
+  /** Rows of the open invoice. The titles "Al" and "Gr" are too short to be read well: their place comes from the next column. */
+  function readAccounts(view: ScreenView) {
+    for (const imp of findAll(view.words, 'Imponibile')) {
+      const at = (re: RegExp) => view.words.filter((w) => Math.abs(w.y + w.h / 2 - imp.cy) < 9 && w.x > imp.x && re.test(w.t)).sort((a, b) => a.x - b.x)[0];
+      const vat = at(/^[il1]va$/i), con = at(/^con$/i), sott = at(/^s[o0]tt$/i), name = at(/^descrizione$/i);
+      if (!vat || !con || !sott || !name) continue;
+      const top = imp.y + imp.h + 2;
+      const rows = toRows(view.words, { x: 0, y: top, w: name.x + 300, h: s.need(view, 'Documento XML').y - top - 4 }).map((r) => {
+        const part = (a: number, b: number) => r.words.filter((w) => w.x + w.w / 2 >= a && w.x + w.w / 2 < b).map((w) => w.t).join(' ').trim();
+        return {
+          y: r.y, al: digits(part(imp.x - 70, imp.x - 10)), cents: amounts(part(imp.x - 10, vat.x + 7).replace(/\s/g, ''))[0] ?? null,
+          conto: [part(con.x - 44, con.x - 5), part(con.x - 5, sott.x - 6), part(sott.x - 6, name.x - 5)].map(digits).join('/'), descrizione: part(name.x - 5, name.x + 300),
+        };
+      });
+      return { rows, alX: imp.x - 52, amountX: imp.x + 60, groupX: con.x - 22 };
+    }
+    throw new Fermata('Non leggo le righe della fattura.');
+  }
+
+  /** New row with the cost on its own account, the same amount off the first row: the total stays the same. Nothing is saved before Conferma. */
+  async function addCostRow(amount: number, account: { numero: string; nome: string }, own: Array<{ numero: string; nome: string }>) {
+    const give = (why: string): never => { throw new Fermata(`Spesa da ${money(amount)} €: ${why} Sistemala, premi Conferma tu e dimmi "continua".`); };
+    const { rows, alX, amountX, groupX } = readAccounts(await s.settle());
+    const full = rows.filter((r) => r.cents !== null);
+    const there = full.find((r) => sameAccount(account, r));
+    if (there) { if (there.cents !== amount) give(`c’è già una riga sul conto ${account.numero} con un altro importo.`); return; }
+    if (full.some((r) => r.cents === amount)) give('c’è già una riga con questo importo su un altro conto.');
+    const main = full.filter((r) => !/cassa/i.test(r.descrizione) && !own.some((o) => sameAccount(o, r)));
+    const next = rows[rows.indexOf(full.at(-1)!) + 1];
+    if (main.length !== 1 || main[0] !== rows[0] || !main[0].al || main[0].cents! <= amount) give('non so da quale riga toglierla.');
+    if (!next || next.cents !== null) give('non vedo una riga libera.');
+    const rest = main[0].cents! - amount;
+    await s.clickAt(alX, next.y);
+    await s.typeTab(main[0].al);
+    await s.typeTab(money(amount));
+    await s.clickAt(groupX, next.y);
+    for (const n of account.numero.split('/')) await s.typeTab(n.trim());
+    await s.clickAt(amountX, main[0].y);
+    await s.typeTab(money(rest));
+    await s.waitFor((v) => {
+      const now = readAccounts(v).rows;
+      const row = now[rows.indexOf(next)];
+      return now[0].cents === rest && now[0].conto === rows[0].conto && row?.cents === amount && row.al === main[0].al && sameAccount(account, row) && isZero(difference(v));
+    }, `la riga da ${money(amount)} € sul conto ${account.numero} e Differenza 0,00. Non ho salvato: controlla le righe`, 6000);
+    opts.log(`Riga da ${money(amount)} € sul conto ${account.numero}, tolta dalla prima riga`);
   }
 
   /** The XML preview is longer than its box: from the top, down until it stops moving. */
-  async function readDocument(view: ScreenView): Promise<string> {
+  async function readDocument(view: ScreenView): Promise<string[]> {
     const tab = s.need(view, 'Documento XML'), foot = s.need(view, 'Saldo conto');
     const area: Rect = { x: s.need(view, 'Registrazione contabile').x - 20, y: tab.y + tab.h + 2, w: 1060, h: foot.y - tab.y - tab.h - 8 };
     const scroll = (direction: string, amount: number) => io.postBridgeAction('/action/scroll', {
       direction, amount, x: ((tab.cx) / view.width) * 1000, y: ((area.y + area.h / 2) / view.height) * 1000,
     });
     await scroll('up', 20);
-    let text = '', last = '';
+    const pages: string[] = [];
+    let last = '';
     for (let i = 0; i < 8; i++) {
       await s.sleep(250);
       const now = await s.settle();
       const part = toRows(now.words, area).map((r) => r.text).join('\n');
       if (part === last) break;
       const stamp = findText(now.words, 'Imposta bollo');
-      text += `${part}\n${stamp && /\d/.test(valueBelow(now, stamp)) ? 'bollo in fattura\n' : ''}`;
+      pages.push(stamp && /\d/.test(valueBelow(now, stamp)) ? `${part}\n${DECLARED_STAMP}` : part);
       last = part;
       await scroll('down', 3);
     }
-    return text;
+    return pages;
   }
 
   // ------------------------------------------------------------------ step 3: holes in the numbers
-  async function checkHoles(): Promise<string> {
+  /** The company in the window title: "Contabilità - AZIENDA: (00533) ROSSI". */
+  const titleCode = (v: ScreenView) => findAll(v.words, 'AZIENDA').map((h) => numberAfter(v, h)).find(Boolean)?.replace(/^0+/, '') || '';
+
+  function namedCompany(companies: Company[]): Company | undefined {
+    const about = opts.about || '';
+    if (!about) return undefined;
+    const scored = companies.map((c) => ({ c, score: digits(about) === c.codice ? 2 : similarity(c.nome.slice(0, Math.max(about.length, 4)), about) })).sort((a, b) => b.score - a.score);
+    if (!scored[0] || scored[0].score < 0.75) throw new Fermata(`Non trovo "${about}" nel foglio aziende. Dimmi il codice.`);
+    if (scored[1] && scored[0].score < 2 && scored[0].score - scored[1].score < 0.08) throw new Fermata(`"${about}" può essere ${scored[0].c.codice} ${scored[0].c.nome} o ${scored[1].c.codice} ${scored[1].c.nome}: dimmi il codice.`);
+    return scored[0].c;
+  }
+
+  /** Contabilità > Prima Nota > Gestione Prima Nota > company > VAT register, month, sales. Reads only: nothing to confirm. */
+  async function openRegister(company?: Company): Promise<ScreenView> {
     let view = await s.settle();
-    if (view.note?.id !== 'lista-prima-nota') {
-      throw new Fermata('Apri la lista: Prima Nota → Gestione Prima Nota → azienda → Registro IVA, mese, Vendite → Applica. Poi dimmi "continua".');
+    const right = (v: ScreenView) => {
+      const code = titleCode(v);
+      if (company && code !== company.codice) throw new Fermata(code
+        ? `In Contabilità è aperta l’azienda ${code}, non ${company.codice}. Chiudi la finestra Contabilità, lascia quella iniziale di e-Bridge e dimmi "continua".`
+        : 'Non leggo quale azienda è aperta in Contabilità.');
+      return v;
+    };
+    if (view.note?.id === 'lista-prima-nota') return right(view);
+    if (!company) throw new Fermata('Di quale azienda? Dimmi "controlla i buchi di" e il codice o il nome.');
+    if (view.note?.id === 'acquisizione') {
+      // The remote window title touches the top of the screen only in full screen: then the X in the corner is the one of this window.
+      const title = s.need(view, 'Acquisizione fatture attive da file');
+      if (title.cy > 32 || title.x > 60) throw new Fermata('Chiudi la finestra "Acquisizione fatture attive" e dimmi "continua".');
+      await s.clickAt(view.width - 28, title.cy);
+      view = await s.waitFor((v) => v.note?.id !== 'acquisizione', 'la chiusura delle fatture attive', 20_000);
     }
-    const head = s.need(view, 'Descrizione aggiuntiva');
-    await s.clickAt(head.cx, head.cy + 40);
-    await s.keys(['ctrl', 'home']);
-    const rows = new Map<number, { numero: number; protocollo: number }>();
-    for (let page = 0, last = ''; page < 400; page++) {
-      await s.sleep(200);
+    view = await openContabilita(view);
+    if (view.note?.id === 'contabilita') {
+      if (titleCode(view)) right(view);
+      if (!findText(view.words, 'Gestione Prima Nota')) {
+        // The big title, not the small "Imm. / Gest. Prima Nota" under it nor the menu above.
+        const menu = s.need(view, 'Gestione Contabile');
+        const tile = findAll(view.words, 'Prima Nota').find((h) => h.cy > menu.cy + 20);
+        if (!tile) throw new Fermata('Non vedo "Prima Nota" in Contabilità.');
+        await s.clickAt(tile.cx, tile.cy);
+        view = await s.waitFor((v) => !!findText(v.words, 'Gestione Prima Nota'), 'il menu Prima Nota');
+      }
+      const tile = s.need(view, 'Gestione Prima Nota');
+      await s.clickAt(tile.cx, tile.cy);
+      view = await s.waitFor((v) => v.note?.id === 'lista-aziende' || v.note?.id === 'filtri-prima-nota', 'la lista delle aziende', 30_000);
+    }
+    if (view.note?.id === 'lista-aziende') {
+      const search = s.need(view, 'Ricerca');
+      await s.clickAt(search.cx + 20, search.cy + 20);
+      await s.typeTab(company.codice);
       view = await s.settle();
-      const text = toRows(view.words, { x: head.x - 10, y: head.y + head.h, w: 420, h: view.height }).map((r) => r.text).join('\n');
-      if (text === last) break;
-      last = text;
-      for (const m of text.matchAll(/\d{8}\s*\S(\d{1,15})\s*P\w\.?\s*(\d+)/g)) rows.set(Number(m[2]), { numero: Number(m[1]), protocollo: Number(m[2]) });
-      await s.keys(['pagedown']);
+      const rows = toRows(view.words, { x: 0, y: s.need(view, 'Ragione sociale').y + 14, w: view.width, h: view.height });
+      const row = rows.find((r) => digits(r.words[0].t) === company.codice);
+      if (!row) throw new Fermata(`Non vedo ${company.codice} ${company.nome} nella lista delle aziende.`);
+      await s.clickAt(row.words[0].x + row.words[0].w / 2, row.y, true);
+      view = await s.waitFor((v) => v.note?.id === 'filtri-prima-nota', 'i filtri della prima nota', 30_000);
     }
-    if (rows.size < 2) throw new Fermata('Non leggo i numeri delle fatture in questa lista.');
-    const holes = findHoles([...rows.values()]);
-    return holes.length
-      ? `Lette ${rows.size} fatture. Mancano: ${holes.join(', ')}. Guarda in AdE se sono state inviate.`
-      : `Lette ${rows.size} fatture: nessun buco.`;
+    if (view.note?.id !== 'filtri-prima-nota') throw new Fermata('Apri Contabilità in e-Bridge e dimmi "continua".');
+    right(view);
+    const month = opts.today.getMonth();
+    for (let attempt = 0; ; attempt++) {
+      if (attempt === 2) throw new Fermata('I filtri della prima nota non restano scritti.');
+      const by = s.need(view, 'Filtra per');
+      if (attempt) await s.clickAt(by.cx, by.cy + 21);
+      for (const value of ['R', String(opts.today.getFullYear()), pad(month + 1), '2']) await s.typeTab(value);
+      view = await s.settle();
+      if (findText(view.words, 'Registro IVA Vendite') && findText(view.words, MONTHS[month])) break;
+    }
+    const apply = s.need(view, 'Applica');
+    await s.clickAt(apply.cx, apply.cy);
+    return right(await s.waitScreen('lista-prima-nota', 120_000));
+  }
+
+  type Numbered = { numero: number; protocollo: number };
+  const distances = (rows: Numbered[]) => new Set(rows.map((r) => r.numero - r.protocollo));
+
+  function readNumbers(view: ScreenView): { text: string; rows: Numbered[] } {
+    const head = s.need(view, 'Descrizione aggiuntiva');
+    const lines = toRows(view.words, { x: head.x - 10, y: head.y + head.h, w: 420, h: view.height }).map((r) => r.text);
+    const rows = lines.flatMap((line, i) => {
+      const m = line.match(/\d{8}\s*\S(\d{1,15})\s*P\w\.?\s*(\d+)/);
+      if (!m) return [];
+      // A narrow column cuts the protocol ("Pr51..."): the next line has it whole ("Prot. 5109 ...").
+      const whole = lines[i + 1]?.match(/^\s*Pr\w*\.?\s*(\d+)/)?.[1];
+      if (whole ? !whole.startsWith(m[2]) : /[.…]$/.test(line)) return [];
+      return [{ numero: Number(m[1]), protocollo: Number(whole || m[2]) }];
+    });
+    return { text: lines.join('\n'), rows };
+  }
+
+  /** First and last page. The pages between only if the distance number - protocol is not the same: there is a hole inside. */
+  async function readMonth(view: ScreenView): Promise<Numbered[]> {
+    const head = s.need(view, 'Descrizione aggiuntiva');
+    if (!readNumbers(view).rows.length) return [];
+    const go = async (...k: string[]) => { await s.keys(k); await s.sleep(200); return readNumbers(await s.settle()); };
+    await s.clickAt(head.cx, head.cy + 40);
+    const top = await go('ctrl', 'home'), end = await go('ctrl', 'end');
+    const rows = [...top.rows, ...end.rows];
+    if (top.text === end.text || distances(rows).size < 2) return rows;
+    let page = await go('ctrl', 'home');
+    for (let i = 0, last = ''; i < 400 && page.text !== last; i++) {
+      rows.push(...page.rows);
+      last = page.text;
+      page = await go('pagedown');
+    }
+    return rows;
+  }
+
+  async function checkHoles(company?: Company): Promise<string> {
+    let view = await openRegister(company);
+    const shown = MONTHS.findIndex((m) => findText(view.words, `Periodo IVA ${opts.today.getFullYear()} ${m}`));
+    const rows: Numbered[] = [];
+    let month = shown < 0 ? opts.today.getMonth() : shown;
+    const newest = month;
+    for (;;) {
+      rows.push(...await readMonth(view));
+      // Number = protocol: nothing is missing before this point.
+      if (shown < 0 || !month || (rows.length && Math.min(...distances(rows)) <= 0)) break;
+      month--;
+      // Twelve small buttons, all the same width: from the first and the last one.
+      const bar = s.need(view, 'Aggiorna visualizzazione');
+      const button = (re: RegExp) => view.words.find((w) => Math.abs(w.y + w.h / 2 - bar.cy) < 12 && re.test(w.t));
+      const jan = button(/^\W?[gc]en\b/i), dec = button(/^\W?d[il1][ce]\b/i);
+      if (!jan || !dec) throw new Fermata('Non vedo i pulsanti dei mesi.');
+      const x = (w: { x: number; w: number }) => w.x + w.w / 2;
+      await s.clickAt(x(jan) + ((x(dec) - x(jan)) * month) / 11, bar.cy);
+      view = await s.waitFor((v) => v.note?.id === 'lista-prima-nota' && !!findText(v.words, `Periodo IVA ${opts.today.getFullYear()} ${MONTHS[month]}`), `le fatture di ${MONTHS[month]}`, 60_000);
+    }
+    const seen = new Map(rows.map((r) => [r.protocollo, r]));
+    if (seen.size < 2) throw new Fermata('Non leggo i numeri delle fatture in questa lista.');
+    const holes = findHoles([...seen.values()]);
+    const what = `${company ? `${company.codice} ${company.nome}: ` : ''}controllato da ${MONTHS[month]} a ${MONTHS[newest]}`;
+    if (holes.length) return `${what}. Mancano: ${holes.join(', ')}. Guarda in AdE se sono state inviate.`;
+    return distances(rows).size > 1 ? `${what}. La distanza tra numero e protocollo cambia, ma non leggo dove: guarda tu.` : `${what}: nessun buco.`;
   }
 
   try {
-    if (opts.order === 'buchi') return { status: 'completed', message: await checkHoles() };
+    if (opts.order === 'buchi' && !opts.about) return { status: 'completed', message: await checkHoles() };
     const companies = await io.readCompanies();
     if (!companies.length) throw new Fermata('Collega il foglio Google delle aziende: pulsante "Foglio aziende".');
+    if (opts.order === 'buchi') return { status: 'completed', message: await checkHoles(namedCompany(companies)) };
     if (opts.order !== 'acquisizione' && !done('richieste')) await askInvoices(companies);
     if (opts.order !== 'richieste') await registerInvoices(companies);
     const failed = queue.filter((q) => q.status === 'failed');

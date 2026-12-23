@@ -38,10 +38,11 @@ export function createScreenDriver(io: ScreenIo, log: (message: string, ok?: boo
     if (!res.ok) throw new Fermata(`Comando non riuscito: ${res.error || path}`);
   };
 
-  async function look(): Promise<ScreenView> {
+  /** The bridge reads again only what changed. fresh = the whole window, when a text does not come out. */
+  async function look(fresh = false): Promise<ScreenView> {
     for (let attempt = 0; ; attempt++) {
       checkStop();
-      const res = await io.postBridgeAction('/screen/text', { title: WINDOW }, 25_000);
+      const res = await io.postBridgeAction('/screen/text', { title: WINDOW, fresh }, 25_000);
       if (res.ok && Array.isArray(res.words)) {
         const words = res.words as ScreenWord[];
         size = { width: Number(res.width) || size.width, height: Number(res.height) || size.height };
@@ -66,11 +67,11 @@ export function createScreenDriver(io: ScreenIo, log: (message: string, ok?: boo
   const typeTab = async (text: string) => { await act('/action/key-sequence', { steps: [{ text }, { keys: ['tab'] }] }); await io.sleep(150); };
 
   /** Known messages are answered as the map says. Returns the first normal screen. */
-  async function settle(): Promise<ScreenView> {
+  async function settle(fresh = false): Promise<ScreenView> {
     const deadline = now() + LONG_WAIT_MS;
     const tries = new Map<string, number>();
     for (;;) {
-      const view = await look();
+      const view = await look(fresh);
       const note = view.note;
       if (note?.tipo !== 'messaggio') return view;
       if (now() > deadline) throw new Fermata(`"${note.titolo}" è fermo da troppo tempo.`);
@@ -102,9 +103,10 @@ export function createScreenDriver(io: ScreenIo, log: (message: string, ok?: boo
   async function waitFor(test: (v: ScreenView) => boolean, what: string, ms = 12_000): Promise<ScreenView> {
     const end = now() + ms;
     for (;;) {
-      const view = await settle();
+      const late = now() > end;
+      const view = await settle(late);
       if (test(view)) return view;
-      if (now() > end) throw new Fermata(`Aspettavo: ${what}. Vedo: ${view.note?.titolo || 'una schermata che non conosco'}.`);
+      if (late) throw new Fermata(`Aspettavo: ${what}. Vedo: ${view.note?.titolo || 'una schermata che non conosco'}.`);
       await io.sleep(250);
     }
   }

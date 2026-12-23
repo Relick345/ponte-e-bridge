@@ -167,6 +167,12 @@ except Exception:
         except Exception:
             pass
 
+
+def _primary_monitor(sct) -> dict:
+    """Lo schermo principale parte sempre da 0,0. Con due schermi il primo dell'elenco puo' essere l'altro."""
+    return next((m for m in sct.monitors[1:] if m.get("left") == 0 and m.get("top") == 0), sct.monitors[1])
+
+
 # 1b. Identita app dedicata per la barra delle applicazioni Windows 10/11
 try:
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PonteEBridge.Desktop.v4")
@@ -217,7 +223,7 @@ def run_border_overlay(status_text: str) -> None:
     try:
         import mss as _mss_ov
         with _mss_ov.mss() as _sct:
-            m = _sct.monitors[1]
+            m = _primary_monitor(_sct)
             mon_left = int(m.get("left", 0))
             mon_top = int(m.get("top", 0))
             mon_w = int(m.get("width", 0))
@@ -280,7 +286,7 @@ import pyautogui
 import pyperclip
 import webview
 import xml.etree.ElementTree as ET
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.015
@@ -616,6 +622,7 @@ class DesktopBridgeApi:
         self._request = threading.local()  # .stops = the count when this HTTP request arrived
         self.ocr_lock = threading.Lock()
         self._ocr_proc = None
+        self._last_read = None
         self._uia_thread = threading.local()
         self.update_lock = threading.Lock()
         self.auth_lock = threading.Lock()
@@ -1214,7 +1221,7 @@ class DesktopBridgeApi:
         Unica fonte di verita condivisa tra cattura schermo, cursore, click Win32 e controlli Win32!"""
         try:
             with mss.mss() as sct:
-                mon = sct.monitors[1]
+                mon = _primary_monitor(sct)
                 return (
                     int(mon.get("left", 0)),
                     int(mon.get("top", 0)),
@@ -1391,7 +1398,7 @@ class DesktopBridgeApi:
     def capture_screen_jpeg(self, hd: bool = False, max_side_override: int = 0, quality_override: int = 0) -> dict:
         try:
             with mss.mss() as sct:
-                monitor = sct.monitors[1]
+                monitor = _primary_monitor(sct)
                 shot = sct.grab(monitor)
                 img = Image.frombytes("RGB", shot.size, shot.rgb)
                 mon_l = int(monitor.get("left", 0))
@@ -1448,7 +1455,7 @@ class DesktopBridgeApi:
                     ymin = max(0.0, 1000.0 - rad * 2.0)
 
             with mss.mss() as sct:
-                monitor = sct.monitors[1]
+                monitor = _primary_monitor(sct)
                 shot = sct.grab(monitor)
                 img = Image.frombytes("RGB", shot.size, shot.rgb)
 
@@ -2096,7 +2103,7 @@ class DesktopBridgeApi:
             r = max(l + 1.0, min(1000.0, l + float(width_n)))
             b = max(t + 1.0, min(1000.0, t + float(height_n)))
             with mss.mss() as sct:
-                monitor = sct.monitors[1]
+                monitor = _primary_monitor(sct)
                 shot = sct.grab(monitor)
                 img = Image.frombytes("RGB", shot.size, shot.rgb)
             ow, oh = img.size
@@ -2175,7 +2182,7 @@ class DesktopBridgeApi:
             raise RuntimeError(str(res.get("error") or "lettura fallita"))
         return res
 
-    def read_screen_text(self, title_query: str = "") -> dict:
+    def read_screen_text(self, title_query: str = "", fresh: bool = False) -> dict:
         """Tutte le parole visibili in una finestra (anche dentro Remote Desktop) con la posizione in pixel dello
         schermo e il colore di sfondo: e' cosi' che l'automazione riconosce la schermata e i semafori."""
         with self.ocr_lock:
@@ -2189,6 +2196,8 @@ class DesktopBridgeApi:
                     if int(match.get("hwnd") or 0) != int(self._get_foreground_info().get("hwnd") or 0):
                         return {"ok": False, "notForeground": True, "error": f"'{title_query}' non e' in primo piano."}
                     rect = self._hwnd_rect_norm(int(match.get("hwnd") or 0))
+                    if rect is None:
+                        return {"ok": False, "error": f"'{title_query}' e' sull'altro schermo: spostalo su quello principale."}
                 img = self._grab_primary()
                 sw, sh = img.size
                 left, top, right, bottom = 0, 0, sw, sh
@@ -2196,34 +2205,90 @@ class DesktopBridgeApi:
                     left, top = int(rect["left"] * sw / 1000), int(rect["top"] * sh / 1000)
                     right = min(sw, int((rect["left"] + rect["width"]) * sw / 1000))
                     bottom = min(sh, int((rect["top"] + rect["height"]) * sh / 1000))
-                # Caratteri piccoli: ingrandimento 2x, a fette verticali sovrapposte (il lettore ha un lato massimo).
-                words = []
-                step, overlap = 1050, 220
-                x0 = left
-                while True:
-                    x1 = min(right, x0 + step + overlap)
-                    tile = img.crop((x0, top, x1, bottom))
-                    # 2560: alcuni Windows rifiutano immagini oltre 2600 pixel di lato.
-                    k = min(2.0, 2560.0 / max(tile.size))
-                    tile = tile.resize((int(tile.size[0] * k), int(tile.size[1] * k)), Image.Resampling.LANCZOS)
-                    lo = x0 + (overlap / 2 if x0 > left else -1)
-                    hi = x1 - overlap / 2 if x1 < right else right + 1
-                    for text, x, y, w, h in self._ocr_image(tile):
-                        wx, wy, ww, wh = x0 + x / k, top + y / k, w / k, h / k
-                        if lo <= wx + ww / 2 < hi:
-                            words.append({"t": text, "x": round(wx), "y": round(wy), "w": round(ww), "h": round(wh)})
-                    if x1 >= right:
-                        break
-                    x0 += step
-                for wd in words:
-                    wd["c"] = self._main_color(img, wd["x"] - 2, wd["y"] - 2, wd["x"] + wd["w"] + 2, wd["y"] + wd["h"] + 2)
+                if fresh:
+                    self._last_read = None
+                words = self._read_changes(img, (left, top, right, bottom))
                 return {"ok": True, "words": words, "width": sw, "height": sh}
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
+    def _read_changes(self, img, box: tuple) -> list:
+        """Rilegge solo i rettangoli cambiati dall'ultima volta: un campo scritto costa pochi centesimi, non una finestra intera."""
+        shot = img.crop(box)
+        last, self._last_read = self._last_read, None
+        if not last or last[0] != box:
+            words = self._read_region(img, box, box)
+            self._last_read = (box, shot, words)
+            return words
+        _, old_shot, words = last
+        # Soglia: Remote Desktop comprime, e un pixel appena diverso non e' un testo nuovo.
+        diff = ImageChops.difference(shot, old_shot).point(lambda v: 255 if v > 24 else 0)
+        areas = []
+        w, h = shot.size
+        for y in range(0, h, 24):
+            hit = diff.crop((0, y, w, min(h, y + 24))).getbbox()
+            if hit:
+                areas.append([box[0] + hit[0] - 10, box[1] + y + hit[1] - 6, box[0] + hit[2] + 10, box[1] + y + hit[3] + 6])
+        meets = lambda a, b: a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+        grown = True
+        while grown:  # mai tagliare una parola a meta', mai due rettangoli sovrapposti
+            grown = False
+            merged = []
+            for a in areas:
+                for wd in words:
+                    r = (wd["x"] - 3, wd["y"] - 3, wd["x"] + wd["w"] + 3, wd["y"] + wd["h"] + 3)
+                    if meets(a, r) and (r[0] < a[0] or r[1] < a[1] or r[2] > a[2] or r[3] > a[3]):
+                        a = [min(a[0], r[0]), min(a[1], r[1]), max(a[2], r[2]), max(a[3], r[3])]
+                        grown = True
+                same = next((m for m in merged if meets(m, a)), None)
+                if same:
+                    same[:] = [min(same[0], a[0]), min(same[1], a[1]), max(same[2], a[2]), max(same[3], a[3])]
+                    grown = True
+                else:
+                    merged.append(a)
+            areas = merged
+        areas = [(max(box[0], a[0]), max(box[1], a[1]), min(box[2], a[2]), min(box[3], a[3])) for a in areas]
+        if sum((a[2] - a[0]) * (a[3] - a[1]) for a in areas) > w * h * 0.6:
+            words = self._read_region(img, box, box)
+            self._last_read = (box, shot, words)
+            return words
+        for a in areas:
+            words = [wd for wd in words if not meets(a, (wd["x"], wd["y"], wd["x"] + wd["w"], wd["y"] + wd["h"]))] + self._read_region(img, a, box)
+            old_shot.paste(img.crop(a), (a[0] - box[0], a[1] - box[1]))
+        self._last_read = (box, old_shot, words)
+        return words
+
+    def _read_region(self, img, area: tuple, window: tuple) -> list:
+        # Con un po' di contorno il lettore trova meglio le righe (e rifiuta immagini sotto i 40 pixel). Le parole fuori area si scartano.
+        left, top = max(window[0], area[0] - 40), max(window[1], area[1] - 40)
+        right, bottom = min(window[2], area[2] + 40), min(window[3], area[3] + 40)
+        # Caratteri piccoli: ingrandimento 2x, a fette verticali sovrapposte (il lettore ha un lato massimo).
+        words = []
+        step, overlap = 1050, 220
+        x0 = left
+        while True:
+            x1 = min(right, x0 + step + overlap)
+            tile = img.crop((x0, top, x1, bottom))
+            # 2560: alcuni Windows rifiutano immagini oltre 2600 pixel di lato.
+            k = min(2.0, 2560.0 / max(tile.size))
+            tile = tile.resize((int(tile.size[0] * k), int(tile.size[1] * k)), Image.Resampling.LANCZOS)
+            lo = x0 + (overlap / 2 if x0 > left else -1)
+            hi = x1 - overlap / 2 if x1 < right else right + 1
+            for text, x, y, w, h in self._ocr_image(tile):
+                wx, wy, ww, wh = x0 + x / k, top + y / k, w / k, h / k
+                cy = wy + wh / 2
+                if lo <= wx + ww / 2 < hi and area[0] <= wx + ww / 2 <= area[2] and area[1] <= cy <= area[3]:
+                    words.append({"t": text, "x": round(wx), "y": round(wy), "w": round(ww), "h": round(wh)})
+            if x1 >= right:
+                break
+            x0 += step
+        for wd in words:
+            wd["c"] = self._main_color(img, wd["x"] - 2, wd["y"] - 2, wd["x"] + wd["w"] + 2, wd["y"] + wd["h"] + 2)
+        return words
+
     def _grab_primary(self):
         with mss.mss() as sct:
-            shot = sct.grab(sct.monitors[1])
+            shot = sct.grab(_primary_monitor(sct))
             return Image.frombytes("RGB", shot.size, shot.rgb)
 
     @staticmethod
@@ -4614,7 +4679,7 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/screen/text":
-                self._send_json(200, api.read_screen_text(str(body.get("title") or "")))
+                self._send_json(200, api.read_screen_text(str(body.get("title") or ""), bool(body.get("fresh"))))
             elif route == "/screen/boxes":
                 res = api.read_check_boxes(
                     int(body.get("x", 0)), int(body.get("y", 0)), int(body.get("w", 0)), int(body.get("h", 0)), int(body.get("colorX", 0))
