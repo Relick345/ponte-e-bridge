@@ -564,6 +564,10 @@ await (async () => {
     check('caselle: trovate, e spuntata solo la seconda', r.boxes?.ok && r.boxes.boxes.map((b: { on: boolean }) => b.on).join() === 'false,true', JSON.stringify(r.boxes));
     check('testo a fette: parola sul bordo una volta sola, sotto il limite di Windows', r.text?.words?.length === 1 && r.text.words[0].x === 1100 && r.text.words[0].y === 100 && r.text.tiles.flat().every((n: number) => n <= 2600), JSON.stringify(r.text));
     check('la scheda "Ponte FatturaPA" in Chrome non è scambiata per l app', r.self?.studio_tab === false && r.self.pages_tab === false && r.self.app_mode === true && r.self.exe === true, JSON.stringify(r.self));
+    const st = r.stop || {};
+    const cut = (x: { ok: boolean; chars: number; keys: string[] } | undefined, n: number) => x?.ok === false && x.chars === n && !x.keys.includes('enter') && !x.keys.includes('tab');
+    check('stop: taglia la scritta a metà e non preme Invio', cut(st.type, 3) && cut(st.last_char, 10) && cut(st.sequence, 3), JSON.stringify(st));
+    check('stop: scarta la coda, non clicca, e il comando dopo funziona', st.queued === 'scartata' && st.click?.join() === 'false,0' && st.after?.ok && st.after.chars === 10 && st.after.keys.at(-1) === 'enter', JSON.stringify(st));
     check('secondo tentativo in RDP: appunti', r.rdp_paste?.join(' ') === 'end shift+home backspace copy:100,00 ctrl+v tab', JSON.stringify(r.rdp_paste));
   } finally {
     rmSync(dir, { recursive: true, force: true });

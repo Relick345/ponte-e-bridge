@@ -52,6 +52,7 @@ page = [ctl("Cerca", "Button", 300, 400), ctl("Totale", "Text", 300, 500), ctl("
 kept = api._rank_controls(bar + page, (0, 80, 500, 1000), 45)
 out["rank"] = {"n": len(kept), "names": [c["text"] for c in kept if c["y"] > 80], "ids": len({c["id"] for c in kept})}
 
+real_unicode = api._send_unicode_text
 api._send_unicode_text = lambda v, char_delay=0: keys.append(f"unicode:{v}")
 api._focused_control_type_id = lambda: 0
 api._get_foreground_info = lambda: {"processName": "mstsc.exe"}
@@ -130,4 +131,42 @@ tiles = []
 api._grab_primary = lambda: FakeImage([[255] * 1920] * 1080)
 api._ocr_image = lambda img: tiles.append(img.size) or ([["Conferma", 2 * 1100, 200, 100, 20]] if len(tiles) == 1 else [["Conferma", 2 * 50, 200, 100, 20]])
 out["text"] = {**api.read_screen_text(""), "tiles": tiles}
+# Stop: cuts the text half way, never presses Enter, drops what was queued, and the next command works.
+api._send_unicode_text = real_unicode
+api._get_foreground_info = lambda: {"processName": "mstsc.exe"}
+api._focused_control_type_id = lambda: 0
+sent = ctypes.windll.user32.SendInput
+
+
+def stop_after(n, fn):
+    """Like one HTTP request, with the stop arriving after n characters."""
+    api._request.stops = api.stops
+    sent.reset_mock()
+    sent.side_effect = lambda *a: api.abort_actions() if sent.call_count == n else None
+    keys.clear()
+    res = fn()
+    return {"ok": res["ok"], "chars": sent.call_count, "keys": list(keys)}
+
+
+typing = lambda: api.execute_type("ABCDEFGHIJ", True, False, True)
+out["stop"] = {
+    "type": stop_after(3, typing),
+    "last_char": stop_after(10, typing),
+    "sequence": stop_after(3, lambda: api.execute_key_sequence([{"text": "ABCDEFGHIJ"}, {"keys": ["tab"]}])),
+    "after": stop_after(0, typing),
+}
+api._request.stops = api.stops
+api.abort_actions()  # pressed while this one was waiting its turn
+mouse = []
+api._win32_mouse_event = mouse.append
+try:
+    api.execute_click(500, 500)
+    out["stop"]["queued"] = "partita"
+except app.ActionStopped:
+    out["stop"]["queued"] = "scartata"
+api._request.stops = api.stops
+api._win32_move_physical = lambda *a, **k: api.abort_actions()  # pressed while the mouse travels
+api._ensure_self_not_covering = lambda *a: False
+api._norm_to_px = lambda x, y: (int(x), int(y))
+out["stop"]["click"] = [api.execute_click(500, 500)["ok"], len(mouse)]
 print(json.dumps(out))
