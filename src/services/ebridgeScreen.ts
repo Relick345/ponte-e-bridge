@@ -34,6 +34,7 @@ export function createScreenDriver(io: ScreenIo, log: (message: string, ok?: boo
   const act = async (path: string, payload: Record<string, unknown>) => {
     checkStop();
     const res = await io.postBridgeAction(path, { speed, ...payload }, 8000);
+    checkStop(); // a command cut by Stop is a pause, not an error
     if (!res.ok) throw new Fermata(`Comando non riuscito: ${res.error || path}`);
   };
 

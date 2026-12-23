@@ -1583,7 +1583,7 @@ export async function runAutonomousDesktopLoop(
     let actions = 0;
     const io = {
       sleep: deps.sleep,
-      shouldStop: () => callbacks.shouldStopOrPause() !== 'none',
+      shouldStop: isInterrupted,
       postBridgeAction: (path: string, payload: Record<string, unknown>, timeoutMs?: number) => {
         if (path.startsWith('/action/')) actions++;
         return deps.postBridgeAction(path, payload, timeoutMs);

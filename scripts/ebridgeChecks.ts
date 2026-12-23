@@ -253,6 +253,21 @@ export async function checkEbridge(check: (name: string, ok: boolean, detail?: s
   const step3 = await order(step2.checkpoint, true);
   check('e-Bridge nell’agente: ordine a voce, zero AI, due OK e finisce', step1.status === 'awaiting_confirm' && !!step1.checkpoint.pendingSaveTarget && step2.status === 'awaiting_confirm' && step3.status === 'completed' && live.done.join() === '602/7' && aiCalls === 0, `${step1.summary} | ${step2.summary} | ${step3.summary}`);
 
+  // Pause cuts the command in flight; a quick "continua" clears the signal, but the old run must still end.
+  const cut = new AbortController();
+  const cutShop = shop();
+  const cutBridge = cutShop.io([]);
+  let sentAfter = 0;
+  const cutRun = await runAutonomousDesktopLoop(
+    { ...step1.checkpoint, pendingSaveTarget: null, queueState: [], status: 'running' }, { shouldStopOrPause: () => 'none', abortSignal: cut.signal, getRequireSaveConfirm: () => false, onCheckpointUpdate: () => {}, onActionLog: () => {} } as unknown as Parameters<typeof runAutonomousDesktopLoop>[1], '',
+    { sleep: async () => {}, saveCheckpoint: () => {}, postBridgeAction: async (path, body) => {
+      if (cut.signal.aborted) sentAfter++;
+      if (path === '/files/read') return { ok: true, cells: { A1: 'Codice', B1: 'Ragione sociale', A2: '602', B2: 'BETA PROVA SRL' } };
+      if (path === '/action/click') { cut.abort(); return { ok: false, error: 'Operazione interrotta dall’utente.' }; }
+      return path === '/windows/lower-self' ? { ok: true } : cutBridge.postBridgeAction(path, body);
+    } });
+  check('e-Bridge: pausa a metà comando, si ferma e non manda altro', cutRun.status === 'paused' && sentAfter === 0 && !cutShop.done.length, `${cutRun.status} ${sentAfter} ${cutRun.summary}`);
+
   const stamp = shop();
   stamp.ditte[0].fatture[1].testo = 'Prestazione professionale di ottobre con bollo a carico del cliente';
   const stopped = await run(stamp, 'acquisizione', excel.slice(0, 1));
