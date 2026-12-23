@@ -129,9 +129,11 @@ Ponte e-Bridge — App Desktop Windows (.exe) Standalone + Auto-Updater + Contro
     POST /action/keys           -> Tab, scorciatoie Windows / Remote Desktop (con blocco anti-autochiusura Alt+F4)
     POST /action/type           -> Ctrl+A + Ctrl+V (preserva accenti italiani) + Tab opzionale
     POST /action/scroll         -> scorrimento rotella mouse su/giu
+    POST /action/abort          -> ferma subito scrittura, tasti e click in corso o in coda
     POST /overlay               -> attiva/disattiva bordo blu Win32 click-through su tutto il monitor
 """
 import base64
+import contextlib
 import ctypes
 import io
 import json
@@ -600,12 +602,18 @@ class DesktopJsBridge:
         return self._api.control_window(action)
 
 
+class ActionStopped(Exception):
+    pass
+
+
 class DesktopBridgeApi:
     def __init__(self) -> None:
         self.cfg = load_config()
         self.overlay_proc = None
         self.stop_event = threading.Event()
         self.action_lock = threading.Lock()
+        self.stops = 0  # how many times the user pressed stop
+        self._request = threading.local()  # .stops = the count when this HTTP request arrived
         self.ocr_lock = threading.Lock()
         self._ocr_proc = None
         self._uia_thread = threading.local()
@@ -1329,6 +1337,7 @@ class DesktopBridgeApi:
 
         self._win32_move_physical(px, py, duration=move_duration)
         time.sleep(0.024)
+        self._check_stop()  # last moment before the button goes down
         if right_click:
             self._win32_mouse_event(MOUSEEVENTF_RIGHTDOWN)
             time.sleep(0.016)
@@ -2449,6 +2458,28 @@ class DesktopBridgeApi:
             pass
         return False
 
+    def abort_actions(self) -> dict:
+        """Ferma l'azione in corso e quelle gia in coda. Quelle che arrivano dopo partono normalmente."""
+        self.stops += 1
+        return {"ok": True}
+
+    def _check_stop(self) -> None:
+        if getattr(self._request, "stops", self.stops) != self.stops:
+            raise ActionStopped("Fermato dall'utente: il testo puo essere scritto a meta, niente confermato.")
+
+    def _pause(self, seconds: float) -> None:
+        self._check_stop()
+        while seconds > 0:
+            time.sleep(min(seconds, 0.05))
+            seconds -= 0.05
+            self._check_stop()
+
+    @contextlib.contextmanager
+    def _action(self):
+        with self.action_lock:
+            self._check_stop()
+            yield
+
     def _send_unicode_text(self, text: str, char_delay: float = 0.008) -> None:
         """Digita qualsiasi carattere Unicode/italiano (àèéìòù€) via Win32 SendInput KEYEVENTF_UNICODE.
         Funziona anche dentro Remote Desktop quando gli appunti (clipboard) sono disabilitati!"""
@@ -2493,6 +2524,7 @@ class DesktopBridgeApi:
         user32 = ctypes.windll.user32
         s = str(text or "")
         for ch in s:
+            self._check_stop()
             if ch == "\\n":
                 pyautogui.press("enter")
                 continue
@@ -2514,6 +2546,7 @@ class DesktopBridgeApi:
                 user32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(INPUT))
             if char_delay > 0:
                 time.sleep(char_delay)
+        self._check_stop()  # before the caller presses Enter or Tab
 
     def execute_move(
         self,
@@ -2522,7 +2555,7 @@ class DesktopBridgeApi:
         speed: str = "",
     ) -> dict:
         """Sposta il cursore in modo fluido su (x_norm, y_norm) SENZA cliccare (hover menu / puntamento Salva)."""
-        with self.action_lock:
+        with self._action():
             try:
                 prof = self._get_speed_profile(speed)
                 px, py = self._norm_to_px(x_norm, y_norm)
@@ -2545,7 +2578,7 @@ class DesktopBridgeApi:
         speed: str = "",
         triple_click: bool = False,
     ) -> dict:
-        with self.action_lock:
+        with self._action():
             try:
                 prof = self._get_speed_profile(speed)
                 px, py = self._norm_to_px(x_norm, y_norm)
@@ -3084,7 +3117,7 @@ class DesktopBridgeApi:
         return "disconnected", buttons[0] if len(buttons) == 1 else None
 
     def recover_rdp_connection(self):
-        with self.action_lock:
+        with self._action():
             state, retry = self._rdp_connection_dialog()
             if state != "disconnected" or not retry:
                 return {"ok": True, "state": state, "retried": False}
@@ -3184,7 +3217,7 @@ class DesktopBridgeApi:
             return {"ok": False, "error": str(exc)}
 
     def execute_keys(self, keys: list, repeat: int = 1, speed: str = "") -> dict:
-        with self.action_lock:
+        with self._action():
             try:
                 normalized = [
                     KEY_ALIASES.get(str(k).strip().lower(), str(k).strip().lower())
@@ -3223,7 +3256,7 @@ class DesktopBridgeApi:
                     else:
                         pyautogui.hotkey(*normalized, interval=hk_interval)
                     if idx < reps - 1:
-                        time.sleep(prof["key_gap"])
+                        self._pause(prof["key_gap"])
                 return {"ok": True, "keys": normalized, "repeat": reps}
             except pyautogui.FailSafeException:
                 self.stop_blue_border()
@@ -3234,7 +3267,7 @@ class DesktopBridgeApi:
     def execute_key_sequence(self, steps: list, speed: str = "") -> dict:
         """TURBO: esegue una catena rapida di scorciatoie + testi Unicode in una singola chiamata atomica
         (es. Ctrl+L -> URL -> Invio, oppure F2 -> Down -> Invio su Buffetti e-Bridge) mantenendo tutte le protezioni."""
-        with self.action_lock:
+        with self._action():
             try:
                 if not isinstance(steps, list) or not steps:
                     return {"ok": False, "error": "Sequenza tasti vuota."}
@@ -3244,7 +3277,7 @@ class DesktopBridgeApi:
                 fg = self._get_foreground_info()
                 if fg.get("isSelf"):
                     self.lower_self_behind()
-                    time.sleep(0.07)
+                    self._pause(0.07)
                     fg = self._get_foreground_info()
 
                 executed = 0
@@ -3274,7 +3307,7 @@ class DesktopBridgeApi:
                             else:
                                 pyautogui.hotkey(*normalized, interval=hk_interval)
                             if r_idx < reps - 1:
-                                time.sleep(prof["key_gap"])
+                                self._pause(prof["key_gap"])
                         executed += 1
                     elif isinstance(raw_text, str) and raw_text != "":
                         self._send_unicode_text(raw_text, char_delay=char_delay)
@@ -3285,7 +3318,7 @@ class DesktopBridgeApi:
                         w_sec = max(0.015, min(1.5, float(wait_ms) / 1000.0))
                     else:
                         w_sec = max(0.02, prof["key_gap"])
-                    time.sleep(w_sec)
+                    self._pause(w_sec)
 
                 return {"ok": True, "executed": executed}
             except pyautogui.FailSafeException:
@@ -3299,7 +3332,7 @@ class DesktopBridgeApi:
         denied = {"ok": False, "error": "Portale HTTPS AdE o campo credenziale non verificabile: verifica il login sul PC."}
         if name not in ("ade_user", "ade_password", "ade_pin") or not value:
             return denied
-        with self.action_lock:
+        with self._action():
             try:
                 fg = self._get_foreground_info()
                 hwnd = fg.get("hwnd")
@@ -3367,13 +3400,13 @@ class DesktopBridgeApi:
         excel_safe: bool = True,
         force_paste: bool = False,
     ) -> dict:
-        with self.action_lock:
+        with self._action():
             try:
                 prof = self._get_speed_profile(speed)
                 fg = self._get_foreground_info()
                 if fg.get("isSelf"):
                     self.lower_self_behind()
-                    time.sleep(0.08)
+                    self._pause(0.08)
                     fg = self._get_foreground_info()
                 is_excel = bool(excel_safe and fg.get("isExcel"))
                 is_browser = bool(fg.get("isBrowser"))
@@ -3390,19 +3423,19 @@ class DesktopBridgeApi:
                     # Usa Delete (svuota SOLO la cella selezionata) -> F2 (modifica in cella) -> incolla/Unicode!
                     if replace_existing:
                         pyautogui.press("delete")
-                        time.sleep(prof["key_gap"])
+                        self._pause(prof["key_gap"])
                     should_unicode = bool(use_unicode or is_browser)
                     if val != "":
                         if not is_browser:
                             pyautogui.press("f2")
-                            time.sleep(prof["key_gap"])
+                            self._pause(prof["key_gap"])
                         if should_unicode:
                             self._send_unicode_text(val, char_delay=char_delay)
                         else:
                             pyperclip.copy(val)
-                            time.sleep(0.018)
+                            self._pause(0.018)
                             pyautogui.hotkey("ctrl", "v")
-                        time.sleep(prof["paste_gap"])
+                        self._pause(prof["paste_gap"])
                     if press_enter:
                         pyautogui.press("enter")
                     elif press_tab_after:
@@ -3417,7 +3450,7 @@ class DesktopBridgeApi:
                 field_selected = bool(replace_existing and self._select_field_text(fg, prof["key_gap"]))
                 if field_selected:
                     pyautogui.press("backspace")
-                    time.sleep(max(0.018, prof["key_gap"] * 0.55))
+                    self._pause(max(0.018, prof["key_gap"] * 0.55))
                 elif replace_existing and is_browser:
                     # Fuori da un campo ogni lettera e' una scorciatoia della pagina: meglio fermarsi e dirlo.
                     return {"ok": False, "focusMissed": True, "error": "Il click non e' finito in un campo di testo: niente scritto."}
@@ -3431,9 +3464,9 @@ class DesktopBridgeApi:
                     self._send_unicode_text(val, char_delay=char_delay)
                 elif val != "":
                     pyperclip.copy(val)
-                    time.sleep(0.35 if is_rdp else 0.018)
+                    self._pause(0.35 if is_rdp else 0.018)
                     pyautogui.hotkey("ctrl", "v")
-                time.sleep(prof["paste_gap"])
+                self._pause(prof["paste_gap"])
 
                 if press_enter:
                     pyautogui.press("enter")
@@ -3463,7 +3496,7 @@ class DesktopBridgeApi:
     ) -> dict:
         """Modifica una singola cella di Excel Desktop, Excel Online (browser), Google Sheets o Calc (locale o dentro RDP) al 100%!
         Usa coordinate fisiche 1:1 Win32 SetCursorPos + SendInput (perfetto su monitor 2K/4K/DPI)."""
-        with self.action_lock:
+        with self._action():
             try:
                 user32 = ctypes.windll.user32
                 prof = self._get_speed_profile(speed)
@@ -3478,14 +3511,14 @@ class DesktopBridgeApi:
                     target_root = self._get_root_hwnd_at(px, py)
 
                     self._win32_click_at(px, py, double_click=False, right_click=False, move_duration=prof["move"])
-                    time.sleep(max(0.09, prof["settle"]))
+                    self._pause(max(0.09, prof["settle"]))
 
                     # Se la finestra sotto (px,py) NON era in primo piano, il primo click l'ha solo attivata:
                     # un secondo click garantisce che la cella specifica sia davvero selezionata!
                     if target_root and target_root != fg_before:
-                        time.sleep(max(0.10, prof["settle"]))
+                        self._pause(max(0.10, prof["settle"]))
                         self._win32_click_at(px, py, double_click=False, right_click=False, move_duration=0.01)
-                        time.sleep(max(0.09, prof["settle"]))
+                        self._pause(max(0.09, prof["settle"]))
 
                 fg_after = self._get_foreground_info()
                 is_browser = bool(fg_after.get("isBrowser"))
@@ -3500,33 +3533,33 @@ class DesktopBridgeApi:
                     and (is_desktop_excel or (not is_browser and x_norm is None))
                 ):
                     pyautogui.hotkey("ctrl", "g")
-                    time.sleep(max(0.14, prof["settle"] * 1.4))
+                    self._pause(max(0.14, prof["settle"] * 1.4))
                     self._send_unicode_text(ref, char_delay=0.006)
-                    time.sleep(prof["key_gap"])
+                    self._pause(prof["key_gap"])
                     pyautogui.press("enter")
-                    time.sleep(max(0.10, prof["settle"]))
+                    self._pause(max(0.10, prof["settle"]))
 
                 # Svuota SOLO questa singola cella (sicuro su Excel Desktop, Online, Sheets, RDP!)
                 pyautogui.press("delete")
-                time.sleep(prof["key_gap"])
+                self._pause(prof["key_gap"])
 
                 should_unicode = bool(use_unicode or is_browser)
                 if val != "":
                     if not is_browser:
                         pyautogui.press("f2")
-                        time.sleep(max(0.05, prof["key_gap"]))
+                        self._pause(max(0.05, prof["key_gap"]))
                     if should_unicode:
                         char_gap = 0.008 if prof["name"] == "safe" else 0.003 if prof["name"] == "fast" else 0.005
                         self._send_unicode_text(val, char_delay=char_gap)
                     else:
                         pyperclip.copy(val)
-                        time.sleep(0.025)
+                        self._pause(0.025)
                         pyautogui.hotkey("ctrl", "v")
-                    time.sleep(prof["paste_gap"])
+                    self._pause(prof["paste_gap"])
 
                 if ck in ("enter", "tab", "down", "up", "left", "right"):
                     pyautogui.press(ck)
-                    time.sleep(prof["key_gap"])
+                    self._pause(prof["key_gap"])
 
                 return {
                     "ok": True,
@@ -3556,7 +3589,7 @@ class DesktopBridgeApi:
         MOUSEEVENTF_LEFTUP = 0x0004
         MOUSEEVENTF_RIGHTDOWN = 0x0008
         MOUSEEVENTF_RIGHTUP = 0x0010
-        with self.action_lock:
+        with self._action():
             down_flag = MOUSEEVENTF_RIGHTDOWN if str(button or "left").lower() == "right" else MOUSEEVENTF_LEFTDOWN
             up_flag = MOUSEEVENTF_RIGHTUP if str(button or "left").lower() == "right" else MOUSEEVENTF_LEFTUP
             try:
@@ -3593,7 +3626,7 @@ class DesktopBridgeApi:
     ) -> dict:
         """Verifica programmatica Read-Back: legge il testo esatto contenuto in una cella/campo tramite Ctrl+C
         preservando gli appunti precedenti dell'utente (coordinate fisiche Win32 2K/4K)."""
-        with self.action_lock:
+        with self._action():
             prev_clip = None
             try:
                 prof = self._get_speed_profile(speed)
@@ -3657,7 +3690,7 @@ class DesktopBridgeApi:
 
     def execute_scroll(self, direction: str = "down", amount: int = 4, x_norm=None, y_norm=None) -> dict:
         """Scroll fluido e mirato verticale (up/down) o orizzontale (left/right) esattamente sul riquadro (x, y)."""
-        with self.action_lock:
+        with self._action():
             try:
                 if x_norm is not None and y_norm is not None:
                     px, py = self._norm_to_px(float(x_norm), float(y_norm))
@@ -4422,6 +4455,16 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
         def do_POST(self):
             parsed = urllib.parse.urlsplit(self.path)
             route = parsed.path
+            if route == "/action/abort":
+                self._send_json(200, api.abort_actions())
+                return
+            api._request.stops = api.stops
+            try:
+                self._handle_post(route)
+            except ActionStopped as exc:
+                self._send_json(409, {"ok": False, "error": str(exc)})
+
+        def _handle_post(self, route: str):
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")

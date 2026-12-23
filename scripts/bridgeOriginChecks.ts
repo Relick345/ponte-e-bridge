@@ -9,7 +9,7 @@ import ast, http.client, json, mimetypes, os, socket, sys, threading, time, urll
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NAMES = {'LOCAL_HOSTNAMES', 'ALLOWED_WEB_ORIGINS', 'BRIDGE_HOST', 'ThreadingHTTPServerV6', '_url_origin',
-         '_is_allowed_origin', '_is_local_host_header', 'start_local_http_servers'}
+         '_is_allowed_origin', '_is_local_host_header', 'ActionStopped', 'start_local_http_servers'}
 def name_of(n):
     return n.targets[0].id if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) else getattr(n, 'name', '')
 tree = ast.parse(sys.stdin.read())
@@ -19,11 +19,16 @@ assert {name_of(n) for n in nodes} == NAMES
 class DesktopBridgeApi:
     cfg = {'api_server_url': 'https://Studio.example.com:443/app/'}
     clicks = 0
+    stops = 0
+    _request = threading.local()
     auth = []
     def _release_thread_uia(self): pass
     def get_runtime_info(self): return {'ok': True}
     def execute_click(self, *a):
         self.clicks += 1
+        return {'ok': True}
+    def abort_actions(self):
+        self.stops += 1
         return {'ok': True}
     def start_desktop_google_auth(self): return {'ok': True, 'state': 's'}
     def complete_desktop_google_auth(self, **kw):
@@ -71,6 +76,8 @@ res['rebinding'] = [req('GET', '/desktop/config', None, f'evil.example:{port}'),
                     req('POST', '/action/click', local, f'evil.example:{port}'),
                     req('POST', '/action/click', f'http://evil.example:{port}', f'evil.example:{port}')]
 res['clicksTotal'] = api.clicks
+res['abort'] = [req('POST', '/action/abort', 'https://evil.example')['status'], api.stops,
+                req('POST', '/action/abort', local)['status'], api.stops]
 res['native'] = [req('GET', '/desktop/config'), req('POST', '/action/click', None, f'127.0.0.1:{port}')]
 res['auth'] = [req('POST', '/desktop/auth-start', local), req('POST', '/desktop/auth-complete', local),
                req('GET', '/desktop/auth-poll?state=s')]
@@ -99,6 +106,7 @@ export function checkBridgeOrigins(check: Check, runtime: string): void {
     auth: Reply[];
     noServer: Reply[];
     authTokens: string[];
+    abort: number[];
     clicksAllowed: number;
     clicksTotal: number;
   };
@@ -113,6 +121,7 @@ export function checkBridgeOrigins(check: Check, runtime: string): void {
   check('Origin estranea: 403 senza header CORS su GET, POST e OPTIONS', badForeign.length === 0, JSON.stringify(badForeign));
   check('Host estraneo (DNS rebinding): 403', res.rebinding.every(denied), JSON.stringify(res.rebinding));
   check('Le richieste rifiutate non eseguono mai il click', res.clicksAllowed === 5 && res.clicksTotal === 5, `${res.clicksAllowed}/${res.clicksTotal}`);
+  check('Stop immediato: accettato dall app, rifiutato da un sito estraneo', res.abort.join() === '403,0,200,1', res.abort.join());
   check('Client nativo senza Origin accettato', res.native.every((r) => r.status === 200 && r.acao === null), JSON.stringify(res.native));
   check('Accesso Google (auth-start, auth-complete, auth-poll) funziona dalla pagina locale', res.auth.every((r) => r.status === 200) && res.authTokens.join() === 't', JSON.stringify(res.auth));
   check('Senza server configurato nessuna origine web in piu viene accettata', res.noServer.every(denied), JSON.stringify(res.noServer));
