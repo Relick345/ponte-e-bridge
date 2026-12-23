@@ -2,7 +2,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { companiesFromCells, findHoles, runEbridgeOrder, sameCompany, type Company, type RunnerOptions } from '../src/services/ebridgeRunner.ts';
 import { runAutonomousDesktopLoop, type AutonomousTaskCheckpoint } from '../src/services/autonomousDesktopAgent.ts';
-import { buildSheetScript, readCompanySheet, sheetLink } from '../src/services/companySheet.ts';
+import { buildSheetScript, readCompanySheet, savedSheetLink, saveSheetLink, sheetLink } from '../src/services/companySheet.ts';
 import { MAPPA, mapFiles, parseEbridgeOrder } from '../src/utils/ebridgeMap.ts';
 import { isInvoiceBatchOrder } from '../src/utils/invoiceWorkflow.ts';
 import { findText, semaphore, type ScreenWord } from '../src/utils/screenText.ts';
@@ -278,6 +278,17 @@ export async function checkEbridge(check: (name: string, ok: boolean, detail?: s
   check('Foglio Google: senza chiave o senza permesso non legge e dice perché', /chiave/.test(String(refused)) && /Chiunque/.test(String(login)));
   check('Foglio Google: accetta solo link di Apps Script', sheetLink(`${exec}?k=altra`, 'segreta') === `${exec}?k=altra` && sheetLink('https://script.google.com/a/macros/studio.it/s/AK1/exec', 'x').endsWith('exec?k=x')
     && !sheetLink('https://esempio.it/macros/s/AK1/exec', 'x') && !sheetLink('https://script.google.com/macros/s/AK1/dev', 'x') && !sheetLink('ciao', 'x'));
+
+  const saved = new Map<string, string>();
+  const realStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => void saved.set(k, v) } });
+  const newPc = savedSheetLink();
+  buildSheetScript(); // "Copia script" makes the key
+  const own = savedSheetLink();
+  saveSheetLink('');
+  const unlinked = savedSheetLink();
+  if (realStorage) Object.defineProperty(globalThis, 'localStorage', realStorage); else delete (globalThis as { localStorage?: unknown }).localStorage;
+  check('Foglio Google: collegato da solo dove c’è la chiave, "Scollega" resta scollegato', newPc === '' && /\/exec\?k=[\w-]{36}$/.test(own) && unlinked === '', `${newPc}|${unlinked}`);
 
   // ---- pure rules
   check('Buchi nei numeri', findHoles([[101, 1], [102, 2], [104, 3], [105, 4], [108, 5]].map(([numero, protocollo]) => ({ numero, protocollo }))).join() === '103,106,107');

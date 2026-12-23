@@ -1,10 +1,10 @@
 // Single source of truth for Ponte e-Bridge AI app & Windows .exe OTA release version.
 // Increment APP_VERSION whenever you publish a new build so installed Windows .exe clients
 // detect and apply the 1-click update automatically.
-export const APP_VERSION = '2.30.0';
+export const APP_VERSION = '2.31.0';
 export const APP_RELEASE_DATE = '2026-12-23';
 export const APP_RELEASE_NOTES =
-  'Foglio aziende su Google: premi “Foglio aziende”, collega il foglio una volta sola con lo script pronto. Poi modifichi lì, anche dal telefono: l’app lo rilegge a ogni avvio. Se il foglio non risponde si ferma, non usa dati vecchi.';
+  'Foglio Google già collegato: il link è dentro l’app, non va più incollato. Sul PC dove hai copiato lo script si collega da solo e resta collegato. La chiave resta solo sul PC.';
 
 export function compareSemver(a: string, b: string): number {
   const pa = a.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);

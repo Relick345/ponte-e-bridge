@@ -4,6 +4,8 @@ import { companiesFromCells, type Company } from './ebridgeRunner';
 
 const LINK_KEY = 'ponte_foglio_aziende';
 const SECRET_KEY = 'ponte_foglio_chiave';
+/** The owner's script. Public address, useless alone: it answers only to the key, which stays on the PC. */
+const OWNER_SCRIPT = 'https://script.google.com/macros/s/AKfycbwD6a_8IIIOaMVGw5MglIt17ZZOejuG-NdTndAJr_2flGL0kfaru_tapQS7vzU4wrBP/exec';
 const EXEC_URL = /^https:\/\/script\.google\.com\/(?:a\/(?:macros\/)?[\w.-]+\/)?(?:macros\/)?s\/[\w-]+\/exec$/;
 
 export interface CompanySheet { companies: Company[]; url: string }
@@ -42,8 +44,15 @@ export function sheetLink(pasted: string, secret = sheetSecret()): string {
   return `${url.origin}${url.pathname}?k=${encodeURIComponent(url.searchParams.get('k') || secret)}`;
 }
 
-export const savedSheetLink = (): string => { try { return localStorage.getItem(LINK_KEY) || ''; } catch { return ''; } };
-export const saveSheetLink = (link: string) => (link ? localStorage.setItem(LINK_KEY, link) : localStorage.removeItem(LINK_KEY));
+/** Nothing saved yet: on the PC where the script was copied the key is already here, so the owner's script is linked by itself. */
+export function savedSheetLink(): string {
+  try {
+    const secret = localStorage.getItem(SECRET_KEY);
+    return localStorage.getItem(LINK_KEY) ?? (secret ? sheetLink(OWNER_SCRIPT, secret) : '');
+  } catch { return ''; }
+}
+/** '' = unlinked on purpose. */
+export const saveSheetLink = (link: string) => localStorage.setItem(LINK_KEY, link);
 
 /** Throws a plain sentence: never falls back to old data in silence. */
 export async function readCompanySheet(link: string, get: typeof fetch = fetch): Promise<CompanySheet> {
@@ -57,7 +66,7 @@ export async function readCompanySheet(link: string, get: typeof fetch = fetch):
   try { data = JSON.parse(text); } catch {
     throw new Error('Google chiede il login: nella distribuzione dello script, "Chi può accedere" deve essere "Chiunque".');
   }
-  if (!data.ok || !Array.isArray(data.rows)) throw new Error('La chiave non torna: copia di nuovo lo script dall’app, incollalo e fai una nuova distribuzione.');
+  if (!data.ok || !Array.isArray(data.rows)) throw new Error('La chiave non torna. Sul PC dove funziona premi "Copia link per un altro PC". Qui premi "Scollega" e incollalo.');
   const cells = Object.fromEntries((data.rows as unknown[][]).flatMap((row, r) => row.slice(0, 26).map((v, c) => [`${String.fromCharCode(65 + c)}${r + 1}`, String(v ?? '')])));
   const companies = companiesFromCells(cells);
   if (!companies.length) throw new Error('Il foglio "Aziende" è vuoto o manca la colonna "Codice".');
