@@ -1507,7 +1507,6 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
   const micIsOpen = liveAgent.isPttActive || continuousMic;
 
   const scalettaButton = (
-    <>
     <button
       type="button"
       disabled={autonomousCp?.status === 'running'}
@@ -1518,6 +1517,9 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
       <ListOrdered className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
       Scaletta di oggi
     </button>
+  );
+
+  const companySheetButton = (
     <button
       type="button"
       onClick={() => setShowCompanySheet(true)}
@@ -1527,7 +1529,6 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
       <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
       Foglio aziende
     </button>
-    </>
   );
 
   return (
@@ -1537,7 +1538,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
         running={!bridgeStatus.connected || autonomousCp?.status === 'running'}
         onPrepare={code => {
           setShowCompanySheet(false);
-          void startAutonomousGoal('Prepara il tabellone di ' + code, 'Controllo prima nota e copia Excel.');
+          void startAutonomousGoal('Prepara il tabellone di ' + code, 'Controllo prima nota e aggiornamento tabellone.');
         }}
       />}
       {/* Clean Header + 3 Speed/Precision Modes + Layout Switcher */}
@@ -1779,6 +1780,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                   </button>
                 )}
                 {bridgeStatus.connected && scalettaButton}
+                {companySheetButton}
               </>
             ) : (
               <>
@@ -1898,6 +1900,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
                   </button>
                 )}
                 {bridgeStatus.connected && scalettaButton}
+                {companySheetButton}
 
                 <button
                   type="button"
