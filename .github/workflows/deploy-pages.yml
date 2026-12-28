@@ -55,16 +55,17 @@ jobs:
         run: |
           node --import tsx server.ts > "$RUNNER_TEMP/ponte-server.log" 2>&1 &
           trap 'kill "$!"' EXIT
-          curl -fsS --retry 12 --retry-connrefused --retry-delay 1             http://127.0.0.1:4197/api/releases/latest -o "$RUNNER_TEMP/ponte-release.json"
+          curl -fsS --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:4197/api/releases/latest -o "$RUNNER_TEMP/ponte-release.json"
           curl -fsS http://127.0.0.1:4197/api/releases/bundle.zip -o "$RUNNER_TEMP/ponte-update.zip"
           python -m zipfile -t "$RUNNER_TEMP/ponte-update.zip"
           mkdir -p dist/aggiornamenti
-          mv "$RUNNER_TEMP/ponte-update.zip" dist/aggiornamenti/Ponte_eBridge_Update.zip
           node --input-type=module -e '
-            import { readFileSync, writeFileSync } from "node:fs";
+            import { readFileSync, copyFileSync, writeFileSync } from "node:fs";
             const release = JSON.parse(readFileSync(process.env.RUNNER_TEMP + "/ponte-release.json"));
             const base = process.env.PAGES_URL.replace(/\/$/, "");
-            release.bundleUrl = new URL(base + "/aggiornamenti/Ponte_eBridge_Update.zip").href;
+            const filename = "Ponte_eBridge_Update_v" + release.version + ".zip";
+            release.bundleUrl = new URL(base + "/aggiornamenti/" + filename).href;
+            copyFileSync(process.env.RUNNER_TEMP + "/ponte-update.zip", "dist/aggiornamenti/" + filename);
             writeFileSync("dist/aggiornamenti/latest.json", JSON.stringify(release, null, 2));
           '
 
