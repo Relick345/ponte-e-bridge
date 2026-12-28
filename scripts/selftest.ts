@@ -549,6 +549,7 @@ await (async () => {
     const proc = spawnSync(process.platform === 'win32' ? 'python' : 'python3', [path.resolve(import.meta.dirname, 'bridge_check.py'), path.join(dir, 'app_desktop.py'), dir], { encoding: 'utf-8' });
     check('il ponte Windows generato si carica e risponde', proc.status === 0, proc.stderr?.slice(-500));
     const r = JSON.parse(proc.stdout.trim().split('\n').pop() || '{}');
+    check('Input e-Bridge: non invia tasti con finestra cambiata né click su finestra coperta', r.inputGuard === true);
     check('Tabellone Excel: copia riletta, note conservate, ripetizione e identità azienda', r.draft?.result?.ok && r.draft.intact && r.draft.repeated && r.draft.rejected && r.draft.cells.I3 === '306' && r.draft.cells.L3 === 'Nota precedente\nDa verificare in AdE: 301' && r.draft.cells.J3 === '46368' && r.draft.cells.K3 === '46377', JSON.stringify(r.draft).slice(-1800));
     check('fattura .p7m letta da /files/read', r.p7m?.ok && r.p7m.fattura.numero === '7' && r.p7m.fattura.cedenteDenominazione === 'Anna Rossi', JSON.stringify(r.p7m)?.slice(0, 200));
     check('file con 2 fatture: importi separati', r.lotto?.ok === false && r.lotto?.fatture?.length === 2 && r.lotto.fatture[1].riepiloghiIVA.length === 1 && r.lotto.fatture[1].riepiloghiIVA[0].imponibile === '900.00');
