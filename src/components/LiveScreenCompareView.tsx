@@ -1521,7 +1521,7 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
     <button
       type="button"
       onClick={() => setShowCompanySheet(true)}
-      title="Il foglio Google con le aziende e i loro conti: l'app lo rilegge a ogni avvio"
+      title="Consulta il tabellone IVA e scegli il foglio delle aziende"
       className="flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 px-3 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 transition-colors whitespace-nowrap shrink-0"
     >
       <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -1532,7 +1532,14 @@ export const LiveScreenCompareView: React.FC<LiveScreenCompareViewProps> = ({
 
   return (
     <div className={`space-y-5 min-w-0 ${isScreenSharing ? 'pb-16' : ''}`}>
-      {showCompanySheet && <CompanySheetModal onClose={() => setShowCompanySheet(false)} />}
+      {showCompanySheet && <CompanySheetModal
+        onClose={() => setShowCompanySheet(false)}
+        running={!bridgeStatus.connected || autonomousCp?.status === 'running'}
+        onPrepare={code => {
+          setShowCompanySheet(false);
+          void startAutonomousGoal('Prepara il tabellone di ' + code, 'Controllo prima nota e copia Excel.');
+        }}
+      />}
       {/* Clean Header + 3 Speed/Precision Modes + Layout Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-3 min-w-0">
         <div className="min-w-0">

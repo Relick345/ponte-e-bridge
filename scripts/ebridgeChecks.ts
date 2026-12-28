@@ -440,5 +440,5 @@ export async function checkEbridge(check: (name: string, ok: boolean, detail?: s
   const broken = MAPPA.flatMap((n) => [...n.link, ...[...n.testo.join(' ').matchAll(/\[\[([^\]]+)\]\]/g)].map((m) => m[1])].filter((l) => l !== 'indice' && !MAPPA.some((x) => x.id === l)).map((l) => `${n.id}->${l}`));
   check('Mappa: nessun collegamento rotto', !broken.length, broken.join());
   const onDisk = existsSync('mappa') ? readdirSync('mappa').filter((f) => f.endsWith('.md')) : [];
-  check('Mappa: le note in /mappa sono aggiornate (npm run mappa)', onDisk.length === Object.keys(files).length && onDisk.every((f) => readFileSync(`mappa/${f}`, 'utf8') === files[f]));
+  check('Mappa: le note in /mappa sono aggiornate (npm run mappa)', onDisk.length === Object.keys(files).length && onDisk.every((f) => readFileSync(`mappa/${f}`, 'utf8').replace(/\r\n/g, '\n') === files[f]));
 }

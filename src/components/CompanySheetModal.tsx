@@ -6,7 +6,7 @@ import { buildSheetScript, readCompanySheet, savedSheetLink, saveSheetLink, shee
 
 const BUTTON = 'rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 disabled:opacity-50';
 
-export const CompanySheetModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+export const CompanySheetModal: React.FC<{ onClose: () => void; onPrepare: (code: string) => void; running: boolean }> = ({ onClose, onPrepare, running }) => {
   const [link, setLink] = useState(savedSheetLink);
   const [pasted, setPasted] = useState('');
   const [sheet, setSheet] = useState<CompanySheet | null>(null);
@@ -72,6 +72,9 @@ export const CompanySheetModal: React.FC<{ onClose: () => void }> = ({ onClose }
                 className="min-w-0 flex-1 rounded-md border border-slate-300 px-3 py-2 dark:bg-slate-800" />
               <button type="submit" className={BUTTON} disabled={busy || !query.trim()}>Consulta</button>
             </form>
+            {!link && <button type="button" className={BUTTON}
+              disabled={busy || running || !/^\d+$/.test(query.trim())}
+              onClick={() => onPrepare(query.trim())}>Prepara copia da prima nota</button>}
             {link && <p>La fonte attiva è Google. Per usare il file sul Desktop premi Scollega.</p>}
           </section>
           {link ? (
