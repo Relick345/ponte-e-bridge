@@ -34,7 +34,7 @@ export const MAPPA: MapNote[] = [
       'Nel video, a 28:50, TABELLONE mostra trimestri, ultima fattura, data del documento, ultimo controllo, note e annotazioni.',
       'Scarica Ponte_Aziende.xlsx da Foglio aziende. Per ogni ditta compila Nominativi e Codice. Conserva numeri composti come 582/360A in testo.',
       'Con il comando "leggi il tabellone di" seguito da codice o nominativo leggi la riga del foglio collegato. Le note sono dati dello studio.',
-      'Con “prepara il tabellone di” seguito dal codice, il ponte Windows legge prima nota e salva una copia Excel nella cartella Download. Verifica gli eventuali salti in AdE prima di adottarla.',
+      'Con “prepara il tabellone di” seguito dal codice, il ponte Windows legge prima nota e aggiorna il foglio Google collegato. Con il modello locale salva una copia nella cartella Download. Verifica gli eventuali salti in AdE.',
       'Nel modello, Automatizza = Sì include la ditta nelle richieste e nelle acquisizioni. Le altre righe restano consultabili. Colori e annotazioni non attribuiscono permessi.',
     ],
     link: ['aziende', 'buchi', 'copertura-video'],
@@ -60,6 +60,17 @@ export const MAPPA: MapNote[] = [
       'Al blocco, se la finestra è ancora verificabile, l’IA riceve il suo ritaglio e il motivo del blocco. Il suggerimento resta nel resoconto. Serve riprendere la scaletta dopo aver risolto il caso.',
     ],
     link: ['tabellone', 'passo-1-richieste', 'passo-2-acquisizione', 'copertura-video'],
+  },
+  {
+    id: 'memoria-google', titolo: 'Tabellone e memoria in Google Sheets', tipo: 'regola',
+    testo: [
+      'Per attivare la scrittura, in Foglio aziende copia lo script con memoria. Nel Google Sheet apri Estensioni → Apps Script, aggiorna il codice ed esegui configuraPonte una volta. Aggiorna il deployment esistente con una nuova versione per conservare il collegamento.',
+      'Aziende contiene la selezione Automatizza, le note dello studio, i conti, la filiale e il controllo dell’ultima fattura. La scaletta rilegge il foglio quando parte.',
+      'Memoria Ponte conserva per codice gli appunti salvati dall’operatore, i controlli dal registro e i casi verificabili che il ponte ha lasciato in sospeso. Gli appunti più recenti compaiono nella consultazione della ditta.',
+      'Le colonne Conto, Conto cassa, Conto trasporto, Filiale note di credito e Fermati governano le decisioni automatiche. La revisione IA usa le osservazioni come contesto e lascia all’operatore la correzione delle regole.',
+      'Con il deployment con memoria, “prepara il tabellone di” aggiorna data e numero nel foglio online e registra i salti da verificare in AdE.',
+    ],
+    link: ['tabellone', 'scaletta-verificata', 'buchi'],
   },
   // ---- messages: always in front of everything else
   {

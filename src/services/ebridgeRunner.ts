@@ -16,6 +16,7 @@ export interface Company {
   /** Number of the branch that holds the credit notes. */
   filialeNote?: string;
   fermati?: boolean;
+  memoria?: string[];
   tabellone?: { attiva: boolean; numero: string; data: string; controllo: string; note: string; annotazioni: string; trimestri: string[] };
 }
 
@@ -32,6 +33,8 @@ export interface RunnerOptions {
   queue: AgentQueueItem[];
   onQueue: (queue: AgentQueueItem[]) => void;
   log: (message: string, ok?: boolean) => void;
+  rememberIssue?: (company: Company, note: string) => Promise<void>;
+  publishRegister?: (company: Company, result: { number: string; date: string; checked: string; holes: number[] }) => Promise<void>;
 }
 
 export interface RunnerResult {
@@ -39,6 +42,7 @@ export interface RunnerResult {
   message: string;
   target?: TextHit;
   reviewFrame?: string;
+  reviewContext?: string;
 }
 
 /** Excel cells ("A2" -> value) to companies. Columns are found by their title. */
@@ -61,7 +65,7 @@ export function companiesFromCells(cells: Record<string, string>): Company[] {
     const raw = get('codice');
     if (tabellone && raw && !/^\d+$/.test(raw)) throw new Fermata('Codice azienda non numerico nel tabellone: ' + raw);
     const codice = raw.replace(/\D/g, '').replace(/^0+/, '');
-    if (tabellone && /^s[iì]$/i.test(get('automatizza')) && (!codice || !get('nominativi'))) throw new Fermata('Una ditta abilitata è priva di nominativo o codice.');
+    if (tabellone && /^s[iì]$/i.test(get('automatizza')) && (!codice || !(get('nominativi') || get('ragionesociale')))) throw new Fermata('Una ditta abilitata è priva di nominativo o codice.');
     if (tabellone && seen.has(codice)) throw new Fermata('Codice duplicato nel tabellone: ' + codice);
     if (!codice || seen.has(codice)) return [];
     seen.add(codice);
@@ -99,7 +103,7 @@ export function tabelloneSummary(all: Company[], query: string): string {
     codice + ' ' + nome, 'Ultima fattura: ' + (row.numero || 'non indicata'),
     'Data fattura: ' + (row.data || 'non indicata'), 'Ultimo controllo: ' + (row.controllo || 'non indicato'),
     ...row.trimestri.flatMap((v,i) => v ? [(i+1) + '° trimestre: ' + v] : []),
-    'Note: ' + (row.note || '—'), 'Annotazioni: ' + (row.annotazioni || '—'),
+    'Note: ' + (row.note || '—'), 'Annotazioni: ' + (row.annotazioni || '—'), ...(matches[0].memoria || []),
   ].join('\n');
 }
 
@@ -196,6 +200,12 @@ export async function readCompanies(io: Pick<ScreenIo, 'postBridgeAction'>): Pro
 export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Promise<Company[]> }, opts: RunnerOptions): Promise<RunnerResult> {
   const s: ScreenDriver = createScreenDriver(io, opts.log, opts.speed);
   let approved = opts.approvedOnce;
+  let activeCompany: Company | undefined;
+  async function remember(company: Company, note: string) {
+    if (!opts.rememberIssue || io.shouldStop()) return;
+    try { await opts.rememberIssue(company, note); }
+    catch (error) { opts.log('Memoria Google: ' + (error as Error).message, false); }
+  }
   let queue = [...opts.queue];
   const mark = (id: string, name: string, status: AgentQueueItem['status'], note = '') => {
     queue = [...queue.filter((q) => q.id !== id), { id, name, status, note }];
@@ -381,7 +391,9 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
       const code = openCode(view) || queue.find((q) => q.status === 'active' && q.id !== 'richieste')?.id || 'Azienda aperta';
       const company = companies.find(c => c.codice === code);
       if (!company) throw new Fermata('La ditta aperta in prima nota non è tra quelle abilitate.');
+      activeCompany = company;
       await confirmInvoices(code, company);
+      activeCompany = undefined;
       const item = queue.find((q) => q.id === code);
       if (item) mark(code, item.name, 'done', 'Registrate');
       view = await s.settle();
@@ -410,6 +422,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
           mark(company.codice, label, 'active');
           await openCompany(company, x, y);
         }
+        activeCompany = company;
         const count = fileCount(await s.settle());
         if (Number.isNaN(count)) throw new Fermata('Non leggo il numero dei file.', 'azienda');
         if (!count) mark(company.codice, label, 'done', 'Niente da registrare');
@@ -425,7 +438,9 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
         if (!(e instanceof Fermata) || e.tipo !== 'azienda') throw e;
         opts.log(`${label}: ${e.message}`, false);
         mark(company.codice, label, 'failed', e.message);
+        if (activeCompany?.codice === company.codice) await remember(company, e.message);
       }
+      activeCompany = undefined;
       lastList = '';
       view = await s.waitScreen('acquisizione', 20_000);
     }
@@ -1052,6 +1067,12 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
       }
       const latest = rows.reduce((a,b) => a.protocollo > b.protocollo ? a : b);
       if (io.shouldStop()) throw new Fermata('Preparazione interrotta.', 'stop');
+      if (opts.publishRegister) {
+        try {
+          await opts.publishRegister(company, { number: String(latest.numero), date: latest.data, checked: ddmmyyyy(opts.today), holes });
+        } catch (error) { throw new Fermata((error as Error).message); }
+        return what + '. Tabellone Google aggiornato.' + (holes.length ? ' Numeri da verificare in AdE: ' + holes.join(', ') : '');
+      }
       const draft = await io.postBridgeAction('/files/tabellone-draft', {
         codice: company.codice, nome: company.nome, numero: String(latest.numero), data: latest.data,
         controllo: ddmmyyyy(opts.today), buchi: holes,
@@ -1071,7 +1092,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     }
     if (opts.order === 'prepara-tabellone') {
       const company = all.find(c => /^\d+$/.test(opts.about || '') && c.codice === opts.about!.replace(/^0+/, ''));
-      if (!company?.tabellone) throw new Fermata('Indica il codice di una ditta nel modello Excel locale.');
+      if (!company?.tabellone) throw new Fermata('Indica il codice di una ditta nel tabellone.');
       return { status: 'completed', message: await checkHoles(company) };
     }
     const companies = opts.order === 'buchi' ? all : all.filter(c => !c.tabellone || c.tabellone.attiva);
@@ -1089,6 +1110,8 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     if (!(e instanceof Fermata)) throw e;
     const status = e.tipo === 'conferma' ? 'awaiting_confirm' : e.tipo === 'stop' ? 'paused' : 'blocked';
     const reviewFrame = status === 'blocked' ? await s.reviewFrame().catch(() => undefined) : undefined;
-    return { status, message: e.message, target: e.target, reviewFrame };
+    if (status === 'blocked' && activeCompany) await remember(activeCompany, e.message);
+    const reviewContext = activeCompany ? [activeCompany.tabellone?.note, ...(activeCompany.memoria || [])].filter(Boolean).join(' ').slice(0,350) : undefined;
+    return { status, message: e.message, target: e.target, reviewFrame, reviewContext };
   }
 }
