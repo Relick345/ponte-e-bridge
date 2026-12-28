@@ -34,6 +34,8 @@ Generata da `src/utils/ebridgeMap.ts` con `npm run mappa`: non modificare a mano
 - [[domanda-nuova]] Domanda mai vista
 
 ## Regole ed eccezioni
+- [[tabellone]] Prospetto IVA e ultimo controllo
+- [[copertura-video]] Prima parte della registrazione
 - [[aziende]] Aziende e loro eccezioni
 - [[causale]] Causale delle parcelle
 - [[note-di-credito]] Note di credito (TD04)

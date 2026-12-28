@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { readCompanies, tabelloneSummary } from '../services/ebridgeRunner';
+import { postBridgeAction } from '../services/desktopBridgeClient';
 import { ExternalLink, X } from 'lucide-react';
 import { buildSheetScript, readCompanySheet, savedSheetLink, saveSheetLink, sheetLink, type CompanySheet } from '../services/companySheet';
 
@@ -9,6 +11,7 @@ export const CompanySheetModal: React.FC<{ onClose: () => void }> = ({ onClose }
   const [pasted, setPasted] = useState('');
   const [sheet, setSheet] = useState<CompanySheet | null>(null);
   const [message, setMessage] = useState('');
+  const [query, setQuery] = useState('');
   const [busy, setBusy] = useState(false);
 
   const connect = async (next: string) => {
@@ -31,20 +34,46 @@ export const CompanySheetModal: React.FC<{ onClose: () => void }> = ({ onClose }
   };
   useEffect(() => { if (link) void connect(link); }, []);
 
+  const lookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setMessage('Lettura del tabellone…');
+    try {
+      const rows = link ? (await readCompanySheet(link)).companies : await readCompanies({ postBridgeAction });
+      setMessage(tabelloneSummary(rows, query));
+    } catch (error) {
+      setMessage((error as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const copy = async (text: string, done: string) => {
     try { await navigator.clipboard.writeText(text); setMessage(done); } catch { setMessage('Copia non riuscita: riprova.'); }
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
-      <div role="dialog" aria-modal="true" aria-label="Foglio Google delle aziende" className="w-full max-w-lg rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl">
+      <div role="dialog" aria-modal="true" aria-label="Foglio aziende" className="max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl">
         <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-5 py-4">
-          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">Foglio Google delle aziende</h2>
+          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">Foglio aziende</h2>
           <button type="button" onClick={onClose} aria-label="Chiudi finestra" className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200">
             <X className="h-4 w-4" />
           </button>
         </div>
         <div className="p-5 space-y-4 text-sm text-slate-700 dark:text-slate-300">
+          <section className="space-y-2 border-b border-slate-200 pb-4 dark:border-slate-700">
+            <h3 className="font-semibold">Tabellone IVA</h3>
+            <a className="text-sky-700 underline dark:text-sky-300" href="./Ponte_Aziende.xlsx" download>Scarica il modello Excel</a>
+            <p>Salva il file sul Desktop del PC collegato. Compila Nominativi e Codice. Scrivi Sì in Automatizza per includere la ditta nelle richieste e nelle acquisizioni.</p>
+            <p>Per consultare una riga, di’ «leggi il tabellone di» seguito dal codice azienda. Per ottenere una copia aggiornata dal registro, di’ «prepara il tabellone di» seguito dal codice.</p>
+            <form onSubmit={lookup} className="flex gap-2">
+              <input aria-label="Codice o nominativo" placeholder="Codice o nominativo" value={query} onChange={e => setQuery(e.target.value)}
+                className="min-w-0 flex-1 rounded-md border border-slate-300 px-3 py-2 dark:bg-slate-800" />
+              <button type="submit" className={BUTTON} disabled={busy || !query.trim()}>Consulta</button>
+            </form>
+            {link && <p>La fonte attiva è Google. Per usare il file sul Desktop premi Scollega.</p>}
+          </section>
           {link ? (
             <>
               <p>Modifica il foglio e basta. L’app lo rilegge a ogni avvio.</p>
@@ -80,7 +109,7 @@ export const CompanySheetModal: React.FC<{ onClose: () => void }> = ({ onClose }
               </form>
             </>
           )}
-          <p role="status" className="min-h-5 text-xs font-medium text-slate-900 dark:text-slate-100">{message}</p>
+          <p role="status" className="min-h-5 whitespace-pre-line text-xs font-medium text-slate-900 dark:text-slate-100">{message}</p>
         </div>
       </div>
     </div>

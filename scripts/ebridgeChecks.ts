@@ -232,6 +232,10 @@ class FakeEbridge {
       now: () => this.clock, sleep: async (ms: number) => { this.clock += ms; }, shouldStop: stop, readCompanies: async () => companies,
       postBridgeAction: async (path: string, b: any) => {
         this.clock += 60;
+        if (path === '/files/tabellone-draft') {
+          this.log.push('copia ' + [b.codice,b.numero,b.data,b.controllo,b.buchi].join('|'));
+          return { ok:true, path:'Download/prospetto.xlsx' };
+        }
         if (path === '/screen/text') {
           this.render();
           // Measured on real frames: a full read costs the whole window, the new one only the texts that changed.
@@ -371,6 +375,20 @@ export async function checkEbridge(check: (name: string, ok: boolean, detail?: s
   check('e-Bridge buchi: aperta un’altra azienda, non mischia', mixed.status === 'blocked' && /601/.test(mixed.message), mixed.message);
   check('e-Bridge buchi: nome non chiaro, chiede', /Non trovo/.test((await run(months(), 'buchi', excel, { about: 'nessuno mai' })).message) && /Di quale azienda/.test((await run(months(), 'buchi', excel)).message));
   check('Ordine buchi: prende il nome dell’azienda', holesCompany('Controlla i buchi dell’azienda Beta Prova') === 'beta prova' && holesCompany('controlla i buchi di 602') === '602' && !holesCompany('controlla i buchi di oggi') && parseEbridgeOrder('controlla i buchi di 602') === 'buchi' && !parseEbridgeOrder('come controllo i buchi di 602'));
+  const board = companiesFromCells({
+    A2:'NOMINATIVI', B2:'Codice', F2:'3° trim.', H2:'Automatizza', I2:'N. ultima FATTURA', J2:'DATA ULTIMA FT', L2:'NOTE',
+    A3:'Beta Prova', B3:'00602', F3:'MENSILE', I3:'582/360A', J3:'46022', L3:'Manca delega',
+  });
+  const consulted = await run(months(), 'tabellone', board, { about: '00602' });
+  check('Tabellone: numero composto, trimestre e note si leggono senza azioni desktop',
+    consulted.status === 'completed' && ['582/360A','MENSILE','Manca delega','31/12/2025'].every(v => consulted.message.includes(v)), consulted.message);
+  check('Tabellone: righe senza Sì escluse dalle richieste', (await run(months(), 'richieste', board)).status === 'blocked');
+  check('Tabellone: comando specifico per la copia',
+    parseEbridgeOrder('prepara il tabellone di 602') === 'prepara-tabellone' && !parseEbridgeOrder('non prepara il tabellone di 602'));
+  const ledger = months();
+  const proposal = await run(ledger, 'prepara-tabellone', board, { about: '602' });
+  check('Tabellone: dal registro alla copia per il codice richiesto', proposal.status === 'completed' &&
+    ledger.log.includes('copia 602|362|15122026|21122026|285,286') && proposal.message.includes('prospetto.xlsx'), proposal.message + ' ' + ledger.log.slice(-3).join());
   const saving = work.reads.before / work.reads.now;
   check('e-Bridge velocità: legge molto meno schermo di prima', saving > 2.5, `${work.reads.count} letture, schermo letto ${saving.toFixed(1)} volte meno`);
   if (process.env.TEMPI) console.log(`acquisizione: ${work.reads.count} letture per ${work.done.length} fatture, equivalenti a ${work.reads.now.toFixed(1)} finestre intere (prima ${work.reads.before}); altre attese ${(work.clock / 1000).toFixed(0)} s | buchi: ${book.reads.count} letture = ${book.reads.now.toFixed(1)} finestre; attese ${(book.clock / 1000).toFixed(0)} s`);

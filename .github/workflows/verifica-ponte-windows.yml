@@ -1,0 +1,32 @@
+name: Verifica ponte Windows
+on:
+  pull_request:
+    paths:
+      - 'src/services/ebridgeRunner.ts'
+      - 'src/utils/desktopRuntimeSource.ts'
+      - 'public/Ponte_Aziende.xlsx'
+      - 'scripts/**'
+      - '.github/workflows/verifica-ponte-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verifica:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm install --no-audit --no-fund --no-package-lock
+      - run: npm run lint
+      - run: npm run build
+      - run: npm run selftest
+        env:
+          PYTHONUTF8: '1'

@@ -3845,9 +3845,9 @@ class DesktopBridgeApi:
         except Exception as exc:
             return {"ok": False, "error": str(exc), "files": []}
 
-    def _parse_xlsx_native(self, path: str, sheet_name: str = "", max_rows: int = 120) -> dict:
+    def _parse_xlsx_native(self, path: str, sheet_name: str = "", max_rows: int = 120, snapshot=None) -> dict:
         """Legge file .xlsx reali usando SOLO Python stdlib (zipfile + ElementTree), con precisione 100% su celle e formule!"""
-        with zipfile.ZipFile(path, "r") as zf:
+        with zipfile.ZipFile(snapshot if snapshot is not None else path, "r") as zf:
             names = set(zf.namelist())
             shared = []
             if "xl/sharedStrings.xml" in names:
@@ -3954,6 +3954,107 @@ class DesktopBridgeApi:
                 "cells": cells_out,
                 "preview": "\\n".join(rows_preview)[:6000],
             }
+
+    def tabellone_draft(self, body: dict) -> dict:
+        """Prepara una copia del modello locale con il riscontro di prima nota."""
+        import datetime
+        import hashlib
+        import tempfile
+
+        tmp = None
+        try:
+            source = self.read_local_file("Ponte_Aziende.xlsx", "TABELLONE", 1)
+            if not source.get("ok"):
+                raise ValueError("Salva il modello Ponte_Aziende.xlsx sul Desktop.")
+            path = source["path"]
+            with open(path, "rb") as f:
+                original = f.read()
+            sheet = self._parse_xlsx_native(path, "TABELLONE", 100000, snapshot=io.BytesIO(original))
+            cells = sheet["cells"]
+            headers = {"A2": "NOMINATIVI", "B2": "Codice", "I2": "N. ultima FATTURA",
+                       "J2": "DATA ULTIMA FT", "K2": "Ultimo controllo", "L2": "NOTE"}
+            if sheet["sheets"] != ["TABELLONE"] or any(cells.get(k) != v for k, v in headers.items()):
+                raise ValueError("La copia richiede il modello TABELLONE scaricato da Foglio aziende.")
+            code, number = str(body["codice"]), str(body["numero"])
+            if not code.isdecimal() or not number.isdecimal() or len(number) > 15:
+                raise ValueError("Codice o numero fattura da verificare.")
+            matches = [ref[1:] for ref, val in cells.items() if re.fullmatch("B[0-9]+", ref)
+                       and val.lstrip("0") == code.lstrip("0")]
+            if len(matches) != 1 or cells.get("A" + matches[0], "").strip() != body["nome"]:
+                raise ValueError("La riga azienda è cambiata. Rileggi il tabellone.")
+            row = matches[0]
+            epoch = datetime.date(1899, 12, 30)
+            doc, check = [datetime.datetime.strptime(str(body[k]), "%d%m%Y").date() for k in ("data", "controllo")]
+            old_number = cells.get("I" + row, "")
+            if old_number and (not old_number.isdecimal() or int(old_number) > int(number)):
+                raise ValueError("Ultima fattura precedente incompatibile o con più serie: verifica il registro.")
+            if doc > check or doc.year != check.year:
+                raise ValueError("Data documento da verificare.")
+            dates = [(d - epoch).days for d in (doc, check)]
+            for col, serial in zip("JK", dates):
+                old = cells.get(col + row, "")
+                if old and (not old.isdecimal() or int(old) > serial):
+                    raise ValueError("Nel tabellone risulta una data successiva o non confrontabile.")
+            holes = body["buchi"]
+            if not isinstance(holes, list) or not all(type(n) is int and n > 0 for n in holes):
+                raise ValueError("Numeri mancanti non validi.")
+            updates = {"I": number, "J": dates[0], "K": dates[1]}
+            if holes:
+                note = "Da verificare in AdE: " + ", ".join(map(str, holes))
+                old = cells.get("L" + row, "")
+                if note not in old.splitlines():
+                    updates["L"] = (old + chr(10) + note).strip()
+            folder = self._resolve_user_folder("downloads")
+            os.makedirs(folder, exist_ok=True)
+            digest = hashlib.sha256(original + json.dumps(updates, sort_keys=True).encode()).hexdigest()[:16]
+            dest = os.path.join(folder, f"Prospetto_IVA_{code}_{check.isoformat()}_{digest}.xlsx")
+            with zipfile.ZipFile(io.BytesIO(original)) as src:
+                part = "xl/worksheets/sheet1.xml"
+                root = ET.fromstring(src.read(part))
+                ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+                target = root.find(f".//{ns}row[@r='{row}']")
+                if target is None:
+                    raise ValueError("Riga azienda assente.")
+                for col, value in updates.items():
+                    addr = col + row
+                    cell = target.find(f"{ns}c[@r='{addr}']")
+                    if cell is None:
+                        cell = ET.Element(ns + "c", {"r": addr})
+                        for idx, existing in enumerate(target):
+                            other_col = existing.get("r", "").rstrip("0123456789")
+                            if len(other_col) > 1 or other_col > col:
+                                target.insert(idx, cell)
+                                break
+                        else:
+                            target.append(cell)
+                    if cell.find(ns + "f") is not None:
+                        raise ValueError("Una cella di destinazione contiene una formula.")
+                    for child in list(cell):
+                        cell.remove(child)
+                    if isinstance(value, int):
+                        cell.set("t", "n")
+                        ET.SubElement(cell, ns + "v").text = str(value)
+                    else:
+                        cell.set("t", "inlineStr")
+                        ET.SubElement(ET.SubElement(cell, ns + "is"), ns + "t").text = value
+                with tempfile.NamedTemporaryFile(dir=folder, suffix=".xlsx", delete=False) as handle:
+                    tmp = handle.name
+                    with zipfile.ZipFile(handle, "w") as out:
+                        for item in src.infolist():
+                            out.writestr(item, ET.tostring(root, encoding="utf-8") if item.filename == part else src.read(item))
+            # Publish the completed copy once. Existing files are never replaced.
+            try:
+                os.link(tmp, dest)
+            except FileExistsError:
+                with open(tmp, "rb") as expected, open(dest, "rb") as existing:
+                    if expected.read() != existing.read():
+                        raise ValueError("La copia esistente è stata modificata. Conservala con un altro nome.")
+            return {"ok": True, "path": dest}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
 
     def _parse_xml_fatturapa(self, path: str, body_number: int = 0) -> dict:
         """Estrae i campi chiave di una FatturaPA (.xml) o di un file XML generico con precisione 100%!"""
@@ -4657,6 +4758,9 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     str(body.get("speed") or ""),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/files/tabellone-draft":
+                res = api.tabellone_draft(body)
+                self._send_json(200 if res.get("ok") else 400, res)
             elif route == "/files/list":
                 res = api.list_local_files(
                     folder=str(body.get("folder") or ""),

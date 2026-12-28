@@ -98,7 +98,7 @@ if (funcMatch) {
       `import re\nimport base64\nimport sys\n\n${funcMatch[0]}\nwith open(sys.argv[1], 'rb') as f:\n    data = f.read()\nsys.stdout.buffer.write(_extract_xml_from_p7m(data))\n`
     );
     writeFileSync(inputPath, Buffer.from(syntheticBytes));
-    const proc = spawnSync('python3', [driverPath, inputPath], { encoding: 'utf-8' });
+    const proc = spawnSync(process.platform === 'win32' ? 'python' : 'python3', [driverPath, inputPath], { encoding: 'utf-8' });
     check('Script driver Python eseguito senza errori', proc.status === 0, proc.stderr?.slice(0, 400));
     pyResultXml = (proc.stdout || '').trim();
   } finally {
@@ -546,9 +546,10 @@ await (async () => {
     writeFileSync(path.join(dir, 'f.xml'), xml(body('7', '100.00')));
     writeFileSync(path.join(dir, 'lotto.xml'), xml(body('7', '100.00') + body('8', '900.00')));
     writeFileSync(path.join(dir, 'f.xml.p7m'), Buffer.concat([Buffer.from([0x30, 0x82, 1, 2]), Buffer.from(xml(body('7', '100.00'))), Buffer.from([0x30, 0])]));
-    const proc = spawnSync('python3', [path.resolve(import.meta.dirname, 'bridge_check.py'), path.join(dir, 'app_desktop.py'), dir], { encoding: 'utf-8' });
+    const proc = spawnSync(process.platform === 'win32' ? 'python' : 'python3', [path.resolve(import.meta.dirname, 'bridge_check.py'), path.join(dir, 'app_desktop.py'), dir], { encoding: 'utf-8' });
     check('il ponte Windows generato si carica e risponde', proc.status === 0, proc.stderr?.slice(-500));
     const r = JSON.parse(proc.stdout.trim().split('\n').pop() || '{}');
+    check('Tabellone Excel: copia riletta, note conservate, ripetizione e identità azienda', r.draft?.result?.ok && r.draft.intact && r.draft.repeated && r.draft.rejected && r.draft.cells.I3 === '306' && r.draft.cells.L3 === 'Nota precedente\nDa verificare in AdE: 301' && r.draft.cells.J3 === '46368' && r.draft.cells.K3 === '46377', JSON.stringify(r.draft).slice(-1800));
     check('fattura .p7m letta da /files/read', r.p7m?.ok && r.p7m.fattura.numero === '7' && r.p7m.fattura.cedenteDenominazione === 'Anna Rossi', JSON.stringify(r.p7m)?.slice(0, 200));
     check('file con 2 fatture: importi separati', r.lotto?.ok === false && r.lotto?.fatture?.length === 2 && r.lotto.fatture[1].riepiloghiIVA.length === 1 && r.lotto.fatture[1].riepiloghiIVA[0].imponibile === '900.00');
     check('"e-Bridge" = finestra RDP, non una scheda di Chrome', r.windows?.rdp_not_browser_tab === 'SRV01 - Connessione' && r.windows.local_first === 'Buffetti e-Bridge' && r.windows.other_query === null);
@@ -591,7 +592,7 @@ section('5. Compilazione Python (py_compile) senza warning');
   try {
     writeFileSync(path.join(tmpDir, 'app_desktop.py'), generatedPy);
     writeFileSync(path.join(tmpDir, 'launcher_boot.py'), generatedLauncher);
-    const proc = spawnSync('python3', ['-W', 'error', '-m', 'py_compile', 'app_desktop.py', 'launcher_boot.py'], {
+    const proc = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-W', 'error', '-m', 'py_compile', 'app_desktop.py', 'launcher_boot.py'], {
       cwd: tmpDir,
       encoding: 'utf-8',
     });
@@ -608,10 +609,10 @@ section('6. Avvio reale del server Express (/api/health)');
 await new Promise<void>((resolve) => {
   const repoRoot = path.resolve(import.meta.dirname, '..');
   const port = 38213 + Math.floor(Math.random() * 500);
-  // Spawn the local tsx binary directly (not via `npx`, which forks its own child process
+  // Start Node with the project's tsx loader directly (not via `npx`, which forks its own child process
   // that SIGTERM/SIGKILL on the npx process itself would not reliably reach, leaving an
   // orphaned server listening on the port behind).
-  const child = spawn(path.join(repoRoot, 'node_modules', '.bin', 'tsx'), ['server.ts'], {
+  const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
     cwd: repoRoot,
     env: { ...process.env, PORT: String(port), NODE_ENV: 'production' },
     stdio: ['ignore', 'pipe', 'pipe'],
