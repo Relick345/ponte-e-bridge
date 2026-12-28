@@ -2,7 +2,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { companiesFromCells, extraCosts, findHoles, runEbridgeOrder, sameCompany, type Company, type RunnerOptions } from '../src/services/ebridgeRunner.ts';
 import { runAutonomousDesktopLoop, type AutonomousTaskCheckpoint } from '../src/services/autonomousDesktopAgent.ts';
-import { buildSheetScript, readCompanySheet, savedSheetLink, saveSheetLink, sheetLink } from '../src/services/companySheet.ts';
+import { buildSheetScript, readCompanySheet, savedSheetLink, saveSheetLink, sheetLink, writeCompanySheet } from '../src/services/companySheet.ts';
 import { holesCompany, MAPPA, mapFiles, parseEbridgeOrder } from '../src/utils/ebridgeMap.ts';
 import { isInvoiceBatchOrder } from '../src/utils/invoiceWorkflow.ts';
 import { findText, semaphore, type ScreenWord } from '../src/utils/screenText.ts';
@@ -413,17 +413,67 @@ export async function checkEbridge(check: (name: string, ok: boolean, detail?: s
   check('e-Bridge: Stop ferma subito', halted.status === 'paused');
 
   // ---- Google Sheet: the real script text runs on a fake Google, and the app reads its answer
-  const script = (rows: unknown[][], k: string) => new Function('SpreadsheetApp', 'ContentService', 'e', `${buildSheetScript('segreta')}; return doGet(e);`)(
-    { getActiveSpreadsheet: () => ({ getUrl: () => 'https://docs.google.com/spreadsheets/d/x/edit', getSheets: () => [], getSheetByName: (n: string) => n === 'Aziende' && { getDataRange: () => ({ getDisplayValues: () => rows }) } }) },
-    { MimeType: { JSON: 1 }, createTextOutput: (t: string) => ({ setMimeType: () => t }) }, { parameter: { k } }) as string;
-  const google = (rows: unknown[][]) => (async (url: string) => new Response(script(rows, new URL(url).searchParams.get('k')!))) as unknown as typeof fetch;
+  const journal: unknown[][] = [];
+  let controlValues: unknown[] = ['', '', ''];
+  const script = new Function('SpreadsheetApp', 'ContentService', 'PropertiesService', 'LockService', 'Utilities',
+    `${buildSheetScript('segreta')}; return { doGet, doPost };`);
   const exec = 'https://script.google.com/macros/s/AKfy_1-2/exec';
-  const table = [['Codice', 'Ragione sociale', 'Partita IVA', 'Conto', 'Nome conto'], ['601', 'ALFA PROVA SRL', '01234567890', '', '']];
-  const before = await readCompanySheet(sheetLink(exec, 'segreta'), google(table));
+  const table = [['Codice', 'Ragione sociale', 'Partita IVA', 'Conto', 'Nome conto', 'Automatizza', 'N. ultima fattura','Data ultima FT','Ultimo controllo'], ['601', 'ALFA PROVA SRL', '01234567890', '', '', 'Sì']];
+  const google = ((async (url: string, init?: RequestInit) => {
+    const tabs = {
+      Aziende: {
+        getDataRange: () => ({ getDisplayValues: () => table }),
+        getRange: () => ({
+          getValues: () => [controlValues], getFormulas: () => [['','','']],
+          setNumberFormats: () => {}, setValues: ([row]: unknown[][]) => { controlValues = row; },
+        }),
+      },
+      'Memoria Ponte': {
+        getLastRow: () => journal.length + 1,
+        getRange: () => ({ getDisplayValues: () => journal.map(r => r.map(v => String(v).replace(/^'/,''))) }),
+        appendRow: (row: unknown[]) => journal.push(row),
+      },
+    };
+    const handler = script(
+      { flush: () => {}, openById: () => ({
+        getUrl: () => 'https://docs.google.com/spreadsheets/d/x/edit', getSpreadsheetTimeZone: () => 'Europe/Rome',
+        getSheetByName: (name: keyof typeof tabs) => tabs[name],
+      }) },
+      { MimeType: { JSON: 1 }, createTextOutput: (t: string) => ({ setMimeType: () => t }) },
+      { getScriptProperties: () => ({ getProperty: () => 'spreadsheet-test' }) },
+      { getScriptLock: () => ({ waitLock: () => {}, hasLock: () => true, releaseLock: () => {} }) },
+      { parseDate: (date: string) => new Date(date), formatDate: (date: Date) => date.toISOString().slice(0,10) },
+    );
+    return new Response(init?.method === 'POST'
+      ? handler.doPost({postData: {contents: init.body}})
+      : handler.doGet({parameter: {k: new URL(url).searchParams.get('k')}}));
+  }) as unknown) as typeof fetch;
+  const before = await readCompanySheet(sheetLink(exec, 'segreta'), google);
   table[1][3] = '44/15/7';
-  const after = await readCompanySheet(sheetLink(exec, 'segreta'), google(table));
+  const after = await readCompanySheet(sheetLink(exec, 'segreta'), google);
   check('Foglio Google: la modifica si vede alla lettura dopo', before.companies[0].piva === '01234567890' && !before.companies[0].conto && after.companies[0].conto?.numero === '44/15/7' && after.url.startsWith('https://docs.google.com/'));
-  const refused = await readCompanySheet(sheetLink(exec, 'sbagliata'), google(table)).catch((e) => String(e.message));
+  const note = { code:'00601', note:'=Verifica reparto', kind:'Appunto' as const, id:'appunto-prova' };
+  const authorized = sheetLink(exec, 'segreta');
+  await writeCompanySheet(authorized, note, google);
+  await writeCompanySheet(authorized, note, google);
+  const noted = await readCompanySheet(authorized, google);
+  check('Memoria Google: appunto letterale, codice con zeri e invio ripetuto', journal.length === 1 &&
+    journal[0][3] === "'=Verifica reparto" && noted.memoryWritable &&
+    noted.companies[0].memoria?.[0] === 'Appunto: =Verifica reparto');
+  const denied = await writeCompanySheet(sheetLink(exec, 'sbagliata'), note, google).then(() => false, () => true);
+  const unknown = await writeCompanySheet(authorized, { ...note, code:'999', id:'altra-ditta' }, google).then(() => false, () => true);
+  check('Memoria Google: blocca chiave o ditta errata', denied && unknown && journal.length === 1);
+  const control = {
+    code:'601', name:'ALFA PROVA SRL', number:'106', date:'15122026', checked:'21122026',
+    id:'controllo-prova', kind:'Controllo' as const, note:'Da verificare in AdE: 105',
+  };
+  await writeCompanySheet(authorized, control, google);
+  await writeCompanySheet(authorized, control, google);
+  const old = await writeCompanySheet(authorized, { ...control, id:'controllo-vecchio', checked:'14122026' }, google)
+    .then(() => false, () => true);
+  check('Tabellone Google: aggiorna controllo e registra i salti una volta', controlValues[0] === '106' &&
+    journal.length === 2 && String(journal[1][3]).includes('Da verificare in AdE: 105') && old);
+  const refused = await readCompanySheet(sheetLink(exec, 'sbagliata'), google).catch((e) => String(e.message));
   const login = await readCompanySheet(exec, (async () => new Response('<html>Accedi</html>')) as unknown as typeof fetch).catch((e) => String(e.message));
   check('Foglio Google: senza chiave o senza permesso non legge e dice perché', /chiave/.test(String(refused)) && /Chiunque/.test(String(login)));
   check('Foglio Google: accetta solo link di Apps Script', sheetLink(`${exec}?k=altra`, 'segreta') === `${exec}?k=altra` && sheetLink('https://script.google.com/a/macros/studio.it/s/AK1/exec', 'x').endsWith('exec?k=x')

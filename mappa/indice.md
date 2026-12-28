@@ -37,6 +37,7 @@ Generata da `src/utils/ebridgeMap.ts` con `npm run mappa`: non modificare a mano
 - [[tabellone]] Prospetto IVA e ultimo controllo
 - [[copertura-video]] Prima parte della registrazione
 - [[scaletta-verificata]] Avvio e revisione della scaletta
+- [[memoria-google]] Tabellone e memoria in Google Sheets
 - [[aziende]] Aziende e loro eccezioni
 - [[causale]] Causale delle parcelle
 - [[note-di-credito]] Note di credito (TD04)

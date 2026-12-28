@@ -1,5 +1,6 @@
 // The user's Google Sheet of companies, reached through an Apps Script the user pastes in that sheet.
 // Read again at every start, so an edit in the sheet is enough. Link and key stay on this PC.
+import { renderCompanySheetScript } from './companySheetScript';
 import { companiesFromCells, type Company } from './ebridgeRunner';
 
 const LINK_KEY = 'ponte_foglio_aziende';
@@ -8,7 +9,7 @@ const SECRET_KEY = 'ponte_foglio_chiave';
 const OWNER_SCRIPT = 'https://script.google.com/macros/s/AKfycbwD6a_8IIIOaMVGw5MglIt17ZZOejuG-NdTndAJr_2flGL0kfaru_tapQS7vzU4wrBP/exec';
 const EXEC_URL = /^https:\/\/script\.google\.com\/(?:a\/(?:macros\/)?[\w.-]+\/)?(?:macros\/)?s\/[\w-]+\/exec$/;
 
-export interface CompanySheet { companies: Company[]; url: string }
+export interface CompanySheet { companies: Company[]; url: string; memoryWritable: boolean }
 
 /** Made once per PC and written inside the script: without it the script answers nothing. */
 function sheetSecret(): string {
@@ -21,19 +22,7 @@ function sheetSecret(): string {
 }
 
 export function buildSheetScript(secret = sheetSecret()): string {
-  return `// Ponte e-Bridge: l'app legge questo foglio a ogni avvio. Sola lettura.
-var CHIAVE = '${secret}';
-
-function doGet(e) {
-  var risposta = { ok: false, error: 'chiave' };
-  if (e && e.parameter && e.parameter.k === CHIAVE) {
-    var file = SpreadsheetApp.getActiveSpreadsheet();
-    var foglio = file.getSheetByName('Aziende') || file.getSheetByName('TABELLONE') || file.getSheets()[0];
-    risposta = { ok: true, url: file.getUrl(), rows: foglio.getDataRange().getDisplayValues() };
-  }
-  return ContentService.createTextOutput(JSON.stringify(risposta)).setMimeType(ContentService.MimeType.JSON);
-}
-`;
+  return renderCompanySheetScript(secret);
 }
 
 /** Accepts the plain /exec address, or the complete link (with the key) copied from another PC. */
@@ -62,13 +51,39 @@ export async function readCompanySheet(link: string, get: typeof fetch = fetch):
   } catch {
     throw new Error('Il foglio Google non risponde: controlla internet, poi riprova.');
   }
-  let data: { ok?: boolean; url?: string; rows?: unknown };
+  let data: { ok?: boolean; url?: string; rows?: unknown; error?: string; memoryWritable?: boolean; latest?: Record<string, Record<string,string>> };
   try { data = JSON.parse(text); } catch {
     throw new Error('Google chiede il login: nella distribuzione dello script, "Chi può accedere" deve essere "Chiunque".');
   }
+  if (!data.ok && data.error && data.error !== 'chiave') throw new Error(data.error);
   if (!data.ok || !Array.isArray(data.rows)) throw new Error('La chiave non torna. Sul PC dove funziona premi "Copia link per un altro PC". Qui premi "Scollega" e incollalo.');
   const cells = Object.fromEntries((data.rows as unknown[][]).flatMap((row, r) => row.slice(0, 26).map((v, c) => [`${String.fromCharCode(65 + c)}${r + 1}`, String(v ?? '')])));
   const companies = companiesFromCells(cells);
   if (!companies.length) throw new Error('Il foglio "Aziende" è vuoto o manca la colonna "Codice".');
-  return { companies, url: /^https:\/\/docs\.google\.com\//.test(data.url || '') ? data.url! : '' };
+  for (const company of companies) {
+    const memory = data.latest?.[company.codice];
+    if (memory) company.memoria = ['Appunto', 'Da verificare', 'Controllo'].flatMap(kind =>
+      typeof memory[kind] === 'string' ? [kind + ': ' + memory[kind].slice(0,700)] : []);
+  }
+  return { companies, memoryWritable: data.memoryWritable === true, url: /^https:\/\/docs\.google\.com\//.test(data.url || '') ? data.url! : '' };
+}
+
+export type SheetEntry = { code: string; id: string; note: string } & (
+  { kind: 'Appunto' | 'Da verificare' } |
+  { kind: 'Controllo'; name: string; number: string; date: string; checked: string }
+);
+
+export async function writeCompanySheet(link: string, entry: SheetEntry, send: typeof fetch = fetch): Promise<void> {
+  const url = new URL(link);
+  const key = url.searchParams.get('k');
+  if (!key || !EXEC_URL.test(url.origin + url.pathname)) throw new Error('Collega il foglio Google prima di scrivere.');
+  const result = await send(url.origin + url.pathname, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+    body: JSON.stringify({ ...entry, k: key }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const reply = await result.json().catch(() => null);
+  if (!result.ok || !reply?.ok) throw new Error(reply?.error === 'chiave' ? 'La chiave del foglio è cambiata.' :
+    reply?.error || 'Aggiorna il deployment Apps Script per scrivere nel foglio.');
 }
