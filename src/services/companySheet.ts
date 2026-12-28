@@ -6,7 +6,8 @@ import { companiesFromCells, type Company } from './ebridgeRunner';
 const LINK_KEY = 'ponte_foglio_aziende';
 const SECRET_KEY = 'ponte_foglio_chiave';
 /** The owner's script. Public address, useless alone: it answers only to the key, which stays on the PC. */
-const OWNER_SCRIPT = 'https://script.google.com/macros/s/AKfycbwD6a_8IIIOaMVGw5MglIt17ZZOejuG-NdTndAJr_2flGL0kfaru_tapQS7vzU4wrBP/exec';
+const PREVIOUS_OWNER_SCRIPT = 'https://script.google.com/macros/s/AKfycbwD6a_8IIIOaMVGw5MglIt17ZZOejuG-NdTndAJr_2flGL0kfaru_tapQS7vzU4wrBP/exec';
+const OWNER_SCRIPT = 'https://script.google.com/macros/s/AKfycbwIxPs9WTAvWL5aNn42VqDPEQoeCSMh48NMazQLzi50L8Tf901JO08Whq_n9I5TOfKH/exec';
 const EXEC_URL = /^https:\/\/script\.google\.com\/(?:a\/(?:macros\/)?[\w.-]+\/)?(?:macros\/)?s\/[\w-]+\/exec$/;
 
 export interface CompanySheet { companies: Company[]; url: string; memoryWritable: boolean }
@@ -37,7 +38,12 @@ export function sheetLink(pasted: string, secret = sheetSecret()): string {
 export function savedSheetLink(): string {
   try {
     const secret = localStorage.getItem(SECRET_KEY);
-    return localStorage.getItem(LINK_KEY) ?? (secret ? sheetLink(OWNER_SCRIPT, secret) : '');
+    const saved = localStorage.getItem(LINK_KEY);
+    if (saved?.startsWith(PREVIOUS_OWNER_SCRIPT + '?')) {
+      const key = new URL(saved).searchParams.get('k') || secret;
+      return key ? sheetLink(OWNER_SCRIPT, key) : '';
+    }
+    return saved ?? (secret ? sheetLink(OWNER_SCRIPT, secret) : '');
   } catch { return ''; }
 }
 /** '' = unlinked on purpose. */
@@ -73,15 +79,16 @@ export type SheetEntry = { code: string; id: string; note: string } & (
   { kind: 'Controllo'; name: string; number: string; date: string; checked: string }
 );
 
-export async function writeCompanySheet(link: string, entry: SheetEntry, send: typeof fetch = fetch): Promise<void> {
+export async function writeCompanySheet(link: string, entry: SheetEntry, send: typeof fetch = fetch, abortSignal?: AbortSignal): Promise<void> {
   const url = new URL(link);
   const key = url.searchParams.get('k');
   if (!key || !EXEC_URL.test(url.origin + url.pathname)) throw new Error('Collega il foglio Google prima di scrivere.');
+  const timeout = AbortSignal.timeout(15000);
   const result = await send(url.origin + url.pathname, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
     body: JSON.stringify({ ...entry, k: key }),
-    signal: AbortSignal.timeout(15000),
+    signal: abortSignal ? AbortSignal.any([timeout, abortSignal]) : timeout,
   });
   const reply = await result.json().catch(() => null);
   if (!result.ok || !reply?.ok) throw new Error(reply?.error === 'chiave' ? 'La chiave del foglio è cambiata.' :

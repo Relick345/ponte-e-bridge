@@ -43,6 +43,7 @@ export interface RunnerResult {
   target?: TextHit;
   reviewFrame?: string;
   reviewContext?: string;
+  nextCheck?: string;
 }
 
 /** Excel cells ("A2" -> value) to companies. Columns are found by their title. */
@@ -202,7 +203,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
   let approved = opts.approvedOnce;
   let activeCompany: Company | undefined;
   async function remember(company: Company, note: string) {
-    if (!opts.rememberIssue || io.shouldStop()) return;
+    if (!opts.rememberIssue || io.shouldStop() || company.memoria?.includes('Da verificare: ' + note.slice(0, 700))) return;
     try { await opts.rememberIssue(company, note); }
     catch (error) { opts.log('Memoria Google: ' + (error as Error).message, false); }
   }
@@ -345,8 +346,10 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
         }
         ticked.add(company.codice);
       }
-      await s.keys(['pagedown']);
-      await s.sleep(250);
+      if (ticked.size < companies.length) {
+        await s.keys(['pagedown']);
+        await s.sleep(250);
+      }
     }
     view = await s.settle();
     const count = s.need(view, 'Numero aziende selezionate');
@@ -437,7 +440,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
       } catch (e) {
         if (!(e instanceof Fermata) || e.tipo !== 'azienda') throw e;
         opts.log(`${label}: ${e.message}`, false);
-        mark(company.codice, label, 'failed', e.message);
+        mark(company.codice, label, 'failed', e.nextCheck ? e.message + ' ' + e.nextCheck : e.message);
         if (activeCompany?.codice === company.codice) await remember(company, e.message);
       }
       activeCompany = undefined;
@@ -570,7 +573,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     const kinds = new Set(rows.map((r) => r.tipo));
     const notes = rows.filter((r) => r.tipo === 'nota').length;
     if (kinds.has('altro')) throw new Fermata('C’è una causale che non conosco.', 'azienda');
-    if (kinds.has('vendita') && (kinds.has('parcella') || kinds.has('incassata'))) throw new Fermata('Parcelle e fatture di vendita insieme: decidi tu la causale.', 'azienda');
+    if (kinds.has('vendita') && (kinds.has('parcella') || kinds.has('incassata'))) throw new Fermata('Parcelle e fatture di vendita nello stesso gruppo.', 'azienda', undefined, 'Verifica la causale dei due gruppi prima di registrarli.');
 
     // 1. causale
     if (kinds.has('parcella')) {
@@ -612,7 +615,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     if (light === 'rosso') throw new Fermata(`Resta rosso: ${anomalies(view)}`, 'azienda');
     rows = await readAllRows(count);
     const invoices = rows.filter((r) => r.tipo !== 'nota');
-    if (new Set(invoices.map((r) => r.numero.replace(/\d+/g, '#'))).size > 1) throw new Fermata('Due numerazioni diverse (es. 1 e 1A): vanno in filiali separate.', 'azienda');
+    if (new Set(invoices.map((r) => r.numero.replace(/\d+/g, '#'))).size > 1) throw new Fermata('Due numerazioni diverse (es. 1 e 1A): vanno in filiali separate.', 'azienda', undefined, 'Verifica l’associazione fra serie e filiali in e-Bridge.');
     const numbers = invoices.map((r) => Number(r.numero)).filter(Number.isFinite).sort((a, b) => a - b);
     const missing = numbers.flatMap((n, i) => (i && n - numbers[i - 1] > 1 && n - numbers[i - 1] <= 20 ? [`${numbers[i - 1] + 1}${n - numbers[i - 1] > 2 ? `-${n - 1}` : ''}`] : []));
     if (missing.length) opts.log(`${company.nome}: mancano i numeri ${missing.join(', ')}`, false);
@@ -790,24 +793,28 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
       const view = await s.waitFor((v) => v.note?.id === 'prima-nota' || v.note?.id === 'acquisizione', 'la fattura', 60_000);
       if (view.note?.id === 'acquisizione') return;
       const doc = s.need(view, 'N° documento', { near: s.need(view, 'Protocollo') });
-      const id = `${valueBelow(view, doc)}|${valueBelow(view, s.need(view, 'Protocollo'), 34, 12, 55)}`;
+      const number = valueBelow(view, doc);
+      const protocol = valueBelow(view, s.need(view, 'Protocollo'), 34, 12, 55);
+      if (!/\d/.test(number) || !/^\d+$/.test(protocol.trim())) {
+        throw new Fermata(`${company}: non riesco a identificare la fattura in modo univoco.`, 'tutto', undefined, 'Controlla numero del documento e protocollo in prima nota.');
+      }
+      const id = `${number}|${protocol}`;
       if (id === last) {
         if (++stuck > 20) throw new Fermata(`La fattura ${valueBelow(view, doc)} non si chiude dopo Conferma: guarda i messaggi a destra.`);
         await s.sleep(400);
         continue;
       }
       const why = await checkInvoice(view, rules);
-      const number = valueBelow(view, doc);
-      if (why) throw new Fermata(`${company}, fattura ${number}: ${why} Sistemala, premi Conferma tu e dimmi "continua".`);
+      if (why) throw new Fermata(`${company}, fattura ${number}: ${why.message}`, 'tutto', undefined, why.nextCheck);
       const finalView = await s.look(true);
-      if (finalView.note?.id !== 'prima-nota') throw new Fermata('La prima nota è cambiata prima della conferma.');
+      if (finalView.note?.id !== 'prima-nota') throw new Fermata('La prima nota è cambiata prima della conferma.', 'tutto', undefined, 'Riapri la fattura in lavorazione e verifica il numero prima di continuare.');
       const finalProtocol = s.need(finalView, 'Protocollo');
       const finalDoc = s.need(finalView, 'N° documento', { near: finalProtocol });
       if (`${valueBelow(finalView, finalDoc)}|${valueBelow(finalView, finalProtocol, 34, 12, 55)}` !== id) {
-        throw new Fermata('Documento o protocollo cambiato prima della conferma.');
+        throw new Fermata('Documento o protocollo cambiato prima della conferma.', 'tutto', undefined, 'Confronta numero del documento e protocollo con la fattura da registrare.');
       }
       const finalIssue = blocked(finalView);
-      if (finalIssue) throw new Fermata(`${company}, fattura ${number}: ${finalIssue}`);
+      if (finalIssue) throw new Fermata(`${company}, fattura ${number}: ${finalIssue.message}`, 'tutto', undefined, finalIssue.nextCheck);
       const ok = s.need(finalView, 'Conferma', { near: s.need(finalView, 'Saldo conto') });
       await press(ok, `${company}, fattura ${number}: controllata, tutto torna. Premo Conferma?`);
       opts.log(`${company}: fattura ${number} confermata`);
@@ -817,34 +824,35 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     }
   }
 
-  /** Empty string = nothing blocks this invoice. */
-  function blocked(view: ScreenView): string {
-    if (findText(view.words, 'Messaggi bloccanti')) return 'c’è un messaggio bloccante.';
+  type InvoiceIssue = { message: string; nextCheck?: string };
+
+  function blocked(view: ScreenView): InvoiceIssue | undefined {
+    if (findText(view.words, 'Messaggi bloccanti')) return { message: 'c’è un messaggio bloccante.' };
     const diff = difference(view);
-    if (!isZero(diff)) return `la Differenza è "${diff}", non 0,00.`;
+    if (!isZero(diff)) return { message: `la Differenza è "${diff}", non 0,00.`, nextCheck: 'Confronta il totale XML con imponibile, IVA e righe contabili. Prosegui quando la differenza è zero.' };
     // "Data documento" is also in the XML preview below: the field is the one near the registration date.
     const regAt = s.need(view, 'Data registrazione'), docAt = s.need(view, 'Data documento', { near: regAt });
     const reg = digits(valueBelow(view, regAt)), doc = digits(valueBelow(view, docAt));
-    if (doc.length !== 8 || reg !== doc) return `data registrazione (${reg}) diversa dalla data documento (${doc}).`;
+    if (doc.length !== 8 || reg !== doc) return { message: `data registrazione (${reg}) diversa dalla data documento (${doc}).`, nextCheck: 'Verifica la data del documento nell’XML e il campo Data registrazione.' };
     const button = s.need(view, 'Conferma', { near: s.need(view, 'Saldo conto') });
-    return semaphore(button.c) === 'rosso' ? 'il pulsante Conferma è rosso.' : '';
+    return semaphore(button.c) === 'rosso' ? { message: 'il pulsante Conferma è rosso.' } : undefined;
   }
   const difference = (view: ScreenView) => valueBelow(view, s.need(view, 'Differenza'), 34, 12, 95).replace(/\s/g, '');
   const isZero = (diff: string) => /^[^\d]*0[.,]00$/.test(diff.replace(/[oO]/g, '0'));
 
-  /** Empty string = everything matches, the extra cost rows included. */
-  async function checkInvoice(view: ScreenView, company?: Company): Promise<string> {
+  /** Checks the invoice and its extra costs before confirming. */
+  async function checkInvoice(view: ScreenView, company?: Company): Promise<InvoiceIssue | undefined> {
     const why = blocked(view);
     if (why) return why;
     const pages = await readDocument(view);
-    if (pages.join('').length < 40) return 'non leggo la descrizione della fattura.';
+    if (pages.join('').length < 40) return { message: 'non leggo la descrizione della fattura.' };
     const costs = extraCosts(pages);
-    if (costs.why) return costs.why;
-    if (costs.trasporto && !company?.contoTrasporto) return 'ci sono spese di trasporto: scrivi il loro conto nella colonna "Conto trasporto" del foglio aziende.';
+    if (costs.why) return { message: costs.why };
+    if (costs.trasporto && !company?.contoTrasporto) return { message: 'ci sono spese di trasporto e manca il relativo conto.', nextCheck: 'Verifica il conto e compilalo nella colonna "Conto trasporto" del foglio aziende.' };
     const own = [REGOLE_BASE.contoBollo, ...(company?.contoTrasporto ? [company.contoTrasporto] : [])];
     if (costs.bollo) await addCostRow(STAMP, own[0], own);
     if (costs.trasporto) await addCostRow(costs.trasporto, own[1], own);
-    return costs.bollo || costs.trasporto ? blocked(await s.settle()) : '';
+    return costs.bollo || costs.trasporto ? blocked(await s.settle()) : undefined;
   }
 
   /** Rows of the open invoice. The titles "Al" and "Gr" are too short to be read well: their place comes from the next column. */
@@ -1109,9 +1117,9 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
   } catch (e) {
     if (!(e instanceof Fermata)) throw e;
     const status = e.tipo === 'conferma' ? 'awaiting_confirm' : e.tipo === 'stop' ? 'paused' : 'blocked';
-    const reviewFrame = status === 'blocked' ? await s.reviewFrame().catch(() => undefined) : undefined;
+    const reviewFrame = status === 'blocked' && !e.nextCheck ? await s.reviewFrame().catch(() => undefined) : undefined;
     if (status === 'blocked' && activeCompany) await remember(activeCompany, e.message);
     const reviewContext = activeCompany ? [activeCompany.tabellone?.note, ...(activeCompany.memoria || [])].filter(Boolean).join(' ').slice(0,350) : undefined;
-    return { status, message: e.message, target: e.target, reviewFrame, reviewContext };
+    return { status, message: e.message, target: e.target, reviewFrame, reviewContext, nextCheck: e.nextCheck };
   }
 }
