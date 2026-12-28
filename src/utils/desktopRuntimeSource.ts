@@ -1332,6 +1332,7 @@ class DesktopBridgeApi:
         right_click: bool = False,
         move_duration: float = 0.06,
         triple_click: bool = False,
+        input_target=None,
     ) -> None:
         """Click fisico Win32 diretto su (px, py) — movimento fluido + assestamento hover + supporto singolo/doppio/triplo/destro 1:1."""
         MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -1342,6 +1343,7 @@ class DesktopBridgeApi:
         self._win32_move_physical(px, py, duration=move_duration)
         time.sleep(0.024)
         self._check_stop()  # last moment before the button goes down
+        self._verify_screen_target(input_target, (px, py))
         if right_click:
             self._win32_mouse_event(MOUSEEVENTF_RIGHTDOWN)
             time.sleep(0.016)
@@ -2091,6 +2093,22 @@ class DesktopBridgeApi:
         except Exception:
             return None
 
+    def capture_ebridge_review(self, target):
+        if not isinstance(target, dict):
+            return {"ok": False, "error": "Schermata e-Bridge non verificata."}
+        try:
+            self._verify_screen_target(target)
+            wins = [w for w in self.list_user_windows() if not w.get("isSelf")]
+            window = self._ebridge_window("e-Bridge", wins)
+            if not window or int(window.get("hwnd") or 0) != int(target["hwnd"]):
+                return {"ok": False, "error": "La finestra di e-Bridge è cambiata."}
+            rect = target["rect"]
+            result = self.capture_rect_crop(rect["left"], rect["top"], rect["width"], rect["height"])
+            self._verify_screen_target(target)
+            return result
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     def capture_rect_crop(self, left_n: float, top_n: float, width_n: float, height_n: float) -> dict:
         """Ritaglio a piena risoluzione di un rettangolo 0..1000 (es. la finestra Remote Desktop affiancata):
         piu' pixel per carattere = lettura dei campi e-Bridge molto piu' precisa e un'immagine piu' piccola."""
@@ -2185,6 +2203,7 @@ class DesktopBridgeApi:
         with self.ocr_lock:
             try:
                 rect = None
+                hwnd = 0
                 if title_query:
                     wins = [w for w in self.list_user_windows() if not w.get("isSelf")]
                     match = self._ebridge_window(title_query, wins)
@@ -2192,7 +2211,8 @@ class DesktopBridgeApi:
                         return {"ok": False, "error": f"Nessuna finestra '{title_query}' aperta."}
                     if int(match.get("hwnd") or 0) != int(self._get_foreground_info().get("hwnd") or 0):
                         return {"ok": False, "notForeground": True, "error": f"'{title_query}' non e' in primo piano."}
-                    rect = self._hwnd_rect_norm(int(match.get("hwnd") or 0))
+                    hwnd = int(match.get("hwnd") or 0)
+                    rect = self._hwnd_rect_norm(hwnd)
                     if rect is None:
                         return {"ok": False, "error": f"'{title_query}' e' sull'altro schermo: spostalo su quello principale."}
                 img = self._grab_primary()
@@ -2205,7 +2225,10 @@ class DesktopBridgeApi:
                 if fresh:
                     self._last_read = None
                 words = self._read_changes(img, (left, top, right, bottom))
-                return {"ok": True, "words": words, "width": sw, "height": sh}
+                if hwnd:
+                    self._verify_screen_target({"hwnd": hwnd, "rect": rect})
+                return {"ok": True, "words": words, "width": sw, "height": sh,
+                        "inputTarget": {"hwnd": hwnd, "rect": rect} if hwnd else None}
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
@@ -2542,7 +2565,7 @@ class DesktopBridgeApi:
             self._check_stop()
             yield
 
-    def _send_unicode_text(self, text: str, char_delay: float = 0.008) -> None:
+    def _send_unicode_text(self, text: str, char_delay: float = 0.008, input_target=None) -> None:
         """Digita qualsiasi carattere Unicode/italiano (àèéìòù€) via Win32 SendInput KEYEVENTF_UNICODE.
         Funziona anche dentro Remote Desktop quando gli appunti (clipboard) sono disabilitati!"""
         from ctypes import wintypes
@@ -2587,6 +2610,7 @@ class DesktopBridgeApi:
         s = str(text or "")
         for ch in s:
             self._check_stop()
+            self._verify_screen_target(input_target, verify_rect=False)
             if ch == "\\n":
                 pyautogui.press("enter")
                 continue
@@ -2631,6 +2655,17 @@ class DesktopBridgeApi:
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
+    def _verify_screen_target(self, target, point=None, verify_rect=True):
+        if target is None:
+            return
+        hwnd = int(target["hwnd"])
+        if hwnd <= 0 or int(self._get_foreground_info().get("hwnd") or 0) != hwnd:
+            raise RuntimeError("La finestra è cambiata dopo la lettura. Riprendi da e-Bridge.")
+        if verify_rect and self._hwnd_rect_norm(hwnd) != target["rect"]:
+            raise RuntimeError("La finestra si è spostata dopo la lettura. Riprendi da e-Bridge.")
+        if point and self._get_root_hwnd_at(*point) != hwnd:
+            raise RuntimeError("Il punto da cliccare è coperto o fuori da e-Bridge.")
+
     def execute_click(
         self,
         x_norm: float,
@@ -2639,12 +2674,15 @@ class DesktopBridgeApi:
         right_click: bool = False,
         speed: str = "",
         triple_click: bool = False,
+        input_target=None,
     ) -> dict:
         with self._action():
             try:
                 prof = self._get_speed_profile(speed)
                 px, py = self._norm_to_px(x_norm, y_norm)
-                self._ensure_self_not_covering(px, py)
+                self._verify_screen_target(input_target, (px, py))
+                if input_target is None:
+                    self._ensure_self_not_covering(px, py)
                 self._win32_click_at(
                     px,
                     py,
@@ -2652,6 +2690,7 @@ class DesktopBridgeApi:
                     right_click=right_click,
                     move_duration=prof["move"],
                     triple_click=triple_click,
+                    input_target=input_target,
                 )
                 return {"ok": True, "px": px, "py": py, "tripleClick": bool(triple_click)}
             except pyautogui.FailSafeException:
@@ -3278,7 +3317,7 @@ class DesktopBridgeApi:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def execute_keys(self, keys: list, repeat: int = 1, speed: str = "") -> dict:
+    def execute_keys(self, keys: list, repeat: int = 1, speed: str = "", input_target=None) -> dict:
         with self._action():
             try:
                 normalized = [
@@ -3313,6 +3352,7 @@ class DesktopBridgeApi:
                 reps = max(1, min(15, int(repeat or 1)))
                 hk_interval = 0.032 if prof["name"] == "safe" else 0.018 if prof["name"] == "normal" else 0.012
                 for idx in range(reps):
+                    self._verify_screen_target(input_target)
                     if len(normalized) == 1:
                         pyautogui.press(normalized[0])
                     else:
@@ -3326,7 +3366,7 @@ class DesktopBridgeApi:
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
-    def execute_key_sequence(self, steps: list, speed: str = "") -> dict:
+    def execute_key_sequence(self, steps: list, speed: str = "", input_target=None) -> dict:
         """TURBO: esegue una catena rapida di scorciatoie + testi Unicode in una singola chiamata atomica
         (es. Ctrl+L -> URL -> Invio, oppure F2 -> Down -> Invio su Buffetti e-Bridge) mantenendo tutte le protezioni."""
         with self._action():
@@ -3336,6 +3376,7 @@ class DesktopBridgeApi:
                 prof = self._get_speed_profile(speed)
                 hk_interval = 0.030 if prof["name"] == "safe" else 0.018 if prof["name"] == "normal" else 0.012
                 char_delay = float(prof.get("char_delay", 0.005))
+                self._verify_screen_target(input_target)
                 fg = self._get_foreground_info()
                 if fg.get("isSelf"):
                     self.lower_self_behind()
@@ -3346,6 +3387,7 @@ class DesktopBridgeApi:
                 for raw_step in steps[:16]:
                     if not isinstance(raw_step, dict):
                         continue
+                    self._verify_screen_target(input_target)
                     raw_keys = raw_step.get("keys")
                     raw_text = raw_step.get("text")
                     if isinstance(raw_keys, list) and len(raw_keys) > 0:
@@ -3364,6 +3406,7 @@ class DesktopBridgeApi:
                             return {"ok": False, "blockedSelfClose": True, "error": "Bloccato Alt+F4 su Ponte e-Bridge."}
                         reps = max(1, min(10, int(raw_step.get("repeat") or 1)))
                         for r_idx in range(reps):
+                            self._verify_screen_target(input_target)
                             if len(normalized) == 1:
                                 pyautogui.press(normalized[0])
                             else:
@@ -3372,7 +3415,10 @@ class DesktopBridgeApi:
                                 self._pause(prof["key_gap"])
                         executed += 1
                     elif isinstance(raw_text, str) and raw_text != "":
-                        self._send_unicode_text(raw_text, char_delay=char_delay)
+                        if input_target is None:
+                            self._send_unicode_text(raw_text, char_delay=char_delay)
+                        else:
+                            self._send_unicode_text(raw_text, char_delay=char_delay, input_target=input_target)
                         executed += 1
 
                     wait_ms = raw_step.get("waitMs")
@@ -3750,15 +3796,20 @@ class DesktopBridgeApi:
                     except Exception:
                         pass
 
-    def execute_scroll(self, direction: str = "down", amount: int = 4, x_norm=None, y_norm=None) -> dict:
+    def execute_scroll(self, direction: str = "down", amount: int = 4, x_norm=None, y_norm=None, input_target=None) -> dict:
         """Scroll fluido e mirato verticale (up/down) o orizzontale (left/right) esattamente sul riquadro (x, y)."""
         with self._action():
             try:
+                point = None
                 if x_norm is not None and y_norm is not None:
                     px, py = self._norm_to_px(float(x_norm), float(y_norm))
-                    self._ensure_self_not_covering(px, py)
+                    point = (px, py)
+                    self._verify_screen_target(input_target, point)
+                    if input_target is None:
+                        self._ensure_self_not_covering(px, py)
                     self._win32_move_physical(px, py, duration=0.06)
                     time.sleep(0.04)
+                self._verify_screen_target(input_target, point)
                 dir_low = str(direction or "down").strip().lower()
                 notches = max(1, min(14, int(amount or 4)))
                 if dir_low in ("left", "right"):
@@ -3766,6 +3817,7 @@ class DesktopBridgeApi:
                     pyautogui.keyDown("shift")
                     try:
                         for _ in range(notches):
+                            self._verify_screen_target(input_target, point)
                             pyautogui.scroll(sign * 120)
                             time.sleep(0.018)
                     finally:
@@ -3773,6 +3825,7 @@ class DesktopBridgeApi:
                     return {"ok": True, "direction": dir_low, "delta": sign * notches * 120}
                 sign = 1 if dir_low == "up" else -1
                 for _ in range(notches):
+                    self._verify_screen_target(input_target, point)
                     pyautogui.scroll(sign * 120)
                     time.sleep(0.016)
                 return {"ok": True, "direction": dir_low, "delta": sign * notches * 120}
@@ -4671,6 +4724,7 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     bool(body.get("rightClick", False)),
                     str(body.get("speed") or ""),
                     bool(body.get("tripleClick", False)),
+                    body.get("inputTarget"),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/action/keys":
@@ -4678,12 +4732,14 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     body.get("keys", []),
                     int(body.get("repeat", 1)),
                     str(body.get("speed") or ""),
+                    body.get("inputTarget"),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/action/key-sequence":
                 res = api.execute_key_sequence(
                     body.get("steps", []),
                     str(body.get("speed") or ""),
+                    body.get("inputTarget"),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
             elif route == "/action/type-ade-credential":
@@ -4718,8 +4774,12 @@ def start_local_http_servers(api: DesktopBridgeApi) -> list:
                     int(body.get("amount", 4)),
                     body.get("x", None),
                     body.get("y", None),
+                    body.get("inputTarget"),
                 )
                 self._send_json(200 if res.get("ok") else 500, res)
+            elif route == "/screen/ebridge-review":
+                res = api.capture_ebridge_review(body.get("inputTarget"))
+                self._send_json(200 if res.get("ok") else 409, res)
             elif route == "/screen/crop-rect":
                 res = api.capture_rect_crop(
                     body.get("left", 0), body.get("top", 0), body.get("width", 1000), body.get("height", 1000)

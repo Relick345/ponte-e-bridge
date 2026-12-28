@@ -260,4 +260,19 @@ except ImportError:
     out["changes"] = None  # no Pillow on this PC: nothing to test with
 else:
     out["changes"] = reads_only_changes(RealImage, RealChops, RealFilter)
+guarded = app.DesktopBridgeApi()
+rect = {"left": 0, "top": 0, "width": 1000, "height": 1000}
+target = {"hwnd": 82, "rect": rect}
+guarded._hwnd_rect_norm = lambda _: rect
+guarded._get_foreground_info = lambda: {"hwnd": 81}
+guarded._get_root_hwnd_at = lambda *_: 83
+guarded._norm_to_px = lambda *_: (500,500)
+keys.clear()
+wrong_keys = guarded.execute_keys(["enter"], input_target=target)
+guarded._get_foreground_info = lambda: {"hwnd": 82}
+covered_click = guarded.execute_click(500,500,input_target=target)
+guarded._hwnd_rect_norm = lambda _: dict(rect, left=10)
+moved_keys = guarded.execute_key_sequence([{"keys":["tab"]}],input_target=target)
+out["inputGuard"] = not any(x["ok"] for x in (wrong_keys,covered_click,moved_keys)) and not keys
+
 print(json.dumps(out))

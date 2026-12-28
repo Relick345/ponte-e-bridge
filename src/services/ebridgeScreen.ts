@@ -26,6 +26,7 @@ const LONG_WAIT_MS = 12 * 60_000;
 
 export function createScreenDriver(io: ScreenIo, log: (message: string, ok?: boolean) => void, speed: string) {
   const now = io.now || Date.now;
+  let inputTarget: unknown;
   let size = { width: 1920, height: 1080 };
   /** Messages answered since the last clear, so the caller knows what happened on the way. */
   const answered = new Set<string>();
@@ -33,7 +34,8 @@ export function createScreenDriver(io: ScreenIo, log: (message: string, ok?: boo
   const checkStop = () => { if (io.shouldStop()) throw new Fermata('Fermato. Dimmi "continua" per ripartire da qui.', 'stop'); };
   const act = async (path: string, payload: Record<string, unknown>) => {
     checkStop();
-    const res = await io.postBridgeAction(path, { speed, ...payload }, 8000);
+    if (!inputTarget) throw new Fermata('Aggiorna il ponte Windows per verificare la finestra prima di inviare comandi.');
+    const res = await io.postBridgeAction(path, { speed, ...payload, inputTarget }, 8000);
     checkStop(); // a command cut by Stop is a pause, not an error
     if (!res.ok) throw new Fermata(`Comando non riuscito: ${res.error || path}`);
   };
@@ -44,6 +46,7 @@ export function createScreenDriver(io: ScreenIo, log: (message: string, ok?: boo
       checkStop();
       const res = await io.postBridgeAction('/screen/text', { title: WINDOW, fresh }, 25_000);
       if (res.ok && Array.isArray(res.words)) {
+        inputTarget = res.inputTarget;
         const words = res.words as ScreenWord[];
         size = { width: Number(res.width) || size.width, height: Number(res.height) || size.height };
         const note = MAPPA.find((n) => n.vedi?.every((v) => findText(words, v)));
@@ -60,6 +63,8 @@ export function createScreenDriver(io: ScreenIo, log: (message: string, ok?: boo
     await act('/action/click', { x: (x / size.width) * 1000, y: (y / size.height) * 1000, doubleClick });
     await io.sleep(180);
   };
+  const scroll = (direction: string, amount: number, x: number, y: number) =>
+    act('/action/scroll', { direction, amount, x: (x / size.width) * 1000, y: (y / size.height) * 1000 });
   const keys = async (k: string[], repeat = 1) => {
     for (let left = repeat; left > 0; left -= 10) await act('/action/keys', { keys: k, repeat: Math.min(10, left) });
   };
@@ -87,13 +92,14 @@ export function createScreenDriver(io: ScreenIo, log: (message: string, ok?: boo
       answered.add(note.id);
       if (note.rispondi === 'chiudi') {
         const button = findText(view.words, 'Chiudi');
-        if (button) await clickAt(button.cx, button.cy); else await keys(['esc']);
+        if (!button) throw new Fermata('Il pulsante Chiudi non è leggibile.');
+        await clickAt(button.cx, button.cy);
       } else {
         const ask = findText(view.words, 'Si vuole proseguire')!;
         const row = view.words.filter((w) => Math.abs(w.y + w.h / 2 - ask.cy) < 14 && w.x > ask.x + ask.w);
         const yes = row.find((w) => /^s[iìíl1]$/i.test(w.t));
-        // "No" is the ready button: if "Sì" is not readable, one step left then Enter. If the arrow fails, the answer is No: safe.
-        if (yes) await clickAt(yes.x + yes.w / 2, yes.y + yes.h / 2); else { await keys(['left']); await keys(['enter']); }
+        if (!yes) throw new Fermata(`Il pulsante Sì in «${note.titolo}» non è leggibile. Verifica la finestra.`);
+        await clickAt(yes.x + yes.w / 2, yes.y + yes.h / 2);
       }
       log(`${note.titolo}: rispondo ${note.rispondi === 'si' ? 'Sì' : 'Chiudi'}`);
       await io.sleep(350);
@@ -127,7 +133,13 @@ export function createScreenDriver(io: ScreenIo, log: (message: string, ok?: boo
     return res.boxes as CheckBox[];
   }
 
-  return { look, settle, waitFor, waitScreen, need, clickAt, keys, typeTab, boxes, answered, sleep: io.sleep, now };
+  async function reviewFrame(): Promise<string | undefined> {
+    if (!inputTarget || io.shouldStop()) return;
+    const res = await io.postBridgeAction('/screen/ebridge-review', { inputTarget }, 4500);
+    if (res.ok && typeof res.dataUrl === 'string' && !io.shouldStop()) return res.dataUrl;
+  }
+
+  return { look, settle, reviewFrame, waitFor, waitScreen, need, clickAt, scroll, keys, typeTab, boxes, answered, sleep: io.sleep, now };
 }
 
 export type ScreenDriver = ReturnType<typeof createScreenDriver>;

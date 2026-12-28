@@ -38,6 +38,7 @@ export interface RunnerResult {
   status: 'completed' | 'paused' | 'awaiting_confirm' | 'blocked';
   message: string;
   target?: TextHit;
+  reviewFrame?: string;
 }
 
 /** Excel cells ("A2" -> value) to companies. Columns are found by their title. */
@@ -105,6 +106,11 @@ export function tabelloneSummary(all: Company[], query: string): string {
 /** The code can be misread by one digit, so it needs a second proof: VAT number or name. */
 export function sameCompany(c: Company, seen: { codice: string; nome: string; piva?: string }): boolean {
   const nome = similarity(c.nome, seen.nome);
+  if (c.tabellone) {
+    if (seen.codice !== c.codice) return false;
+    if (c.piva && seen.piva) return seen.piva === c.piva && nome >= 0.6;
+    return nome >= 0.85;
+  }
   if (seen.codice === c.codice) return nome >= 0.6 || (!!c.piva && seen.piva === c.piva);
   // Two companies can share one VAT number (old and new record): only digits the reader really swaps are forgiven.
   const wrong = [...c.codice].flatMap((d, i) => (d === seen.codice[i] ? [] : [[d, seen.codice[i]].sort().join('')]));
@@ -232,8 +238,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     let view = await s.settle();
     const prepared = queue.some((q) => q.id === 'richieste' && q.status === 'active');
     if (prepared && view.note?.id !== 'pianificazione') {
-      mark('richieste', 'Richieste ad AdE', 'done', 'Confermate da te');
-      return;
+      throw new Fermata('La pianificazione è cambiata. Verifica in e-Bridge se la richiesta risulta inviata.');
     }
     if (!prepared) {
       if (view.note?.id === 'pianificazione' || view.note?.id === 'selezione-aziende') {
@@ -275,6 +280,8 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
       view = await s.waitScreen('pianificazione', 20_000);
       mark('richieste', 'Richieste ad AdE', 'active', `${found} aziende, dal ${dal} al ${al}`);
     }
+    view = await s.look(true);
+    if (view.note?.id !== 'pianificazione') throw new Fermata('La schermata di pianificazione è cambiata.');
     await press(s.need(view, 'Conferma'), 'Richieste pronte. Controlla periodo e aziende: premo Conferma?');
     await s.sleep(1500);
     await s.waitFor((v) => v.note?.id !== 'pianificazione', 'la fine dell’invio delle richieste', 60_000);
@@ -293,6 +300,12 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     const colorX = first.x - 12;
     const readBoxes = () => s.boxes(list, colorX);
     const between = (row: TextRow, a: number, b: number) => row.words.filter((w) => w.x + w.w / 2 >= a && w.x + w.w / 2 < b).map((w) => w.t).join(' ');
+    const visibleRows = (v: ScreenView) => toRows(v.words, { x: list.x, y: list.y, w: vat.x + 100 - list.x, h: list.h + 6 }).map((r) => ({
+      y: r.y,
+      codice: digits(between(r, list.x + 22, head.x - 8)),
+      nome: between(r, head.x - 8, vat.x - 6),
+      piva: digits(between(r, vat.x - 6, vat.x + 100)),
+    }));
     const ticked = new Set<string>();
     let last = '';
     const start = (await readBoxes())[0];
@@ -301,12 +314,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
 
     for (let page = 0; page < 120 && ticked.size < companies.length; page++) {
       if (page) view = await s.settle();
-      const rows = toRows(view.words, { x: list.x, y: list.y, w: vat.x + 100 - list.x, h: list.h + 6 }).map((r) => ({
-        y: r.y,
-        codice: digits(between(r, list.x + 22, head.x - 8)),
-        nome: between(r, head.x - 8, vat.x - 6),
-        piva: digits(between(r, vat.x - 6, vat.x + 100)),
-      }));
+      const rows = visibleRows(view);
       const signature = rows.map((r) => r.codice + r.piva).join(',');
       if (signature === last) break;
       last = signature;
@@ -315,7 +323,16 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
         const company = companies.find((c) => !ticked.has(c.codice) && sameCompany(c, row));
         const at = boxes.findIndex((b) => Math.abs(b.y - row.y) < 9);
         if (!company || at < 0) continue;
-        if (!boxes[at].on) boxes = await tickRow(at, boxes, readBoxes, head.x + 30);
+        if (!boxes[at].on) {
+          const verify = async () => {
+            const current = await s.look();
+            if (current.note?.id !== 'selezione-aziende' ||
+                !visibleRows(current).some(v => Math.abs(v.y - boxes[at].y) < 9 && v.codice === row.codice && sameCompany(company, v))) {
+              throw new Fermata(`La riga della ditta ${company.codice} si è spostata o non è leggibile.`);
+            }
+          };
+          boxes = await tickRow(at, boxes, readBoxes, head.x + 30, verify);
+        }
         ticked.add(company.codice);
       }
       await s.keys(['pagedown']);
@@ -326,22 +343,30 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     const shown = Number(numberAfter(view, count));
     if (!ticked.size || shown !== ticked.size) throw new Fermata(`e-Bridge conta ${shown} aziende, io ne ho spuntate ${ticked.size}: controlla l’elenco.`);
     const missing = companies.filter((c) => !ticked.has(c.codice));
-    if (missing.length) opts.log(`Non trovate in e-Bridge: ${missing.map((c) => `${c.codice} ${c.nome}`).join(', ').slice(0, 400)}`, false);
+    if (missing.length && companies.some(c => c.tabellone)) {
+      throw new Fermata(`Selezionate ${ticked.size} ditte su ${companies.length}. Mancano i codici ${missing.map(c => c.codice).join(', ')}. Verifica l’elenco prima di inviare.`);
+    }
+    if (missing.length) opts.log(`Non trovate in e-Bridge: ${missing.map((c) => c.codice).join(', ').slice(0, 400)}`, false);
     const ok = s.need(view, 'Conferma', { near: count });
     await s.clickAt(ok.cx, ok.cy);
     return ticked.size;
   }
 
-  async function tickRow(at: number, boxes: CheckBox[], readBoxes: () => Promise<CheckBox[]>, nameX: number): Promise<CheckBox[]> {
+  async function tickRow(at: number, boxes: CheckBox[], readBoxes: () => Promise<CheckBox[]>, nameX: number, verify: () => Promise<void>): Promise<CheckBox[]> {
     const cur = boxes.findIndex((b) => isBlue(b.c));
     if (cur < 0) await s.clickAt(nameX, boxes[at].y);
     else if (cur !== at) await s.keys([at > cur ? 'down' : 'up'], Math.abs(at - cur));
     let now = await readBoxes();
     if (!now[at] || !isBlue(now[at].c)) { await s.clickAt(nameX, boxes[at].y); now = await readBoxes(); }
     if (now.length !== boxes.length || !isBlue(now[at].c)) throw new Fermata('L’elenco delle aziende si è mosso da solo: ricomincio quando dici "continua".');
+    await verify();
     if (!now[at].on) await s.keys(['space']);
     now = await readBoxes();
-    if (!now[at]?.on) { await s.clickAt(boxes[at].x, boxes[at].y); now = await readBoxes(); }
+    if (!now[at]?.on) {
+      await verify();
+      await s.clickAt(boxes[at].x, boxes[at].y);
+      now = await readBoxes();
+    }
     if (!now[at]?.on) throw new Fermata('La casella dell’azienda non si spunta.');
     return now;
   }
@@ -372,7 +397,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
         // The list may be longer than the screen.
         if (next.signature === lastList || !next.signature) break;
         lastList = next.signature;
-        await io.postBridgeAction('/action/scroll', { direction: 'down', amount: 5, x: (next.x / view.width) * 1000, y: (next.y / view.height) * 1000 });
+        await s.scroll('down', 5, next.x, next.y);
         await s.sleep(300);
         view = await s.settle();
         continue;
@@ -759,7 +784,16 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
       const why = await checkInvoice(view, rules);
       const number = valueBelow(view, doc);
       if (why) throw new Fermata(`${company}, fattura ${number}: ${why} Sistemala, premi Conferma tu e dimmi "continua".`);
-      const ok = s.need(view, 'Conferma', { near: s.need(view, 'Saldo conto') });
+      const finalView = await s.look(true);
+      if (finalView.note?.id !== 'prima-nota') throw new Fermata('La prima nota è cambiata prima della conferma.');
+      const finalProtocol = s.need(finalView, 'Protocollo');
+      const finalDoc = s.need(finalView, 'N° documento', { near: finalProtocol });
+      if (`${valueBelow(finalView, finalDoc)}|${valueBelow(finalView, finalProtocol, 34, 12, 55)}` !== id) {
+        throw new Fermata('Documento o protocollo cambiato prima della conferma.');
+      }
+      const finalIssue = blocked(finalView);
+      if (finalIssue) throw new Fermata(`${company}, fattura ${number}: ${finalIssue}`);
+      const ok = s.need(finalView, 'Conferma', { near: s.need(finalView, 'Saldo conto') });
       await press(ok, `${company}, fattura ${number}: controllata, tutto torna. Premo Conferma?`);
       opts.log(`${company}: fattura ${number} confermata`);
       last = id;
@@ -773,11 +807,10 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     if (findText(view.words, 'Messaggi bloccanti')) return 'c’è un messaggio bloccante.';
     const diff = difference(view);
     if (!isZero(diff)) return `la Differenza è "${diff}", non 0,00.`;
-    // The first digit is highlighted (the cursor is there) and can be misread: the other seven are enough.
     // "Data documento" is also in the XML preview below: the field is the one near the registration date.
     const regAt = s.need(view, 'Data registrazione'), docAt = s.need(view, 'Data documento', { near: regAt });
     const reg = digits(valueBelow(view, regAt)), doc = digits(valueBelow(view, docAt));
-    if (doc.length !== 8 || reg.slice(-7) !== doc.slice(-7)) return `data registrazione (${reg}) diversa dalla data documento (${doc}).`;
+    if (doc.length !== 8 || reg !== doc) return `data registrazione (${reg}) diversa dalla data documento (${doc}).`;
     const button = s.need(view, 'Conferma', { near: s.need(view, 'Saldo conto') });
     return semaphore(button.c) === 'rosso' ? 'il pulsante Conferma è rosso.' : '';
   }
@@ -850,9 +883,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
   async function readDocument(view: ScreenView): Promise<string[]> {
     const tab = s.need(view, 'Documento XML'), foot = s.need(view, 'Saldo conto');
     const area: Rect = { x: s.need(view, 'Registrazione contabile').x - 20, y: tab.y + tab.h + 2, w: 1060, h: foot.y - tab.y - tab.h - 8 };
-    const scroll = (direction: string, amount: number) => io.postBridgeAction('/action/scroll', {
-      direction, amount, x: ((tab.cx) / view.width) * 1000, y: ((area.y + area.h / 2) / view.height) * 1000,
-    });
+    const scroll = (direction: string, amount: number) => s.scroll(direction, amount, tab.cx, area.y + area.h / 2);
     await scroll('up', 20);
     const pages: string[] = [];
     let last = '';
@@ -1057,6 +1088,7 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
   } catch (e) {
     if (!(e instanceof Fermata)) throw e;
     const status = e.tipo === 'conferma' ? 'awaiting_confirm' : e.tipo === 'stop' ? 'paused' : 'blocked';
-    return { status, message: e.message, target: e.target };
+    const reviewFrame = status === 'blocked' ? await s.reviewFrame().catch(() => undefined) : undefined;
+    return { status, message: e.message, target: e.target, reviewFrame };
   }
 }

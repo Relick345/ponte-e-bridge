@@ -1612,11 +1612,27 @@ export async function runAutonomousDesktopLoop(
     const ok = result.status === 'completed';
     const asks = result.status === 'awaiting_confirm';
     callbacks.onActionLog({ ok: ok || asks, toolName: 'ebridge', label: result.message });
+    let message = result.message;
+    if (result.reviewFrame && !isInterrupted()) {
+      callbacks.onFrame?.(result.reviewFrame);
+      const review = await deps.requestAgentStep({
+        imageBase64: result.reviewFrame,
+        mimeType: 'image/jpeg',
+        goal: 'Revisione e-Bridge in sola lettura. Indica in una frase quale dato o stato verificare.',
+        details: 'Operazione: ' + ebridgeOrder + '. Blocco rilevato dal ponte: ' + result.message.slice(0, 330),
+        requireSaveConfirm: true,
+        stepNumber: 1,
+        maxSteps: 1,
+        speedMode: cp.speedMode,
+      }, 12000).catch(() => null);
+      const suggestion = review?.data?.userMessage?.trim();
+      if (!isInterrupted() && review?.ok && suggestion) message += '\nRevisione IA: ' + suggestion.slice(0, 320);
+    }
     commit({
-      status: result.status, stepCount: cp.stepCount + actions, progressSummary: result.message, pauseReason: ok ? '' : result.message,
+      status: result.status, stepCount: cp.stepCount + actions, progressSummary: message, pauseReason: ok ? '' : message,
       pendingSaveTarget: asks && result.target ? { x: result.target.cx, y: result.target.cy, label: 'Conferma' } : null,
     });
-    return { ok: ok || asks, status: result.status, stepsExecuted: actions, summary: result.message, userMessage: result.message, checkpoint: { ...cp } };
+    return { ok: ok || asks, status: result.status, stepsExecuted: actions, summary: message, userMessage: message, checkpoint: { ...cp } };
   }
 
   const timings = getSpeedTimings(cp.speedMode);
