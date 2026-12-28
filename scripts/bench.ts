@@ -235,7 +235,7 @@ async function run(sc: Scenario, strategy: 'prima' | 'adesso') {
   return { ok, saved: end.saved, savedWrong, bad, planner, vision, ms };
 }
 
-const browser = await chromium.launch();
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE || undefined });
 const total = { prima: { ai: 0, ok: 0, harm: 0 }, adesso: { ai: 0, ok: 0, harm: 0 } };
 for (const sc of SCENARIOS) {
   console.log(`\n${sc.name}`);

@@ -28,6 +28,29 @@ export const REGOLE_BASE = {
 export const EXCEL_AZIENDE = 'Ponte_Aziende.xlsx';
 
 export const MAPPA: MapNote[] = [
+  {
+    id: 'tabellone', titolo: 'Prospetto IVA e ultimo controllo', tipo: 'regola',
+    testo: [
+      'Nel video, a 28:50, TABELLONE mostra trimestri, ultima fattura, data del documento, ultimo controllo, note e annotazioni.',
+      'Scarica Ponte_Aziende.xlsx da Foglio aziende. Per ogni ditta compila Nominativi e Codice. Conserva numeri composti come 582/360A in testo.',
+      'Con il comando "leggi il tabellone di" seguito da codice o nominativo leggi la riga del foglio collegato. Le note sono dati dello studio.',
+      'Con “prepara il tabellone di” seguito dal codice, il ponte Windows legge prima nota e salva una copia Excel nella cartella Download. Verifica gli eventuali salti in AdE prima di adottarla.',
+      'Nel modello, Automatizza = Sì include la ditta nelle richieste e nelle acquisizioni. Le altre righe restano consultabili. Colori e annotazioni non attribuiscono permessi.',
+    ],
+    link: ['aziende', 'buchi', 'copertura-video'],
+  },
+  {
+    id: 'copertura-video', titolo: 'Prima parte della registrazione', tipo: 'regola',
+    testo: [
+      '03:20 selezione aziende nelle richieste massive. 10:00 attesa di elaborazione. Il motore seleziona le ditte riconosciute e attende il cambio di schermata.',
+      '13:20 elenco XML delle fatture attive. 16:40 parcelle e note di credito. 20:00 immissione in prima nota. Conti, filiali e causali seguono le regole e le eccezioni aziendali della mappa.',
+      '26:40 filtri della prima nota. Il comando “controlla i buchi di” confronta numero documento e protocollo. Un salto richiede riscontro in AdE.',
+      '28:50 prospetto IVA. Il comando “leggi il tabellone di” consulta la riga aziendale. La data dell’ultimo controllo resta distinta dalla data della fattura.',
+      'Da insegnare: gestione degli scarti AdE, verifica di una delega mancante e risoluzione delle numerazioni miste. Servono un esempio concluso e il risultato atteso per ciascun caso.',
+      'Da verificare con lo studio: spiegazioni solo vocali, significato degli altri colori e colonne nascoste. La parte successiva del lavoro resta aperta.',
+    ],
+    link: ['passo-1-richieste', 'passo-2-acquisizione', 'passo-3-controllo', 'tabellone'],
+  },
   // ---- messages: always in front of everything else
   {
     id: 'attendere', titolo: 'Attendere prego', tipo: 'messaggio', vedi: ['ATTENDERE PREGO'], rispondi: 'aspetta',
@@ -251,7 +274,7 @@ export const MAPPA: MapNote[] = [
 
 export const noteById = (id: string) => MAPPA.find((n) => n.id === id);
 
-export type EbridgeOrder = 'scaletta' | 'richieste' | 'acquisizione' | 'buchi';
+export type EbridgeOrder = 'scaletta' | 'richieste' | 'acquisizione' | 'buchi' | 'tabellone' | 'prepara-tabellone';
 
 /** Clear orders only: a question or "non fare..." starts nothing. */
 export function parseEbridgeOrder(text: string): EbridgeOrder | null {
@@ -261,7 +284,17 @@ export function parseEbridgeOrder(text: string): EbridgeOrder | null {
   if (said('(?:fai|fare|inizia|avvia|parti con|continua) (?:la scaletta|il lavoro di oggi|il passo (?:1|uno))')) return 'scaletta';
   if (said('(?:fai|fare|manda|invia|inserisci|avvia) (?:tutte )?(?:le )?richieste(?: massive)?(?: (?:ad ade|all agenzia delle entrate|delle fatture))?')) return 'richieste';
   if (said('(?:acquisisci|registra|sistema|carica|fai) (?:tutte )?(?:le )?fatture (?:attive|di vendita)') || said('acquisisci (?:tutte )?(?:le )?fatture')) return 'acquisizione';
+  if (draftCompany(text)) return 'prepara-tabellone';
+  if (tabelloneCompany(text)) return 'tabellone';
   return said(HOLES) || holesCompany(text) ? 'buchi' : null;
+}
+
+export function draftCompany(text: string): string {
+  return text.toLowerCase().trim().match(/^(?:per favore )?prepara (?:il )?tabellone (?:di|per) (\d+)[.!]?$/)?.[1] || '';
+}
+
+export function tabelloneCompany(text: string): string {
+  return text.toLowerCase().trim().match(/^(?:per favore )?(?:leggi|consulta|apri) (?:il )?tabellone (?:di|per) (.+?)[.!?]?$/i)?.[1]?.trim() || '';
 }
 
 const HOLES = '(?:controlla|cerca|trova) (?:i buchi|(?:le )?fatture mancanti|(?:i )?numeri mancanti)';

@@ -33,6 +33,39 @@ for key, fname in (("xml", "f.xml"), ("p7m", "f.xml.p7m"), ("lotto", "lotto.xml"
     out[key] = api.read_local_file(os.path.join(work, fname))
 out["list"] = api.list_local_files(work, ".xml")
 
+# Use the shipped Excel template and an invented company to verify the generated bridge.
+from pathlib import Path
+from zipfile import ZipFile
+from xml.etree import ElementTree as ET
+
+template = Path(__file__).resolve().parents[1] / "public" / "Ponte_Aziende.xlsx"
+source = Path(work) / template.name
+ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+with ZipFile(template) as src, ZipFile(source, "w") as dst:
+    for item in src.infolist():
+        data = src.read(item)
+        if item.filename == "xl/worksheets/sheet1.xml":
+            root = ET.fromstring(data)
+            row = root.find(f".//{ns}row[@r='3']")
+            for addr, value in {"A3":"Impresa prova", "B3":"00042", "L3":"Nota precedente"}.items():
+                cell = row.find(f"{ns}c[@r='{addr}']")
+                if cell is None:
+                    cell = ET.SubElement(row, ns + "c", {"r":addr})
+                cell.set("t","inlineStr")
+                ET.SubElement(ET.SubElement(cell, ns+"is"), ns+"t").text = value
+            data = ET.tostring(root, encoding="utf-8")
+        dst.writestr(item,data)
+original = source.read_bytes()
+folders = api._resolve_user_folder
+api._resolve_user_folder = lambda _: work
+request = dict(codice="42", nome="Impresa prova", numero="306", data="12122026", controllo="21122026", buchi=[301])
+draft = api.tabellone_draft(request)
+again = api.tabellone_draft(request)
+wrong = api.tabellone_draft(dict(request, nome="Altra ditta"))
+out["draft"] = dict(result=draft, repeated=draft == again, intact=source.read_bytes() == original,
+                    rejected=not wrong["ok"], cells=api.read_local_file(draft["path"])["cells"] if draft["ok"] else {})
+api._resolve_user_folder = folders
+
 win = lambda title, proc, **kw: dict(title=title, processName=proc, hwnd=len(title), **kw)
 rdp = win("SRV01 - Connessione", "mstsc.exe")
 tab = win("ponte-e-bridge - Google Chrome", "chrome.exe")

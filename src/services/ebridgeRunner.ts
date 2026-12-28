@@ -16,6 +16,7 @@ export interface Company {
   /** Number of the branch that holds the credit notes. */
   filialeNote?: string;
   fermati?: boolean;
+  tabellone?: { attiva: boolean; numero: string; data: string; controllo: string; note: string; annotazioni: string; trimestri: string[] };
 }
 
 export interface RunnerOptions {
@@ -50,23 +51,55 @@ export function companiesFromCells(cells: Record<string, string>): Company[] {
   const col = new Map<string, string>();
   const head = ordered.findIndex(([, r]) => [...r.values()].some((v) => /^codice$/i.test(v.trim())));
   if (head < 0) return [];
-  for (const [c, v] of ordered[head][1]) col.set(v.toLowerCase().normalize('NFD').replace(/[^a-z]/g, ''), c);
+  for (const [c, v] of ordered[head][1]) col.set(v.toLowerCase().normalize('NFD').replace(/[^a-z0-9]/g, ''), c);
+  const tabellone = col.has('nominativi') || col.has('automatizza');
+  if (tabellone && !col.has('automatizza')) throw new Fermata('Manca la colonna Automatizza nel tabellone.');
   const seen = new Set<string>();
   return ordered.slice(head + 1).flatMap(([, r]) => {
     const get = (k: string) => (r.get(col.get(k) || '') || '').trim();
-    const codice = get('codice').replace(/\D/g, '').replace(/^0+/, '');
+    const raw = get('codice');
+    if (tabellone && raw && !/^\d+$/.test(raw)) throw new Fermata('Codice azienda non numerico nel tabellone: ' + raw);
+    const codice = raw.replace(/\D/g, '').replace(/^0+/, '');
+    if (tabellone && /^s[iì]$/i.test(get('automatizza')) && (!codice || !get('nominativi'))) throw new Fermata('Una ditta abilitata è priva di nominativo o codice.');
+    if (tabellone && seen.has(codice)) throw new Fermata('Codice duplicato nel tabellone: ' + codice);
     if (!codice || seen.has(codice)) return [];
     seen.add(codice);
     const account = (n: string, d: string) => (get(n) ? { numero: get(n), nome: get(d) } : undefined);
     // Excel drops the leading zero of numeric cells.
     const piva = get('partitaiva').replace(/\D/g, '');
     return [{
-      codice, nome: get('ragionesociale'), piva: piva ? piva.padStart(11, '0') : '',
+      codice, nome: get('ragionesociale') || get('nominativi'),
+      ...(tabellone && { tabellone: {
+        attiva: /^s[iì]$/i.test(get('automatizza')), numero: get('nultimafattura'),
+        data: displaySheetDate(get('dataultimaft')), controllo: displaySheetDate(get('ultimocontrollo')),
+        note: get('note'), annotazioni: get('annotazioni'), trimestri: [1,2,3,4].map(q => get(q + 'trim')),
+      } }), piva: piva ? piva.padStart(11, '0') : '',
       conto: account('conto', 'nomeconto'), contoCassa: account('contocassa', 'nomecontocassa'),
       contoTrasporto: account('contotrasporto', ''), filialeNote: digits(get('filialenotedicredito')) || undefined,
       fermati: /^(s|x|1)/i.test(get('fermati')),
     }];
   });
+}
+
+/** The native XLSX reader returns Excel date serials. Google returns formatted text. */
+function displaySheetDate(value: string): string {
+  if (!/^\d{5}$/.test(value)) return value;
+  return new Date(Date.UTC(1899, 11, 30) + Number(value) * 86400000).toLocaleDateString('it-IT', { timeZone: 'UTC' });
+}
+
+export function tabelloneSummary(all: Company[], query: string): string {
+  const key = (v: string) => v.trim().toLocaleLowerCase('it').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const about = key(query);
+  const matches = all.filter(c => about && (key(c.nome) === about || (/^\d+$/.test(about) && about.replace(/^0+/, '') === c.codice)));
+  if (matches.length !== 1) throw new Fermata('Indica un codice o un nominativo univoco presente nel tabellone.');
+  const { nome, codice, tabellone: row } = matches[0];
+  if (!row) throw new Fermata('Il foglio aziende collegato non contiene le colonne del TABELLONE.');
+  return [
+    codice + ' ' + nome, 'Ultima fattura: ' + (row.numero || 'non indicata'),
+    'Data fattura: ' + (row.data || 'non indicata'), 'Ultimo controllo: ' + (row.controllo || 'non indicato'),
+    ...row.trimestri.flatMap((v,i) => v ? [(i+1) + '° trimestre: ' + v] : []),
+    'Note: ' + (row.note || '—'), 'Annotazioni: ' + (row.annotazioni || '—'),
+  ].join('\n');
 }
 
 /** The code can be misread by one digit, so it needs a second proof: VAT number or name. */
@@ -150,7 +183,8 @@ function numberAfter(view: ScreenView, label?: TextHit): string {
 /** The user's company list, read on the PC. Nothing leaves it. */
 export async function readCompanies(io: Pick<ScreenIo, 'postBridgeAction'>): Promise<Company[]> {
   const res = await io.postBridgeAction('/files/read', { filePath: EXCEL_AZIENDE, sheetName: '', maxRows: 3000 }, 8000);
-  return res.ok ? companiesFromCells((res.cells || {}) as Record<string, string>) : [];
+  if (!res.ok) throw new Fermata(String(res.error || 'Impossibile leggere Ponte_Aziende.xlsx sul PC collegato.'));
+  return companiesFromCells((res.cells || {}) as Record<string, string>);
 }
 
 export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Promise<Company[]> }, opts: RunnerOptions): Promise<RunnerResult> {
@@ -320,7 +354,9 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     let view = await s.settle();
     if (view.note?.id === 'prima-nota') {
       const code = openCode(view) || queue.find((q) => q.status === 'active' && q.id !== 'richieste')?.id || 'Azienda aperta';
-      await confirmInvoices(code, companies.find((c) => c.codice === code));
+      const company = companies.find(c => c.codice === code);
+      if (!company) throw new Fermata('La ditta aperta in prima nota non è tra quelle abilitate.');
+      await confirmInvoices(code, company);
       const item = queue.find((q) => q.id === code);
       if (item) mark(code, item.name, 'done', 'Registrate');
       view = await s.settle();
@@ -907,19 +943,25 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     return right(await s.waitScreen('lista-prima-nota', 120_000));
   }
 
-  type Numbered = { numero: number; protocollo: number };
+  type Numbered = { numero: number; protocollo: number; data: string };
   const distances = (rows: Numbered[]) => new Set(rows.map((r) => r.numero - r.protocollo));
 
   function readNumbers(view: ScreenView): { text: string; rows: Numbered[] } {
     const head = s.need(view, 'Descrizione aggiuntiva');
     const lines = toRows(view.words, { x: head.x - 10, y: head.y + head.h, w: 420, h: view.height }).map((r) => r.text);
     const rows = lines.flatMap((line, i) => {
-      const m = line.match(/\d{8}\s*\S(\d{1,15})\s*P\w\.?\s*(\d+)/);
-      if (!m) return [];
+      const m = line.match(/(\d{8})\s*[^\d\s](\d{1,15})\s*P\w\.?\s*(\d+)/);
+      if (!m) {
+        if (opts.order === 'prepara-tabellone' && /\bdel\s+\d/i.test(line)) throw new Fermata('Numero documento illeggibile o composto: verifica la serie.');
+        return [];
+      }
       // A narrow column cuts the protocol ("Pr51..."): the next line has it whole ("Prot. 5109 ...").
       const whole = lines[i + 1]?.match(/^\s*Pr\w*\.?\s*(\d+)/)?.[1];
-      if (whole ? !whole.startsWith(m[2]) : /[.…]$/.test(line)) return [];
-      return [{ numero: Number(m[1]), protocollo: Number(whole || m[2]) }];
+      if (whole ? !whole.startsWith(m[3]) : /[.…]$/.test(line)) {
+        if (opts.order === 'prepara-tabellone') throw new Fermata('Protocollo illeggibile: verifica il registro.');
+        return [];
+      }
+      return [{ numero: Number(m[2]), protocollo: Number(whole || m[3]), data: m[1] }];
     });
     return { text: lines.join('\n'), rows };
   }
@@ -932,13 +974,14 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     await s.clickAt(head.cx, head.cy + 40);
     const top = await go('ctrl', 'home'), end = await go('ctrl', 'end');
     const rows = [...top.rows, ...end.rows];
-    if (top.text === end.text || distances(rows).size < 2) return rows;
+    if (top.text === end.text || (opts.order !== 'prepara-tabellone' && distances(rows).size < 2)) return rows;
     let page = await go('ctrl', 'home');
     for (let i = 0, last = ''; i < 400 && page.text !== last; i++) {
       rows.push(...page.rows);
       last = page.text;
       page = await go('pagedown');
     }
+    if (opts.order === 'prepara-tabellone' && page.text !== end.text) throw new Fermata('La lettura del mese è incompleta.');
     return rows;
   }
 
@@ -949,7 +992,9 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     let month = shown < 0 ? opts.today.getMonth() : shown;
     const newest = month;
     for (;;) {
-      rows.push(...await readMonth(view));
+      const monthly = await readMonth(view);
+      if (opts.order === 'prepara-tabellone' && !monthly.length) throw new Fermata('Mese privo di righe leggibili. Verifica prima nota.');
+      rows.push(...monthly);
       // Number = protocol: nothing is missing before this point.
       if (shown < 0 || !month || (rows.length && Math.min(...distances(rows)) <= 0)) break;
       month--;
@@ -966,14 +1011,40 @@ export async function runEbridgeOrder(io: ScreenIo & { readCompanies: () => Prom
     if (seen.size < 2) throw new Fermata('Non leggo i numeri delle fatture in questa lista.');
     const holes = findHoles([...seen.values()]);
     const what = `${company ? `${company.codice} ${company.nome}: ` : ''}controllato da ${MONTHS[month]} a ${MONTHS[newest]}`;
+    if (opts.order === 'prepara-tabellone' && company) {
+      if (shown !== opts.today.getMonth() || !company.tabellone) throw new Fermata('Servono il mese del registro e una riga del modello TABELLONE.');
+      if (distances(rows).size > 1 && !holes.length) throw new Fermata('Progressione da verificare: impossibile preparare un aggiornamento attendibile.');
+      const ordered = [...seen.values()].sort((a,b) => a.protocollo - b.protocollo);
+      if (rows.some(r => seen.get(r.protocollo)?.numero !== r.numero || seen.get(r.protocollo)?.data !== r.data) ||
+          ordered.some((r,i) => i > 0 && (r.protocollo !== ordered[i-1].protocollo + 1 || r.numero <= ordered[i-1].numero || r.numero - ordered[i-1].numero > 51))) {
+        throw new Fermata('Serie o protocolli discontinui: verifica il registro prima di aggiornare il tabellone.');
+      }
+      const latest = rows.reduce((a,b) => a.protocollo > b.protocollo ? a : b);
+      if (io.shouldStop()) throw new Fermata('Preparazione interrotta.', 'stop');
+      const draft = await io.postBridgeAction('/files/tabellone-draft', {
+        codice: company.codice, nome: company.nome, numero: String(latest.numero), data: latest.data,
+        controllo: ddmmyyyy(opts.today), buchi: holes,
+      }, 20000);
+      if (!draft.ok) throw new Fermata(String(draft.error || 'Aggiorna il ponte Windows per generare la copia Excel.'));
+      return what + '. Copia da verificare: ' + draft.path;
+    }
     if (holes.length) return `${what}. Mancano: ${holes.join(', ')}. Guarda in AdE se sono state inviate.`;
     return distances(rows).size > 1 ? `${what}. La distanza tra numero e protocollo cambia, ma non leggo dove: guarda tu.` : `${what}: nessun buco.`;
   }
 
   try {
     if (opts.order === 'buchi' && !opts.about) return { status: 'completed', message: await checkHoles() };
-    const companies = await io.readCompanies();
-    if (!companies.length) throw new Fermata('Collega il foglio Google delle aziende: pulsante "Foglio aziende".');
+    const all = await io.readCompanies();
+    if (opts.order === 'tabellone') {
+      return { status: 'completed', message: tabelloneSummary(all, opts.about || '') };
+    }
+    if (opts.order === 'prepara-tabellone') {
+      const company = all.find(c => /^\d+$/.test(opts.about || '') && c.codice === opts.about!.replace(/^0+/, ''));
+      if (!company?.tabellone) throw new Fermata('Indica il codice di una ditta nel modello Excel locale.');
+      return { status: 'completed', message: await checkHoles(company) };
+    }
+    const companies = opts.order === 'buchi' ? all : all.filter(c => !c.tabellone || c.tabellone.attiva);
+    if (!companies.length) throw new Fermata('Apri “Foglio aziende” e verifica la fonte. Nel tabellone imposta Automatizza su Sì per le ditte da elaborare.');
     if (opts.order === 'buchi') return { status: 'completed', message: await checkHoles(namedCompany(companies)) };
     if (opts.order !== 'acquisizione' && !done('richieste')) await askInvoices(companies);
     if (opts.order !== 'richieste') await registerInvoices(companies);

@@ -1,6 +1,6 @@
 import { recoverRdpSession } from './rdpRecovery';
 import { openDesktopApps, parseAppOrder } from './desktopAppSequence';
-import { holesCompany, parseEbridgeOrder } from '../utils/ebridgeMap';
+import { draftCompany, holesCompany, parseEbridgeOrder, tabelloneCompany } from '../utils/ebridgeMap';
 import { readCompanies, runEbridgeOrder } from './ebridgeRunner';
 import { readCompanySheet, savedSheetLink } from './companySheet';
 import { Fermata } from './ebridgeScreen';
@@ -1592,6 +1592,7 @@ export async function runAutonomousDesktopLoop(
     const log = (message: string, ok = true) => callbacks.onActionLog({ ok, toolName: 'ebridge', label: message });
     const companies = async () => {
       const link = savedSheetLink();
+      if (ebridgeOrder === 'prepara-tabellone' && link) throw new Fermata('Per preparare la copia Excel seleziona il file locale in Foglio aziende (Scollega Google).');
       if (!link) return readCompanies(io);
       const sheet = await readCompanySheet(link).catch((e: Error) => { throw new Fermata(e.message); });
       log(`Foglio Google riletto: ${sheet.companies.length} aziende`);
@@ -1599,7 +1600,7 @@ export async function runAutonomousDesktopLoop(
     };
     const result = await runEbridgeOrder({ ...io, readCompanies: companies }, {
       order: ebridgeOrder,
-      about: holesCompany(cp.goal),
+      about: draftCompany(cp.goal) || tabelloneCompany(cp.goal) || holesCompany(cp.goal),
       speed: cp.speedMode,
       confirm: () => callbacks.getRequireSaveConfirm?.() ?? cp.requireSaveConfirm,
       approvedOnce: approvedSaveOnce,

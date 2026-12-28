@@ -127,6 +127,6 @@ with tempfile.TemporaryDirectory() as folder:
         invoice = read(str(path), body_number=2)['fattura']
         assert invoice['numero'] == '02' and [r['imposta'] for r in invoice['riepiloghiIVA']] == ['22.00']
 `;
-  const native = spawnSync('python3', ['-c', driver], { input:runtime, encoding:'utf-8' });
+  const native = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', driver], { input:runtime, encoding:'utf-8' });
   check('Comando Windows files/read per XML e .p7m multicorpo: righe IVA separate', native.status === 0, native.stderr);
 }

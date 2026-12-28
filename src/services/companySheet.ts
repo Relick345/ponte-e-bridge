@@ -28,7 +28,7 @@ function doGet(e) {
   var risposta = { ok: false, error: 'chiave' };
   if (e && e.parameter && e.parameter.k === CHIAVE) {
     var file = SpreadsheetApp.getActiveSpreadsheet();
-    var foglio = file.getSheetByName('Aziende') || file.getSheets()[0];
+    var foglio = file.getSheetByName('Aziende') || file.getSheetByName('TABELLONE') || file.getSheets()[0];
     risposta = { ok: true, url: file.getUrl(), rows: foglio.getDataRange().getDisplayValues() };
   }
   return ContentService.createTextOutput(JSON.stringify(risposta)).setMimeType(ContentService.MimeType.JSON);
