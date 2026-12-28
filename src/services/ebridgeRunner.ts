@@ -106,6 +106,11 @@ export function tabelloneSummary(all: Company[], query: string): string {
 /** The code can be misread by one digit, so it needs a second proof: VAT number or name. */
 export function sameCompany(c: Company, seen: { codice: string; nome: string; piva?: string }): boolean {
   const nome = similarity(c.nome, seen.nome);
+  if (c.tabellone) {
+    if (seen.codice !== c.codice) return false;
+    if (c.piva && seen.piva) return seen.piva === c.piva && nome >= 0.6;
+    return nome >= 0.85;
+  }
   if (seen.codice === c.codice) return nome >= 0.6 || (!!c.piva && seen.piva === c.piva);
   // Two companies can share one VAT number (old and new record): only digits the reader really swaps are forgiven.
   const wrong = [...c.codice].flatMap((d, i) => (d === seen.codice[i] ? [] : [[d, seen.codice[i]].sort().join('')]));

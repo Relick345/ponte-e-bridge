@@ -101,7 +101,7 @@ class FakeEbridge {
           this.put(r.codice, 396, y); this.put(r.nome, 446, y); this.put(r.piva, 976, y); this.boxes.push({ x: 375, y, on: r.on, c });
           this.spot(390, y - 11, 800, 22, () => { this.cur = this.top + i; }); this.spot(368, y - 8, 14, 16, () => { r.on = !r.on; });
         });
-        this.put('Num. aziende : 40', 358, 825); this.put(`Numero aziende selezionate : ${this.list.filter((r) => r.on).length}`, 519, 825);
+        this.put(`Num. aziende : ${this.list.length}`, 358, 825); this.put(`Numero aziende selezionate : ${this.list.filter((r) => r.on).length}`, 519, 825);
         this.put('Conferma', 1050, 825, () => { this.screen = 'pianificazione'; }); this.put('Conferma', 1396, 890, () => this.log.push('SBAGLIATO conferma di sotto'));
       }
     } else if (s === 'prima-nota') {
@@ -222,8 +222,8 @@ class FakeEbridge {
     for (let i = 0; i < repeat; i++) {
       if (this.screen !== 'selezione') continue;
       if (k === 'down') this.cur++; else if (k === 'up') this.cur--; else if (k === 'space') this.list[this.cur].on = !this.list[this.cur].on;
-      else if (k === 'pagedown') { this.top = Math.min(this.top + 13, 27); this.cur = Math.min(this.cur + 13, 39); }
-      this.cur = Math.max(0, Math.min(39, this.cur));
+      else if (k === 'pagedown') { this.top = Math.min(this.top + 13, this.list.length - 13); this.cur = Math.min(this.cur + 13, this.list.length - 1); }
+      this.cur = Math.max(0, Math.min(this.list.length - 1, this.cur));
     }
   }
 
@@ -279,6 +279,16 @@ export async function checkEbridge(check: (name: string, ok: boolean, detail?: s
   const active = { attiva: true, numero: '', data: '', controllo: '', note: '', annotazioni: '', trimestri: [] };
   const subset = await run(incomplete, 'richieste', [...wanted, { codice: '9999', nome: 'NON ESISTE', piva: '' }].map(c => ({ ...c, tabellone: active })));
   check('Tabellone: una ditta mancante blocca l’invio massivo', subset.status === 'blocked' && !incomplete.sent && subset.message.includes('9999'), subset.message);
+  const full = new FakeEbridge([]);
+  full.list = Array.from({ length: 519 }, (_, index) => ({
+    codice: String(1000 + index), nome: 'DITTA PROVA ' + index, piva: String(12345678000 + index), on: false,
+  }));
+  const roster = full.list.filter((_,index) => index % 3 === 1).slice(0,149).map(c => ({ ...c, tabellone: active }));
+  const bulkRun = await run(full, 'richieste', roster);
+  const selected = full.list.filter(c => c.on).map(c => c.codice);
+  check('Tabellone: invia per tutte e sole le 149 ditte abilitate',
+    bulkRun.status === 'completed' && full.sent === 149 && selected.join() === roster.map(c => c.codice).join(),
+    bulkRun.message + ' selezionate: ' + selected.length);
   const sent = await run(fake, 'richieste', wanted, { confirm: () => true, approvedOnce: true, queue: asked.queue });
   check('e-Bridge richieste: dopo l’OK invia una volta sola', sent.status === 'completed' && fake.sent === 5, sent.message);
 
