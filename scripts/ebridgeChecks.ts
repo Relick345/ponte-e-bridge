@@ -232,6 +232,9 @@ class FakeEbridge {
       now: () => this.clock, sleep: async (ms: number) => { this.clock += ms; }, shouldStop: stop, readCompanies: async () => companies,
       postBridgeAction: async (path: string, b: any) => {
         this.clock += 60;
+        if (path === '/screen/ebridge-review') {
+          return { ok: true, dataUrl: 'data:image/jpeg;base64,FAKE' };
+        }
         if (path === '/files/tabellone-draft') {
           this.log.push('copia ' + [b.codice,b.numero,b.data,b.controllo,b.buchi].join('|'));
           return { ok:true, path:'Download/prospetto.xlsx' };
@@ -367,11 +370,11 @@ export async function checkEbridge(check: (name: string, ok: boolean, detail?: s
   const wrongAccount = await withText('Prestazione professionale del mese di ottobre Bollo 2,00', undefined, [{ al: '22', c: 74800, conto: '44/15/1' }, { al: '22', c: 3000, conto: '23/125/8' }, { al: '92', c: 200, conto: '44/15/1' }]);
   check('e-Bridge: 2,00 già su un altro conto, si ferma', !wrongAccount.done && wrongAccount.res.status === 'blocked' && /altro conto/.test(wrongAccount.res.message), wrongAccount.res.message);
   const trip = await withText('Consulenza tecnica del mese di ottobre Trasporto 1,00 15,50 15,50 22,00');
-  check('e-Bridge: trasporto senza conto nel foglio, si ferma e lo chiede', !trip.done && /Conto trasporto/.test(trip.res.message), trip.res.message);
+  check('e-Bridge: trasporto senza conto nel foglio, si ferma e lo chiede', !trip.done && /Conto trasporto/.test(trip.res.nextCheck || '') && !trip.res.reviewFrame, trip.res.message);
   const tripOk = await withText('Consulenza tecnica del mese di ottobre Trasporto 1,00 15,50 15,50 22,00', [{ ...excel[0], contoTrasporto: { numero: '44/20/3', nome: '' } }]);
   check('e-Bridge: trasporto con il conto del foglio', tripOk.done === 1 && tripOk.righe === '22:73450:44/15/1 22:3000:23/125/8 22:1550:44/20/3', tripOk.righe + tripOk.res.message);
   const vague = await withText('Prestazione professionale di ottobre con bollo a carico del cliente');
-  check('e-Bridge: bollo senza importo, si ferma su quella fattura', vague.res.status === 'blocked' && !vague.done && /bollo/.test(vague.res.message), vague.res.message);
+  check('e-Bridge: bollo senza importo, si ferma su quella fattura', vague.res.status === 'blocked' && !vague.done && /bollo/.test(vague.res.message) && !!vague.res.reviewFrame && !vague.res.nextCheck, vague.res.message);
   check('Spese nel testo: pagine sovrapposte, doppioni e parole miste', extraCosts(['a\nBollo 2,00', 'Bollo 2.00 €\nb']).bollo && !extraCosts(['Bollo 2,00', 'Bollo 2.00']).why
     && !!extraCosts(['Bollo 2,00\nBollo 2,00']).why && !!extraCosts(['Bollo e trasporto 2,00']).why && !!extraCosts(['Spese anticipate 30,00']).why && !!extraCosts(['Trasporto 15,00 18,00']).why
     && extraCosts(['Spedizione 1.234,56']).trasporto === 123456 && !extraCosts(['Imposta bollo\nSpese accessorie']).why);
@@ -485,10 +488,18 @@ export async function checkEbridge(check: (name: string, ok: boolean, detail?: s
   const newPc = savedSheetLink();
   buildSheetScript(); // "Copia script" makes the key
   const own = savedSheetLink();
+  const oldDeployment = 'https://script.google.com/macros/s/AKfycbwD6a_8IIIOaMVGw5MglIt17ZZOejuG-NdTndAJr_2flGL0kfaru_tapQS7vzU4wrBP/exec?k=esistente';
+  saveSheetLink(oldDeployment);
+  const migrated = savedSheetLink();
+  saveSheetLink(exec + '?k=personalizzato');
+  const custom = savedSheetLink();
   saveSheetLink('');
   const unlinked = savedSheetLink();
   if (realStorage) Object.defineProperty(globalThis, 'localStorage', realStorage); else delete (globalThis as { localStorage?: unknown }).localStorage;
   check('Foglio Google: collegato da solo dove c’è la chiave, "Scollega" resta scollegato', newPc === '' && /\/exec\?k=[\w-]{36}$/.test(own) && unlinked === '', `${newPc}|${unlinked}`);
+
+  check('Foglio Google: migra solo il vecchio deployment predefinito e conserva la chiave', !!migrated && migrated !== oldDeployment &&
+    migrated.split('?')[0] === own.split('?')[0] && new URL(migrated).searchParams.get('k') === 'esistente' && custom === exec + '?k=personalizzato');
 
   // ---- pure rules
   check('Buchi nei numeri', findHoles([[101, 1], [102, 2], [104, 3], [105, 4], [108, 5]].map(([numero, protocollo]) => ({ numero, protocollo }))).join() === '103,106,107');

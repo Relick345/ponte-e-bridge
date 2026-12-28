@@ -18,7 +18,7 @@ export interface CheckBox { x: number; y: number; on: boolean; c: number[] }
 
 /** Why the automation handed over: 'azienda' = skip to the next company, 'conferma' = needs an OK, 'stop' = the user stopped it. */
 export class Fermata extends Error {
-  constructor(message: string, readonly tipo: 'azienda' | 'tutto' | 'conferma' | 'stop' = 'tutto', readonly target?: TextHit) { super(message); }
+  constructor(message: string, readonly tipo: 'azienda' | 'tutto' | 'conferma' | 'stop' = 'tutto', readonly target?: TextHit, readonly nextCheck?: string) { super(message); }
 }
 
 const WINDOW = 'e-Bridge';
